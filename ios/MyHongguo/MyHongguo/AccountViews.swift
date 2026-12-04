@@ -308,6 +308,15 @@ private final class WebCookieBridge: ObservableObject {
       }
       setViewport('width=1180, initial-scale=0.33, minimum-scale=0.25, maximum-scale=2.5, user-scalable=yes');
 
+      function ensureDialogScrollableStyle() {
+        if (document.getElementById('myhg-dialog-scroll')) return;
+        const style = document.createElement('style');
+        style.id = 'myhg-dialog-scroll';
+        style.textContent = '[role="dialog"]{overflow-x:hidden!important;overflow-y:auto!important;overscroll-behavior:contain;-webkit-overflow-scrolling:touch}';
+        document.head && document.head.appendChild(style);
+      }
+      ensureDialogScrollableStyle();
+
       function styleLoginDialog(dlg) {
         if (!dlg || dlg.dataset.myhgStyled) return;
         dlg.dataset.myhgStyled = '1';

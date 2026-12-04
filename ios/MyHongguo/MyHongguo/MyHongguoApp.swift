@@ -35,10 +35,11 @@ struct MyHongguoApp: App {
     @State private var tab = Tab.home
     @State private var homeFullscreen = false
     @State private var homeSpeedHolding = false
+    @State private var homeScrubbing = false
     @State private var homePath: [Route] = []
     @AppStorage("appearance") private var appearance = "system"
 
-    private enum Tab: Hashable { case home, browse, rank, library }
+    private enum Tab: Hashable { case home, browse, rank, mine }
 
     private struct PlaybackProblem {
         let series: Series
@@ -53,32 +54,27 @@ struct MyHongguoApp: App {
                         active: tab == .home && homePath.isEmpty && player == nil && loadingSeries == nil,
                         onFullscreenChange: { homeFullscreen = $0 },
                         onSpeedHoldChange: { homeSpeedHolding = $0 },
+                        onScrubbingChange: { homeScrubbing = $0 },
                         openPlayer: play
                     )
                     .toolbar(.hidden, for: .navigationBar)
-                    .toolbar(.hidden, for: .tabBar)
-                    .safeAreaInset(edge: .bottom, spacing: 0) {
-                        if !homeFullscreen {
-                            homeNavigation
-                                .opacity(homeSpeedHolding ? 0 : 1)
-                                .allowsHitTesting(!homeSpeedHolding)
-                                .accessibilityHidden(homeSpeedHolding)
-                        }
-                    }
+                    .toolbar(homeFullscreen || homeSpeedHolding || !homePath.isEmpty ? .hidden : .visible, for: .tabBar)
+                    .toolbarColorScheme(.dark, for: .tabBar)
                     .modifier(Destinations(openPlayer: play))
                 }
                 .tabItem { Label("首页", systemImage: "play.rectangle") }.tag(Tab.home)
                 NavigationStack { BrowseView().modifier(Destinations(openPlayer: play)) }
-                    .tabItem { Label("发现", systemImage: "safari") }.tag(Tab.browse)
+                    .tabItem { Label("剧场", systemImage: "safari") }.tag(Tab.browse)
                 NavigationStack { RankingsView().modifier(Destinations(openPlayer: play)) }
                     .tabItem { Label("榜单", systemImage: "chart.line.uptrend.xyaxis") }.tag(Tab.rank)
                 NavigationStack { LibraryView().modifier(Destinations(openPlayer: play)) }
-                    .tabItem { Label("追剧", systemImage: "heart") }.tag(Tab.library)
+                    .tabItem { Label("我的", systemImage: "person") }.tag(Tab.mine)
             }
             .onChange(of: tab) {
                 if tab != .home {
                     homeFullscreen = false
                     homeSpeedHolding = false
+                    homeScrubbing = false
                 }
             }
             .tint(HongguoStyle.coral)
@@ -137,23 +133,6 @@ struct MyHongguoApp: App {
         }
     }
 
-    private var homeNavigation: some View {
-        HStack(spacing: 0) {
-            ForEach([(Tab.home, "首页"), (.browse, "剧场"), (.rank, "榜单"), (.library, "追剧")], id: \.0) { target, label in
-                Button { tab = target } label: {
-                    Text(label)
-                        .font(.system(size: 14, weight: target == .home ? .semibold : .medium))
-                        .foregroundStyle(.white.opacity(target == .home ? 1 : 0.5))
-                        .frame(maxWidth: .infinity, minHeight: 46)
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .accessibilityAddTraits(target == .home ? .isSelected : [])
-            }
-        }
-        .background(Color(white: 0.115).ignoresSafeArea(edges: .bottom))
-    }
-
     private func play(_ selection: PlayerSelection) { player = selection }
 
     private func playSeries(_ series: Series) {
@@ -204,10 +183,10 @@ private struct ComicPlaybackFeed: View {
     let active: Bool
     let onFullscreenChange: (Bool) -> Void
     let onSpeedHoldChange: (Bool) -> Void
+    let onScrubbingChange: (Bool) -> Void
     let openPlayer: (PlayerSelection) -> Void
 
     @AppStorage("homeFeedScope") private var storedScope = "漫剧"
-    @AppStorage("homeFeedSwipeEpisodes") private var swipeEpisodes = false
 
     private var scope: String {
         switch storedScope {
@@ -218,10 +197,11 @@ private struct ComicPlaybackFeed: View {
     }
 
     var body: some View {
-        FeedChannel(active: active, scope: scope, swipeEpisodes: swipeEpisodes,
+        FeedChannel(active: active, scope: scope,
                     switchScope: { storedScope = $0 },
-                    toggleSwipeEpisodes: { swipeEpisodes.toggle() },
-                    onFullscreenChange: onFullscreenChange, onSpeedHoldChange: onSpeedHoldChange,
+                    onFullscreenChange: onFullscreenChange,
+                    onSpeedHoldChange: onSpeedHoldChange,
+                    onScrubbingChange: onScrubbingChange,
                     openPlayer: openPlayer)
             .id(scope)
     }
@@ -229,23 +209,21 @@ private struct ComicPlaybackFeed: View {
 
 struct HomeFeedTabs: View {
     let scope: String
-    let swipeEpisodes: Bool
     let select: (String) -> Void
-    let toggleSwipeEpisodes: () -> Void
 
     private let scopes = ["全部", "真人剧", "漫剧"]
 
     var body: some View {
-        HStack(spacing: 18) {
+        HStack(spacing: 22) {
             ForEach(scopes, id: \.self) { name in
                 Button { select(name) } label: {
                     VStack(spacing: 4) {
-                        Text(name).font(.system(size: 16, weight: name == scope ? .semibold : .medium))
+                        Text(name).font(.system(size: 17, weight: name == scope ? .semibold : .medium))
                             .foregroundStyle(.white.opacity(name == scope ? 1 : 0.62))
                         Capsule().fill(name == scope ? .white : .clear)
                             .frame(width: 16, height: 2)
                     }
-                    .frame(minWidth: 40, minHeight: 44)
+                    .frame(minWidth: 44, minHeight: 44)
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
@@ -253,22 +231,6 @@ struct HomeFeedTabs: View {
             }
         }
         .frame(maxWidth: .infinity)
-        .overlay(alignment: .leading) {
-            Button(action: toggleSwipeEpisodes) {
-                Text(swipeEpisodes ? "换集" : "换剧")
-                    .font(.system(size: 12, weight: .semibold))
-                    .foregroundStyle(.white.opacity(0.92))
-                    .padding(.horizontal, 10)
-                    .frame(minHeight: 28)
-                    .background(.white.opacity(swipeEpisodes ? 0.24 : 0.14), in: Capsule())
-                    .frame(minWidth: 44, minHeight: 44)
-                    .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .accessibilityLabel("刷剧下滑：\(swipeEpisodes ? "换一集" : "换一部")")
-            .accessibilityHint("轻点切换上下滑换剧或换集")
-            .padding(.leading, 11)
-        }
         .overlay(alignment: .trailing) {
             NavigationLink(value: Route.search(query: "")) {
                 Image(systemName: "magnifyingglass")
@@ -287,11 +249,10 @@ struct HomeFeedTabs: View {
 private struct FeedChannel: View {
     let active: Bool
     let scope: String
-    let swipeEpisodes: Bool
     let switchScope: (String) -> Void
-    let toggleSwipeEpisodes: () -> Void
     let onFullscreenChange: (Bool) -> Void
     let onSpeedHoldChange: (Bool) -> Void
+    let onScrubbingChange: (Bool) -> Void
     let openPlayer: (PlayerSelection) -> Void
 
     @StateObject private var feed: ComicFeed
@@ -301,18 +262,18 @@ private struct FeedChannel: View {
     @EnvironmentObject private var library: WatchLibrary
     @Environment(\.playSeries) private var openSeries
 
-    init(active: Bool, scope: String, swipeEpisodes: Bool,
+    init(active: Bool, scope: String,
          switchScope: @escaping (String) -> Void,
-         toggleSwipeEpisodes: @escaping () -> Void,
-         onFullscreenChange: @escaping (Bool) -> Void, onSpeedHoldChange: @escaping (Bool) -> Void,
+         onFullscreenChange: @escaping (Bool) -> Void,
+         onSpeedHoldChange: @escaping (Bool) -> Void,
+         onScrubbingChange: @escaping (Bool) -> Void,
          openPlayer: @escaping (PlayerSelection) -> Void) {
         self.active = active
         self.scope = scope
-        self.swipeEpisodes = swipeEpisodes
         self.switchScope = switchScope
-        self.toggleSwipeEpisodes = toggleSwipeEpisodes
         self.onFullscreenChange = onFullscreenChange
         self.onSpeedHoldChange = onSpeedHoldChange
+        self.onScrubbingChange = onScrubbingChange
         self.openPlayer = openPlayer
         _feed = StateObject(wrappedValue: ComicFeed(scope: scope))
     }
@@ -340,7 +301,7 @@ private struct FeedChannel: View {
                         onOpenSeries: openSeries,
                         neighboringSelection: { feed.neighbor($0) },
                         onSpeedHoldChange: onSpeedHoldChange,
-                        feedSwipeEpisodes: swipeEpisodes
+                        onScrubbingChange: onScrubbingChange
                     )
                 } else if active, let error = feed.error {
                     FailureView(message: error) { request = ComicFeed.Move(direction: 1, refresh: true) }
@@ -355,8 +316,7 @@ private struct FeedChannel: View {
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .clipped()
             if active && !feedFullscreen {
-                HomeFeedTabs(scope: scope, swipeEpisodes: swipeEpisodes,
-                             select: switchScope, toggleSwipeEpisodes: toggleSwipeEpisodes)
+                HomeFeedTabs(scope: scope, select: switchScope)
                 if feed.selection != nil, let error = feed.error {
                     Button {
                         request = ComicFeed.Move(direction: request.direction, refresh: true)
@@ -392,11 +352,13 @@ private struct FeedChannel: View {
             if !active {
                 feed.cancelPriming()
                 onSpeedHoldChange(false)
+                onScrubbingChange(false)
             }
         }
         .onDisappear {
             feed.cancelPriming()
             onSpeedHoldChange(false)
+            onScrubbingChange(false)
         }
     }
 

@@ -13,6 +13,7 @@ struct PlayerScreen: View {
     private let onOpenSeries: ((Series) -> Void)?
     private let neighboringSelection: ((Int) -> PlayerSelection?)?
     private let onSpeedHoldChange: ((Bool) -> Void)?
+    private let onScrubbingChange: ((Bool) -> Void)?
     private let feedSwipeEpisodes: Bool
 
     @Environment(\.dismiss) private var dismiss
@@ -42,6 +43,10 @@ struct PlayerScreen: View {
     @GestureState private var dragging = false
     @State private var gesture: PlaybackGesture?
     @State private var dragPosition: Double?
+    @State private var feedBarScrubbing = false
+    @State private var scrubThumbnail: CGImage?
+    @State private var scrubPreviewTask: Task<Void, Never>?
+    @State private var lastScrubBucket = -1
     @State private var portraitProgressFrame = CGRect.null
     @State private var landscapeProgressFrame = CGRect.null
     @State private var pageOffset: CGFloat = 0
@@ -170,6 +175,7 @@ struct PlayerScreen: View {
          onOpenSeries: ((Series) -> Void)? = nil,
          neighboringSelection: ((Int) -> PlayerSelection?)? = nil,
          onSpeedHoldChange: ((Bool) -> Void)? = nil,
+         onScrubbingChange: ((Bool) -> Void)? = nil,
          feedSwipeEpisodes: Bool = false) {
         self.incomingSelection = selection
         _selection = State(initialValue: selection)
@@ -180,14 +186,16 @@ struct PlayerScreen: View {
         self.onOpenSeries = onOpenSeries
         self.neighboringSelection = neighboringSelection
         self.onSpeedHoldChange = onSpeedHoldChange
+        self.onScrubbingChange = onScrubbingChange
         self.feedSwipeEpisodes = feedSwipeEpisodes
         _episode = State(initialValue: selection.initial)
     }
 
     private var isFeed: Bool { onFeedSwipe != nil }
+    private var isFeedScrubbing: Bool { isFeed && !fullscreen && (feedBarScrubbing || dragPosition != nil) }
     private var fillsHomeFullscreen: Bool { isFeed && fullscreen && drawer == nil }
     private var acceptsFeedTap: Bool {
-        !isFeed || (!dragging && gesture == nil && feedTurnID == nil && pageOffset == 0 &&
+        !isFeed || (!dragging && !feedBarScrubbing && dragPosition == nil && gesture == nil && feedTurnID == nil && pageOffset == 0 &&
             (feedDraggedAt.map { Date().timeIntervalSince($0) > 0.20 } ?? true))
     }
     private var drawer: Panel? {
@@ -250,6 +258,10 @@ struct PlayerScreen: View {
         }
         .onChange(of: speedHold != nil) {
             onSpeedHoldChange?(speedHold != nil)
+        }
+        .onChange(of: isFeedScrubbing) {
+            onScrubbingChange?(isFeedScrubbing)
+            if !isFeedScrubbing { clearScrubThumbnail() }
         }
         .onAppear(perform: startObserving)
         .onDisappear(perform: tearDown)
@@ -1050,6 +1062,7 @@ struct PlayerScreen: View {
     private func portraitActions(size: CGSize, insets: EdgeInsets, rect: CGRect,
                                  labels: PageLabels, preview: Bool) -> some View {
         let showsWideEntry = rect.width > rect.height && !clean
+        let scrubbing = isFeedScrubbing && !preview
         return ZStack(alignment: .bottom) {
             if showsWideEntry {
                 Button { setFullscreen(true) } label: {
@@ -1061,41 +1074,106 @@ struct PlayerScreen: View {
                         .frame(minHeight: 44)
                 }
                 .buttonStyle(.plain)
-                .position(x: size.width / 2, y: min(rect.maxY + 32, size.height - insets.bottom - 145))
+                .allowsHitTesting(!scrubbing)
+                .position(x: size.width / 2, y: min(rect.maxY + 32, size.height - insets.bottom - 185))
             }
 
-            VStack(spacing: isFeed ? 3 : 12) {
-                HStack(alignment: .bottom, spacing: 9) {
-                    if !clean { episodeActions(labels) }
-                    if !clean { playbackRail(labels).padding(.trailing, isFeed ? 11 : 0) }
-                }
-                if !isFeed {
-                    progressLine(labels)
+            if isFeed {
+                VStack(spacing: 4) {
+                    ZStack(alignment: .bottom) {
+                        VStack(spacing: 6) {
+                            HStack(alignment: .bottom, spacing: 9) {
+                                if !clean { episodeActions(labels) }
+                                if !clean { playbackRail(labels).padding(.trailing, 11) }
+                            }
+                            Button {
+                                guard acceptsFeedTap else { return }
+                                openFullStory(at: episode)
+                            } label: {
+                                HStack(spacing: 5) {
+                                    Image(systemName: "play.rectangle.fill").font(.system(size: 12))
+                                    Text("观看完整剧情·\(labels.episodeStatus)")
+                                        .font(.system(size: 14, weight: .semibold)).lineLimit(1)
+                                    Spacer()
+                                }
+                                .padding(.horizontal, 14)
+                                .frame(minHeight: 38)
+                                .background(.white.opacity(0.10), in: RoundedRectangle(cornerRadius: 10))
+                                .padding(.horizontal, 12)
+                                .contentShape(Rectangle())
+                            }
+                        }
+                        .opacity(scrubbing ? 0 : 1)
+                        .allowsHitTesting(!scrubbing)
+                        .accessibilityHidden(scrubbing)
+
+                        if scrubbing {
+                            VStack(spacing: 12) {
+                                if let thumb = scrubThumbnail {
+                                    Image(decorative: thumb, scale: 1)
+                                        .resizable()
+                                        .aspectRatio(contentMode: .fill)
+                                        .frame(width: 148, height: 84)
+                                        .clipShape(RoundedRectangle(cornerRadius: 8))
+                                        .overlay(
+                                            RoundedRectangle(cornerRadius: 8)
+                                                .strokeBorder(.white.opacity(0.72), lineWidth: 1)
+                                        )
+                                        .shadow(color: .black.opacity(0.45), radius: 8, y: 3)
+                                }
+                                HStack(spacing: 4) {
+                                    Text(clock(labels.elapsed))
+                                        .foregroundStyle(.white)
+                                        .font(.system(size: 20, weight: .semibold).monospacedDigit())
+                                    Text("/")
+                                        .foregroundStyle(.white.opacity(0.42))
+                                        .font(.system(size: 17, weight: .medium))
+                                    Text(clock(labels.duration))
+                                        .foregroundStyle(.white.opacity(0.50))
+                                        .font(.system(size: 17, weight: .medium).monospacedDigit())
+                                }
+                                .shadow(color: .black.opacity(0.65), radius: 4)
+                            }
+                            .padding(.bottom, 12)
+                            .allowsHitTesting(false)
+                            .transition(.opacity)
+                        }
+                    }
+
+                    feedProgressBar(labels, preview: preview, scrubbing: scrubbing)
+                        .padding(.horizontal, 14)
                         .onGeometryChange(for: CGRect.self) { $0.frame(in: .named("player")) } action: {
                             if !preview { portraitProgressFrame = $0 }
                         }
                 }
-                HStack(spacing: 8) {
-                    Button {
-                        if isFeed {
-                            guard acceptsFeedTap else { return }
-                            openFullStory(at: episode)
-                        }
-                        else { panel = .episodes }
-                    } label: {
-                        HStack(spacing: 5) {
-                            if isFeed { Image(systemName: "play.rectangle.fill").font(.system(size: 12)) }
-                            Text(isFeed ? "观看完整剧情·\(labels.episodeStatus)" : "选集 · \(labels.episodeStatus) · 免费观看")
-                                .font(.system(size: 14, weight: .semibold)).lineLimit(1)
-                            Spacer()
-                            if !isFeed { Image(systemName: "chevron.up").font(.system(size: 12, weight: .medium)) }
-                        }
-                        .padding(.horizontal, 14)
-                        .frame(minHeight: isFeed ? 38 : 40)
-                        .background(.white.opacity(0.10), in: RoundedRectangle(cornerRadius: isFeed ? 0 : 8))
-                        .contentShape(Rectangle())
+                .buttonStyle(.plain)
+                .padding(.bottom, insets.bottom + 8)
+                .animation(reduceMotion ? nil : .easeOut(duration: 0.16), value: scrubbing)
+            } else {
+                VStack(spacing: 12) {
+                    HStack(alignment: .bottom, spacing: 9) {
+                        if !clean { episodeActions(labels) }
+                        if !clean { playbackRail(labels) }
                     }
-                    if !isFeed {
+                    progressLine(labels)
+                        .onGeometryChange(for: CGRect.self) { $0.frame(in: .named("player")) } action: {
+                            if !preview { portraitProgressFrame = $0 }
+                        }
+                    HStack(spacing: 8) {
+                        Button {
+                            panel = .episodes
+                        } label: {
+                            HStack(spacing: 5) {
+                                Text("选集 · \(labels.episodeStatus) · 免费观看")
+                                    .font(.system(size: 14, weight: .semibold)).lineLimit(1)
+                                Spacer()
+                                Image(systemName: "chevron.up").font(.system(size: 12, weight: .medium))
+                            }
+                            .padding(.horizontal, 14)
+                            .frame(minHeight: 40)
+                            .background(.white.opacity(0.10), in: RoundedRectangle(cornerRadius: 8))
+                            .contentShape(Rectangle())
+                        }
                         Button {
                             if showsWideEntry { clean.toggle() }
                             else { setFullscreen(true) }
@@ -1108,19 +1186,107 @@ struct PlayerScreen: View {
                         .accessibilityLabel(showsWideEntry ? (clean ? "退出清屏" : "清屏播放") : "全屏观看")
                     }
                 }
-                if isFeed {
-                    progressLine(labels)
-                        .padding(.horizontal, 10)
-                        .onGeometryChange(for: CGRect.self) { $0.frame(in: .named("player")) } action: {
-                            if !preview { portraitProgressFrame = $0 }
-                        }
-                }
+                .buttonStyle(.plain)
+                .padding(.horizontal, 16)
+                .padding(.bottom, insets.bottom + 1)
             }
-            .buttonStyle(.plain)
-            .padding(.horizontal, isFeed ? 0 : 16)
-            .padding(.bottom, insets.bottom + (isFeed ? 0 : 1))
         }
         .frame(width: size.width, height: size.height, alignment: .bottom)
+    }
+
+    private func feedProgressBar(_ labels: PageLabels, preview: Bool, scrubbing: Bool) -> some View {
+        let elapsed = labels.elapsed
+        let total = labels.duration
+        return GeometryReader { geometry in
+            let width = geometry.size.width
+            let fraction = total > 0 ? max(0, min(1, elapsed / total)) : 0
+            let trackHeight: CGFloat = scrubbing ? 11 : 3
+            let corner: CGFloat = scrubbing ? 5.5 : 1.5
+            let thumbWidth: CGFloat = scrubbing ? 6 : 6
+            let thumbHeight: CGFloat = scrubbing ? 18 : 6
+            ZStack(alignment: .leading) {
+                RoundedRectangle(cornerRadius: corner)
+                    .fill(.white.opacity(scrubbing ? 0.22 : 0.24))
+                    .frame(height: trackHeight)
+                RoundedRectangle(cornerRadius: corner)
+                    .fill(scrubbing ? .white.opacity(0.68) : mint)
+                    .frame(width: max(0, width * fraction), height: trackHeight)
+                if scrubbing || fraction > 0 {
+                    Capsule()
+                        .fill(.white)
+                        .frame(width: thumbWidth, height: thumbHeight)
+                        .shadow(color: .black.opacity(scrubbing ? 0.35 : 0), radius: 2)
+                        .offset(x: max(0, min(width - thumbWidth, width * fraction - thumbWidth / 2)))
+                }
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
+            .contentShape(Rectangle())
+            .highPriorityGesture(
+                DragGesture(minimumDistance: 0)
+                    .onChanged { value in
+                        guard !preview, ready, duration > 0, width > 0 else { return }
+                        if !feedBarScrubbing {
+                            feedBarScrubbing = true
+                            UISelectionFeedbackGenerator().selectionChanged()
+                        }
+                        let target = duration * max(0, min(1, value.location.x / width))
+                        dragPosition = target
+                        requestScrubThumbnail(at: target)
+                    }
+                    .onEnded { value in
+                        guard !preview else { return }
+                        feedDraggedAt = Date()
+                        if ready, duration > 0, width > 0 {
+                            let target = duration * max(0, min(1, value.location.x / width))
+                            seek(to: target)
+                        } else if let target = dragPosition {
+                            seek(to: target)
+                        }
+                        feedBarScrubbing = false
+                        dragPosition = nil
+                        clearScrubThumbnail()
+                    }
+            )
+            .animation(reduceMotion ? nil : .spring(duration: 0.18), value: scrubbing)
+        }
+        .frame(height: 34)
+        .accessibilityElement()
+        .accessibilityLabel("播放进度")
+        .accessibilityValue("\(clock(elapsed)) / \(clock(total))")
+        .accessibilityAdjustableAction { direction in
+            if direction == .increment { seek(to: position + 10) }
+            else if direction == .decrement { seek(to: position - 10) }
+        }
+    }
+
+    private func requestScrubThumbnail(at seconds: Double) {
+        let bucket = Int((seconds * 2).rounded())
+        guard bucket != lastScrubBucket, let asset = player.currentItem?.asset else { return }
+        lastScrubBucket = bucket
+        scrubPreviewTask?.cancel()
+        let time = CMTime(seconds: max(0, seconds), preferredTimescale: 600)
+        scrubPreviewTask = Task.detached(priority: .userInitiated) {
+            let generator = AVAssetImageGenerator(asset: asset)
+            generator.appliesPreferredTrackTransform = true
+            generator.maximumSize = CGSize(width: 320, height: 180)
+            let tolerance = CMTime(seconds: 0.5, preferredTimescale: 600)
+            generator.requestedTimeToleranceBefore = tolerance
+            generator.requestedTimeToleranceAfter = tolerance
+            let image = try? await generator.image(at: time).image
+            guard !Task.isCancelled, let image else { return }
+            await MainActor.run {
+                if self.isFeedScrubbing {
+                    self.scrubThumbnail = image
+                }
+            }
+        }
+    }
+
+    private func clearScrubThumbnail() {
+        scrubPreviewTask?.cancel()
+        scrubPreviewTask = nil
+        scrubThumbnail = nil
+        lastScrubBucket = -1
     }
 
     private func episodeActions(_ labels: PageLabels) -> some View {
@@ -1482,7 +1648,9 @@ struct PlayerScreen: View {
             let leftEdge = landscape ? max(side, videoRect.minX + 45) : side
             let rightEdge = landscape ? max(side, size.width - videoRect.maxX + 45) : side
             return ready && wantsPlayback && foreground && !controlsLocked && panel == nil &&
-                gesture == nil && pagingTo == nil && feedTurnID == nil && pageOffset == 0 &&
+                gesture == nil && !feedBarScrubbing && dragPosition == nil &&
+                pagingTo == nil && feedTurnID == nil && pageOffset == 0 &&
+                !(isFeed && !fullscreen && portraitProgressFrame.insetBy(dx: -16, dy: -20).contains(point)) &&
                 (point.x < max(leftEdge, insets.leading + 24) ||
                  point.x > size.width - max(rightEdge, insets.trailing + 24))
         } onPress: { state, point in
@@ -1722,6 +1890,9 @@ struct PlayerScreen: View {
         let y = drag.translation.height
         if size.width > size.height, fullscreenControlsVisible,
            landscapeProgressFrame.contains(drag.startLocation) { return }
+        if isFeed && !fullscreen && (feedBarScrubbing || portraitProgressFrame.insetBy(dx: -12, dy: -16).contains(drag.startLocation)) {
+            return
+        }
         if gesture == nil {
             if abs(x) > abs(y) {
                 if !isFeed, !fullscreen, size.width < size.height,
@@ -1766,7 +1937,11 @@ struct PlayerScreen: View {
         case .seek(let start):
             let seconds = min(duration, max(0, start + x / size.width * min(duration, 120)))
             dragPosition = seconds
-            showFeedback(.seek(seconds))
+            if isFeed && !fullscreen {
+                requestScrubThumbnail(at: seconds)
+            } else {
+                showFeedback(.seek(seconds))
+            }
         case .brightness(let start):
             let level = min(1, max(0, start - y / (size.height * 0.55)))
             UIScreen.mainForPlayback?.brightness = level
@@ -1894,6 +2069,8 @@ struct PlayerScreen: View {
         if case .episodes = gesture, fullscreen { scheduleFullscreenControlsHide() }
         gesture = nil
         dragPosition = nil
+        feedBarScrubbing = false
+        clearScrubThumbnail()
         settlePage()
         dismissFeedback()
     }
@@ -2116,6 +2293,9 @@ struct PlayerScreen: View {
         // the labels belonging to the selected work change.
         save()
         discardItem()
+        feedBarScrubbing = false
+        dragPosition = nil
+        clearScrubThumbnail()
         danmakuTask?.cancel()
         danmakuEpisode = nil
         bullets.clear()
@@ -2350,6 +2530,9 @@ struct PlayerScreen: View {
         if fullscreenLandscape { PlayerOrientationDelegate.setFullscreen(false) }
         onFullscreenChange?(false)
         onSpeedHoldChange?(false)
+        onScrubbingChange?(false)
+        feedBarScrubbing = false
+        clearScrubThumbnail()
         if let timeObserver { player.removeTimeObserver(timeObserver) }
         timeObserver = nil
         discardItem()

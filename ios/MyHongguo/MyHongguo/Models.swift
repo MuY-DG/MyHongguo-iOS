@@ -438,6 +438,7 @@ final class WatchLibrary: ObservableObject {
 
     private var sessionChecked = false
     private var sessionGeneration = 0
+    private var hydratedCoverIDs: Set<String> = []
     private var cloudHistoryBySeries: [String: CloudProgressItem] = [:]
     private var cloudFavoriteIDs: Set<String> = []
     private var uploadBusy = false
@@ -576,13 +577,16 @@ final class WatchLibrary: ObservableObject {
         sessionChecked = true
         do {
             let state: AccountStateDTO = try await HongguoAPI.call(Request(action: "account_state"))
-            guard state.signedIn else { return }
-            signedIn = true
-            account = state.account
-            await refreshCloud()
+            if state.signedIn {
+                signedIn = true
+                account = state.account
+                await refreshCloud()
+                return
+            }
         } catch {
             // Anonymous mode stays ready even if reading saved account fails.
         }
+        await hydrateMissingCovers()
     }
 
     func completeLogin(with account: HongguoAccount) {
@@ -651,6 +655,7 @@ final class WatchLibrary: ObservableObject {
         }
         self.cloudError = errors.first
         rebuildMergedLists()
+        Task { await hydrateMissingCovers() }
     }
 
     func logout() async -> String? {
@@ -688,7 +693,7 @@ final class WatchLibrary: ObservableObject {
         let currentlyFavorite = entry(for: series)?.favorite == true
         let nextFavorite = !currentlyFavorite
         var entry = entries[series.id] ?? Entry(series: series)
-        entry.series = series
+        entry.series = mergeSeries(existing: entry.series, incoming: series)
         entry.favorite = nextFavorite
         if !entry.favorite && entry.watchedAt == nil {
             entries.removeValue(forKey: series.id)
@@ -736,7 +741,7 @@ final class WatchLibrary: ObservableObject {
         let previousHead = recent.first
         let sameHeadAndEpisode = previousHead?.series.id == series.id && previousHead?.episodeIndex == episode.index
         var entry = entries[series.id] ?? Entry(series: series)
-        entry.series = series
+        entry.series = mergeSeries(existing: entry.series, incoming: series)
         entry.episodeID = episode.id
         entry.episodeIndex = episode.index
         entry.positions[episode.id] = seconds
@@ -894,14 +899,100 @@ final class WatchLibrary: ObservableObject {
         return out
     }
 
+    private func mergeSeries(existing: Series, incoming: Series) -> Series {
+        var out = existing
+        if !incoming.id.isEmpty { out.id = incoming.id }
+        if !incoming.title.isEmpty { out.title = incoming.title }
+        if !incoming.coverURL.isEmpty &&
+            (out.coverURL.isEmpty || !PosterLoader.isSignedURLExpired(incoming.coverURL)) {
+            out.coverURL = incoming.coverURL
+        }
+        if !incoming.abstract.isEmpty { out.abstract = incoming.abstract }
+        if !incoming.score.isEmpty { out.score = incoming.score }
+        if !incoming.category.isEmpty { out.category = incoming.category }
+        if !incoming.statusText.isEmpty { out.statusText = incoming.statusText }
+        if incoming.episodeCount > 0 { out.episodeCount = incoming.episodeCount }
+        if incoming.releaseStatus != 0 { out.releaseStatus = incoming.releaseStatus }
+        if let tags = incoming.tags, !tags.isEmpty { out.tags = tags }
+        if let actors = incoming.actors, !actors.isEmpty { out.actors = actors }
+        if let ct = incoming.contentType, ct > 0 { out.contentType = ct }
+        return out
+    }
+
     private func fillSeries(_ base: Series, from extra: Series) -> Series {
         var out = base
         if out.title.isEmpty { out.title = extra.title }
-        if out.coverURL.isEmpty { out.coverURL = extra.coverURL }
+        if !extra.coverURL.isEmpty &&
+            (out.coverURL.isEmpty || PosterLoader.isSignedURLExpired(out.coverURL) || !PosterLoader.isSignedURLExpired(extra.coverURL)) {
+            out.coverURL = extra.coverURL
+        }
         if out.abstract.isEmpty { out.abstract = extra.abstract }
         if out.episodeCount == 0 { out.episodeCount = extra.episodeCount }
         if out.contentType == nil || out.contentType == 0 { out.contentType = extra.contentType }
         return out
+    }
+
+    /// Backfills missing or expired cover URLs for saved history/favorites using series_batch.
+    func hydrateMissingCovers() async {
+        var needIDs: [String] = []
+        var seen: Set<String> = []
+        for item in recent + favorites {
+            let id = item.series.id
+            guard !id.isEmpty, !id.hasPrefix("reservation:"),
+                  !hydratedCoverIDs.contains(id), seen.insert(id).inserted else { continue }
+            let url = item.series.coverURL
+            let needsCover = url.isEmpty || (PosterLoader.cached(url) == nil && PosterLoader.isSignedURLExpired(url))
+            if needsCover {
+                needIDs.append(id)
+            }
+        }
+        guard !needIDs.isEmpty else { return }
+        hydratedCoverIDs.formUnion(needIDs)
+
+        var updatedAny = false
+        for start in stride(from: 0, to: needIDs.count, by: 20) {
+            guard !Task.isCancelled else { return }
+            let batch = Array(needIDs[start..<min(start + 20, needIDs.count)])
+            guard let details: [Series] = try? await HongguoAPI.items(
+                Request(action: "series_batch", seriesIDs: batch)
+            ) else { continue }
+            for detail in details where !detail.id.isEmpty && !detail.coverURL.isEmpty {
+                if var local = entries[detail.id] {
+                    local.series = mergeSeries(existing: local.series, incoming: detail)
+                    entries[detail.id] = local
+                    updatedAny = true
+                }
+                if let cloud = cloudHistoryBySeries[detail.id] {
+                    let healed = CloudProgressItem(
+                        series: mergeSeries(existing: cloud.series, incoming: detail),
+                        episodeID: cloud.episodeID,
+                        episodeIndex: cloud.episodeIndex,
+                        positionMS: cloud.positionMS,
+                        durationMS: cloud.durationMS,
+                        updatedAt: cloud.updatedAt,
+                        episodeCount: max(cloud.episodeCount, detail.episodeCount),
+                        bookType: cloud.bookType
+                    )
+                    cloudHistoryBySeries[detail.id] = healed
+                    if let idx = cloudHistory.firstIndex(where: { $0.series.id == detail.id }) {
+                        cloudHistory[idx] = healed
+                    }
+                    updatedAny = true
+                }
+                if let idx = cloudFavorites.firstIndex(where: { $0.series.id == detail.id }) {
+                    let fav = cloudFavorites[idx]
+                    cloudFavorites[idx] = CloudFavoriteItem(
+                        series: mergeSeries(existing: fav.series, incoming: detail),
+                        collectedAt: fav.collectedAt
+                    )
+                    updatedAny = true
+                }
+            }
+        }
+        if updatedAny {
+            save()
+            rebuildMergedLists()
+        }
     }
 
     private func enqueueCloudUpload(_ item: PendingUpload) {

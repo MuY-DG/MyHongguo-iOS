@@ -257,6 +257,33 @@ func TestFeedDiscoverStrictlySeparatesLiveActionAndComic(t *testing.T) {
 	}
 }
 
+func TestSeriesBatchAction(t *testing.T) {
+	fake := &fakeCatalogService{
+		batchDetails: []hg.Series{
+			{ID: "1", Title: "剧A", CoverURL: "https://example.test/a.jpg"},
+			{ID: "2", Title: "剧B", CoverURL: "https://example.test/b.jpg"},
+		},
+	}
+	s := service{client: fake}
+
+	empty, err := s.call(context.Background(), request{Action: "series_batch"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(empty.([]hg.Series)) != 0 {
+		t.Fatalf("expected empty batch result, got %+v", empty)
+	}
+
+	got, err := s.call(context.Background(), request{Action: "series_batch", SeriesIDs: []string{"1", "2"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	items := got.([]hg.Series)
+	if len(items) != 2 || items[0].CoverURL != "https://example.test/a.jpg" {
+		t.Fatalf("unexpected series_batch result: %+v", items)
+	}
+}
+
 type fakeAccountClient struct {
 	loggedIn     bool
 	account      hg.Account

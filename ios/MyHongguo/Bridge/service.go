@@ -30,6 +30,7 @@ type request struct {
 	Filter       string
 	Cursor       string
 	SeriesID     string
+	SeriesIDs    []string
 	EpisodeID    string
 	CommentID    string
 	UserID       string
@@ -117,6 +118,11 @@ func (s *service) call(ctx context.Context, r request) (any, error) {
 		return s.client.NewReleases(ctx, r.Date, r.Cursor)
 	case "series":
 		return s.client.GetSeries(ctx, r.SeriesID)
+	case "series_batch":
+		if len(r.SeriesIDs) == 0 {
+			return []hg.Series{}, nil
+		}
+		return s.client.GetSeriesBatch(ctx, r.SeriesIDs)
 	case "episodes":
 		return s.client.ListEpisodes(ctx, r.SeriesID)
 	case "seasons":

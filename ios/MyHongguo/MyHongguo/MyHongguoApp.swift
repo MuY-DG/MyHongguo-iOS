@@ -28,6 +28,7 @@ final class PlayerOrientationDelegate: NSObject, UIApplicationDelegate {
 struct MyHongguoApp: App {
     @UIApplicationDelegateAdaptor(PlayerOrientationDelegate.self) private var orientationDelegate
     @StateObject private var library = WatchLibrary()
+    @StateObject private var rankings = RankingsStore()
     @State private var player: PlayerSelection?
     @State private var loadingSeries: Series?
     @State private var pendingSeries: Series?
@@ -65,7 +66,7 @@ struct MyHongguoApp: App {
                 .tabItem { Label("首页", systemImage: "play.rectangle") }.tag(Tab.home)
                 NavigationStack { BrowseView().modifier(Destinations(openPlayer: play)) }
                     .tabItem { Label("剧场", systemImage: "safari") }.tag(Tab.browse)
-                NavigationStack { RankingsView().modifier(Destinations(openPlayer: play)) }
+                NavigationStack { RankingsView(store: rankings).modifier(Destinations(openPlayer: play)) }
                     .tabItem { Label("榜单", systemImage: "chart.line.uptrend.xyaxis") }.tag(Tab.rank)
                 NavigationStack { LibraryView(onOpenBrowse: { tab = .browse }).modifier(Destinations(openPlayer: play)) }
                     .tabItem { Label("我的", systemImage: "person") }.tag(Tab.mine)
@@ -82,6 +83,7 @@ struct MyHongguoApp: App {
             .environment(\.playSeries, playSeries)
             .preferredColorScheme(appearance == "dark" ? .dark : appearance == "light" ? .light : nil)
             .task { await library.restoreSession() }
+            .task { await rankings.prewarmAfterLaunch() }
             .overlay {
                 if loadingSeries != nil {
                     ZStack {

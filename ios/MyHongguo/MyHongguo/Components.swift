@@ -152,9 +152,36 @@ enum PosterLoader {
         return dir
     }()
 
+    private static let volatileQueryKeys: Set<String> = [
+        "x-expires", "x-signature", "rk3s", "l", "expires", "signature", "token", "policy", "x-tos-signature"
+    ]
+
+    static func cacheKey(for rawURL: String) -> String {
+        guard !rawURL.isEmpty, var components = URLComponents(string: rawURL),
+              components.scheme != nil, components.host != nil else {
+            return rawURL
+        }
+        if let items = components.queryItems {
+            let stable = items.filter { !volatileQueryKeys.contains($0.name.lowercased()) }
+            components.queryItems = stable.isEmpty ? nil : stable
+        }
+        return components.string ?? rawURL
+    }
+
+    static func isSignedURLExpired(_ rawURL: String) -> Bool {
+        guard !rawURL.isEmpty, let components = URLComponents(string: rawURL),
+              let items = components.queryItems else { return false }
+        for item in items where item.name.lowercased() == "x-expires" || item.name.lowercased() == "expires" {
+            if let value = item.value, let ts = Int64(value), ts > 1_000_000_000 {
+                return ts <= Int64(Date().timeIntervalSince1970) + 60
+            }
+        }
+        return false
+    }
+
     static func cached(_ url: String) -> CGImage? {
         guard !url.isEmpty else { return nil }
-        return cache.object(forKey: url as NSString)
+        return cache.object(forKey: cacheKey(for: url) as NSString)
     }
 
     static func prewarm(_ url: String) async {
@@ -164,23 +191,24 @@ enum PosterLoader {
 
     static func load(_ url: String) async throws -> CGImage? {
         guard !url.isEmpty else { return nil }
-        if let hit = cached(url) { return hit }
-        return try await flights.run(url) {
-            if let hit = cached(url) { return hit }
-            if let diskImage = loadFromDisk(url) {
-                storeMemory(diskImage, for: url)
+        let key = cacheKey(for: url)
+        if let hit = cache.object(forKey: key as NSString) { return hit }
+        return try await flights.run(key) {
+            if let hit = cache.object(forKey: key as NSString) { return hit }
+            if let diskImage = loadFromDisk(key: key) {
+                storeMemory(diskImage, forKey: key)
                 return diskImage
             }
             let data: Data = try await HongguoAPI.call(Request(action: "image", query: url))
             guard let image = decodeThumbnail(from: data) else { return nil }
-            storeMemory(image, for: url)
-            saveToDisk(data, for: url)
+            storeMemory(image, forKey: key)
+            saveToDisk(data, forKey: key)
             return image
         }
     }
 
-    private static func storeMemory(_ image: CGImage, for url: String) {
-        cache.setObject(image, forKey: url as NSString, cost: image.bytesPerRow * image.height)
+    private static func storeMemory(_ image: CGImage, forKey key: String) {
+        cache.setObject(image, forKey: key as NSString, cost: image.bytesPerRow * image.height)
     }
 
     private static func decodeThumbnail(from data: Data) -> CGImage? {
@@ -192,21 +220,21 @@ enum PosterLoader {
         ] as CFDictionary)
     }
 
-    private static func diskPath(for url: String) -> URL? {
+    private static func diskPath(forKey key: String) -> URL? {
         guard let dir = diskDirectory else { return nil }
-        let digest = SHA256.hash(data: Data(url.utf8))
+        let digest = SHA256.hash(data: Data(key.utf8))
         let name = digest.map { String(format: "%02x", $0) }.joined()
         return dir.appending(path: name)
     }
 
-    private static func loadFromDisk(_ url: String) -> CGImage? {
-        guard let path = diskPath(for: url),
+    private static func loadFromDisk(key: String) -> CGImage? {
+        guard let path = diskPath(forKey: key),
               let data = try? Data(contentsOf: path, options: .mappedIfSafe) else { return nil }
         return decodeThumbnail(from: data)
     }
 
-    private static func saveToDisk(_ data: Data, for url: String) {
-        guard let path = diskPath(for: url), data.count <= 4 * 1024 * 1024 else { return }
+    private static func saveToDisk(_ data: Data, forKey key: String) {
+        guard let path = diskPath(forKey: key), data.count <= 4 * 1024 * 1024 else { return }
         try? data.write(to: path, options: .atomic)
     }
 }
@@ -216,10 +244,11 @@ struct PosterImage: View {
     var ratio: CGFloat = 3.0 / 4.0
     var radius: CGFloat = 13
     @State private var image: CGImage?
-    @State private var loadedURL = ""
+    @State private var loadedKey = ""
 
     var body: some View {
-        let displayed = (loadedURL == url ? image : nil) ?? PosterLoader.cached(url)
+        let key = PosterLoader.cacheKey(for: url)
+        let displayed = (loadedKey == key ? image : nil) ?? PosterLoader.cached(url)
         RoundedRectangle(cornerRadius: radius)
             .fill(Color.primary.opacity(0.075))
             .aspectRatio(ratio, contentMode: .fit)
@@ -237,26 +266,26 @@ struct PosterImage: View {
             }
             .clipShape(RoundedRectangle(cornerRadius: radius))
             .accessibilityHidden(true)
-            .task(id: url) {
+            .task(id: key) {
                 guard !url.isEmpty else {
                     image = nil
-                    loadedURL = ""
+                    loadedKey = ""
                     return
                 }
                 if let hit = PosterLoader.cached(url) {
-                    if loadedURL != url || image == nil {
+                    if loadedKey != key || image == nil {
                         image = hit
-                        loadedURL = url
+                        loadedKey = key
                     }
                     return
                 }
-                if loadedURL != url {
+                if loadedKey != key {
                     image = nil
-                    loadedURL = ""
+                    loadedKey = ""
                 }
                 guard let resolved = try? await PosterLoader.load(url), !Task.isCancelled else { return }
                 image = resolved
-                loadedURL = url
+                loadedKey = key
             }
     }
 }

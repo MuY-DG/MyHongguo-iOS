@@ -129,90 +129,653 @@ private struct ReleaseFeed: View {
     }
 }
 
+@MainActor
+final class RankingsStore: ObservableObject {
+    struct BoardKey: Hashable {
+        let content: String
+        let board: String
+    }
+
+    struct BoardState {
+        var items: [RankItem] = []
+        var cursor: String? = nil
+        var hasMore = false
+        var loading = false
+        var error: String? = nil
+        var fetchedAt: Date? = nil
+    }
+
+    @Published private(set) var contents: [RankContent] = []
+    @Published var selectedContent = ""
+    @Published var selectedBoard = ""
+    @Published private(set) var boards: [BoardKey: BoardState] = [:]
+    @Published private(set) var detailsBySeriesID: [String: Series] = [:]
+
+    private static let cacheTTL: TimeInterval = 10 * 60
+    private var enrichingIDs: Set<String> = []
+    private var inFlightKeys: Set<BoardKey> = []
+
+    var activeContent: RankContent? {
+        if !selectedContent.isEmpty, let match = contents.first(where: { $0.id == selectedContent }) {
+            return match
+        }
+        return contents.first(where: \.selected) ?? contents.first
+    }
+
+    var activeBoard: RankBoard? {
+        guard let content = activeContent, let list = content.boards, !list.isEmpty else { return nil }
+        if !selectedBoard.isEmpty, let match = list.first(where: { $0.id == selectedBoard }) {
+            return match
+        }
+        return list.first(where: \.selected) ?? list.first
+    }
+
+    var currentKey: BoardKey {
+        BoardKey(content: activeContent?.id ?? selectedContent,
+                 board: activeBoard?.id ?? selectedBoard)
+    }
+
+    var currentState: BoardState {
+        boards[currentKey] ?? boards[BoardKey(content: selectedContent, board: selectedBoard)] ?? BoardState()
+    }
+
+    func prewarmAfterLaunch() async {
+        do { try await Task.sleep(for: .milliseconds(1_400)) } catch { return }
+        guard !Task.isCancelled else { return }
+        await ensureLoaded()
+    }
+
+    func selectContent(_ id: String) {
+        guard id != activeContent?.id else { return }
+        selectedContent = id
+        let content = contents.first(where: { $0.id == id })
+        selectedBoard = content?.boards?.first(where: \.selected)?.id ?? content?.boards?.first?.id ?? ""
+        Task { await ensureLoaded() }
+    }
+
+    func selectBoard(_ id: String) {
+        guard id != activeBoard?.id else { return }
+        if selectedContent.isEmpty, let active = activeContent {
+            selectedContent = active.id
+        }
+        selectedBoard = id
+        Task { await ensureLoaded() }
+    }
+
+    func ensureLoaded(force: Bool = false) async {
+        let key = currentKey
+        if !force, let existing = boards[key], !existing.items.isEmpty,
+           let fetched = existing.fetchedAt, Date().timeIntervalSince(fetched) < Self.cacheTTL {
+            return
+        }
+        guard !inFlightKeys.contains(key) else { return }
+        await fetch(key: key, reset: true)
+    }
+
+    func loadMore() async {
+        let key = currentKey
+        guard !inFlightKeys.contains(key),
+              let existing = boards[key],
+              !existing.loading, existing.hasMore, let cursor = existing.cursor, !cursor.isEmpty else { return }
+        await fetch(key: key, reset: false, cursor: cursor)
+    }
+
+    private func fetch(key: BoardKey, reset: Bool, cursor: String = "") async {
+        inFlightKeys.insert(key)
+        var state = boards[key] ?? BoardState()
+        state.loading = true
+        state.error = nil
+        boards[key] = state
+
+        defer { inFlightKeys.remove(key) }
+
+        do {
+            let page: RankPage = try await HongguoAPI.call(
+                Request(action: "rank", cursor: cursor, content: key.content, board: key.board)
+            )
+            if let values = page.contents, !values.isEmpty {
+                contents = values
+            }
+            let resolvedKey = BoardKey(
+                content: page.content.nonempty ?? key.content,
+                board: page.board.nonempty ?? key.board
+            )
+            if selectedContent.isEmpty && !resolvedKey.content.isEmpty {
+                selectedContent = resolvedKey.content
+            }
+            if selectedBoard.isEmpty && !resolvedKey.board.isEmpty {
+                selectedBoard = resolvedKey.board
+            }
+
+            var updated = boards[resolvedKey] ?? (resolvedKey == key ? state : BoardState())
+            let incoming = page.items ?? []
+            if reset {
+                updated.items = incoming
+            } else {
+                var seen = Set(updated.items.map(\.id))
+                for item in incoming where seen.insert(item.id).inserted {
+                    updated.items.append(item)
+                }
+            }
+            updated.cursor = (page.hasMore && !page.cursor.isEmpty && page.cursor != cursor) ? page.cursor : nil
+            updated.hasMore = updated.cursor != nil
+            updated.loading = false
+            updated.error = nil
+            updated.fetchedAt = Date()
+            boards[resolvedKey] = updated
+            if resolvedKey != key {
+                boards.removeValue(forKey: key)
+            }
+
+            // Prewarm top covers and enrich series details without blocking first paint.
+            let freshItems = incoming
+            Task(priority: .utility) { [weak self] in
+                await self?.enrich(freshItems)
+            }
+            for item in incoming.prefix(6) {
+                let url = item.seriesID.isEmpty ? item.avatarURL : item.coverURL
+                if !url.isEmpty {
+                    Task(priority: .utility) { await PosterLoader.prewarm(url) }
+                }
+            }
+        } catch {
+            guard !(error is CancellationError) else {
+                var clean = boards[key] ?? state
+                clean.loading = false
+                boards[key] = clean
+                return
+            }
+            var failed = boards[key] ?? state
+            failed.loading = false
+            failed.error = error.localizedDescription
+            boards[key] = failed
+        }
+    }
+
+    private func enrich(_ items: [RankItem]) async {
+        var ids: [String] = []
+        var seen: Set<String> = []
+        for item in items {
+            let id = item.seriesID
+            guard !id.isEmpty, detailsBySeriesID[id] == nil,
+                  !enrichingIDs.contains(id), seen.insert(id).inserted else { continue }
+            ids.append(id)
+        }
+        guard !ids.isEmpty else { return }
+        enrichingIDs.formUnion(ids)
+        defer { enrichingIDs.subtract(ids) }
+
+        for start in stride(from: 0, to: ids.count, by: 20) {
+            guard !Task.isCancelled else { return }
+            let chunk = Array(ids[start..<min(start + 20, ids.count)])
+            guard let details: [Series] = try? await HongguoAPI.items(
+                Request(action: "series_batch", seriesIDs: chunk)
+            ) else { continue }
+            for detail in details where !detail.id.isEmpty {
+                detailsBySeriesID[detail.id] = detail
+            }
+        }
+    }
+}
+
 struct RankingsView: View {
-    @StateObject private var feed = Feed<RankPage>()
-    @State private var contents: [RankContent] = []
-    @State private var selection = RankSelection()
+    @ObservedObject var store: RankingsStore
+    @Environment(\.colorScheme) private var scheme
+    @Environment(\.playSeries) private var playSeries
 
-    private struct RankSelection: Hashable {
-        var content = ""
-        var board = ""
+    private struct BannerPalette {
+        let top: Color
+        let middle: Color
+        let accent: Color
+        let darkTop: Color
+        let darkMiddle: Color
     }
 
-    private var current: RankContent? {
-        let id = selection.content.isEmpty ? feed.page?.content : selection.content
-        return contents.first(where: { $0.id == id }) ?? contents.first(where: \.selected) ?? contents.first
+    private var boardName: String {
+        store.activeBoard?.name ?? "推荐榜"
     }
 
-    private var currentBoard: String? {
-        if !selection.board.isEmpty { return selection.board }
-        return feed.page?.board.nonempty ?? current?.boards?.first(where: \.selected)?.id ?? current?.boards?.first?.id
+    private var contentName: String {
+        store.activeContent?.name ?? "全部"
+    }
+
+    private var todayLabel: String {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "zh_CN")
+        formatter.dateFormat = "M月d日"
+        return formatter.string(from: Date())
+    }
+
+    private var palette: BannerPalette {
+        let id = store.activeBoard?.id ?? ""
+        if id.contains("new_rank") {
+            return BannerPalette(
+                top: Color(red: 0.25, green: 0.62, blue: 0.72),
+                middle: Color(red: 0.74, green: 0.87, blue: 0.88),
+                accent: Color(red: 0.96, green: 0.74, blue: 0.36),
+                darkTop: Color(red: 0.08, green: 0.24, blue: 0.30),
+                darkMiddle: Color(red: 0.07, green: 0.14, blue: 0.18)
+            )
+        }
+        if id.contains("hot_play") || id.contains("hot_search") {
+            return BannerPalette(
+                top: Color(red: 0.92, green: 0.45, blue: 0.32),
+                middle: Color(red: 0.99, green: 0.86, blue: 0.78),
+                accent: Color(red: 1.00, green: 0.84, blue: 0.56),
+                darkTop: Color(red: 0.34, green: 0.14, blue: 0.11),
+                darkMiddle: Color(red: 0.17, green: 0.09, blue: 0.09)
+            )
+        }
+        if id.contains("subscribe") || id.contains("followed") || store.activeContent?.id == "comic_series_rank" {
+            return BannerPalette(
+                top: Color(red: 0.44, green: 0.47, blue: 0.86),
+                middle: Color(red: 0.84, green: 0.86, blue: 0.98),
+                accent: Color(red: 0.72, green: 0.88, blue: 1.00),
+                darkTop: Color(red: 0.15, green: 0.16, blue: 0.34),
+                darkMiddle: Color(red: 0.10, green: 0.10, blue: 0.19)
+            )
+        }
+        if id.contains("prestige") || id.contains("must_watch") {
+            return BannerPalette(
+                top: Color(red: 0.78, green: 0.56, blue: 0.24),
+                middle: Color(red: 0.97, green: 0.91, blue: 0.78),
+                accent: Color(red: 1.00, green: 0.90, blue: 0.62),
+                darkTop: Color(red: 0.29, green: 0.21, blue: 0.10),
+                darkMiddle: Color(red: 0.15, green: 0.12, blue: 0.08)
+            )
+        }
+        return BannerPalette(
+            top: Color(red: 0.28, green: 0.78, blue: 0.64),
+            middle: Color(red: 0.75, green: 0.94, blue: 0.88),
+            accent: Color(red: 0.98, green: 0.89, blue: 0.54),
+            darkTop: Color(red: 0.08, green: 0.29, blue: 0.24),
+            darkMiddle: Color(red: 0.07, green: 0.15, blue: 0.14)
+        )
+    }
+
+    private var sheetBackground: Color {
+        scheme == .dark ? Color(white: 0.08) : .white
+    }
+
+    private var bannerBackdrop: some View {
+        ZStack(alignment: .top) {
+            (scheme == .dark ? palette.darkMiddle : palette.middle)
+            LinearGradient(
+                colors: scheme == .dark
+                    ? [palette.darkTop, palette.darkMiddle]
+                    : [palette.top, palette.middle],
+                startPoint: .topLeading,
+                endPoint: .bottomTrailing
+            )
+            .frame(height: 250)
+            .overlay(alignment: .topTrailing) {
+                ZStack {
+                    Circle()
+                        .fill(palette.accent.opacity(scheme == .dark ? 0.22 : 0.42))
+                        .frame(width: 170, height: 170)
+                        .blur(radius: 26)
+                        .offset(x: 34, y: -14)
+                    RoundedRectangle(cornerRadius: 28)
+                        .strokeBorder(.white.opacity(scheme == .dark ? 0.12 : 0.36), lineWidth: 10)
+                        .frame(width: 148, height: 84)
+                        .rotationEffect(.degrees(-22))
+                        .offset(x: 18, y: 26)
+                }
+                .clipped()
+                .allowsHitTesting(false)
+            }
+        }
+        .ignoresSafeArea()
+        .animation(.easeInOut(duration: 0.25), value: store.activeBoard?.id)
     }
 
     var body: some View {
-        ScrollView {
-            LazyVStack(alignment: .leading, spacing: 13) {
-                ScreenHeading(title: "榜单")
-                if !contents.isEmpty {
-                    ChipRow(items: contents) { content in
-                        Button {
-                            if content.id != current?.id { selection = RankSelection(content: content.id) }
-                        } label: {
-                            Pill(title: content.name, selected: content.id == current?.id)
-                        }.buttonStyle(.plain)
+        GeometryReader { geometry in
+            ZStack(alignment: .top) {
+                bannerBackdrop
+
+                ScrollView {
+                    VStack(spacing: 0) {
+                        bannerHeader
+                            .padding(.horizontal, 18)
+                            .padding(.top, 14)
+                            .padding(.bottom, 16)
+
+                        rankingSheet(minHeight: max(500, geometry.size.height - 110))
                     }
                 }
-                if let content = current, let boards = content.boards, !boards.isEmpty {
-                    ChipRow(items: boards) { board in
-                        Button { selection = RankSelection(content: content.id, board: board.id) } label: {
-                            Pill(title: board.name, selected: board.id == currentBoard)
-                        }.buttonStyle(.plain)
+                .scrollIndicators(.hidden)
+            }
+        }
+        .toolbar(.hidden, for: .navigationBar)
+        .task { await store.ensureLoaded() }
+    }
+
+    private var bannerHeader: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 6) {
+                Text("《")
+                    .font(.system(size: 26, weight: .bold))
+                    .foregroundStyle(.primary.opacity(0.65))
+                Text("红果\(boardName)")
+                    .font(.system(size: 26, weight: .heavy))
+                    .foregroundStyle(.primary)
+                Text("》")
+                    .font(.system(size: 26, weight: .bold))
+                    .foregroundStyle(.primary.opacity(0.65))
+            }
+            .accessibilityAddTraits(.isHeader)
+
+            Text("\(todayLabel)已更新 · \(contentName) · 实时榜单排行")
+                .font(.system(size: 13, weight: .medium))
+                .foregroundStyle(.primary.opacity(0.68))
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private func rankingSheet(minHeight: CGFloat) -> some View {
+        let state = store.currentState
+        return VStack(alignment: .leading, spacing: 14) {
+            // Dynamic server-returned Content tabs (全部 / 系列剧 / 漫剧 / 真人剧 / AI剧)
+            if !store.contents.isEmpty {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 22) {
+                        ForEach(store.contents) { content in
+                            let selected = content.id == store.activeContent?.id
+                            Button { store.selectContent(content.id) } label: {
+                                Text(content.name)
+                                    .font(.system(size: selected ? 17 : 16, weight: selected ? .bold : .medium))
+                                    .foregroundStyle(selected ? Color.primary : .secondary)
+                                    .frame(minHeight: 34)
+                                    .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityAddTraits(selected ? .isSelected : [])
+                        }
                     }
                 }
-                ForEach(feed.items) { item in
-                    if !item.seriesID.isEmpty {
-                        row(item)
+            }
+
+            // Dynamic server-returned Board pills (推荐榜 / 热播榜 / 臻果榜 / 预约榜 / 新剧榜 ...)
+            if let boards = store.activeContent?.boards, !boards.isEmpty {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 8) {
+                        ForEach(boards) { board in
+                            let selected = board.id == store.activeBoard?.id
+                            rankBoardPill(board.name, selected: selected) {
+                                store.selectBoard(board.id)
+                            }
+                        }
+                    }
+                }
+            }
+
+            if let err = state.error, state.items.isEmpty {
+                FailureView(message: err) { Task { await store.ensureLoaded(force: true) } }
+                    .padding(.top, 28)
+            } else if state.loading && state.items.isEmpty {
+                VStack(spacing: 12) {
+                    ProgressView()
+                    Text("正在加载\(boardName)…")
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                }
+                .frame(maxWidth: .infinity)
+                .padding(.top, 64)
+            } else {
+                LazyVStack(alignment: .leading, spacing: 16) {
+                    ForEach(state.items) { item in
+                        rankRow(item)
+                    }
+
+                    if state.hasMore {
+                        HStack {
+                            Spacer()
+                            if state.loading {
+                                ProgressView().controlSize(.small)
+                            } else {
+                                Text("加载更多…")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                            Spacer()
+                        }
+                        .padding(.vertical, 12)
+                        .onAppear { Task { await store.loadMore() } }
+                    } else if !state.items.isEmpty {
+                        Text("已展示全部榜单")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 10)
+                    }
+                }
+            }
+        }
+        .padding(.horizontal, 16)
+        .padding(.top, 16)
+        .padding(.bottom, 28)
+        .frame(maxWidth: .infinity, minHeight: minHeight, alignment: .topLeading)
+        .background(alignment: .top) {
+            UnevenRoundedRectangle(topLeadingRadius: 22, topTrailingRadius: 22)
+                .fill(sheetBackground)
+                .padding(.bottom, -600)
+        }
+    }
+
+    private func rankBoardPill(_ title: String, selected: Bool, action: @escaping () -> Void) -> some View {
+        let activeFill = scheme == .dark
+            ? HongguoStyle.coral.opacity(0.24)
+            : Color(red: 1.0, green: 0.94, blue: 0.90)
+        let activeInk = scheme == .dark
+            ? HongguoStyle.warm
+            : Color(red: 0.88, green: 0.35, blue: 0.16)
+        let idleFill = Color.primary.opacity(scheme == .dark ? 0.08 : 0.05)
+        return Button(action: action) {
+            Text(title)
+                .font(.system(size: 13, weight: selected ? .semibold : .medium))
+                .foregroundStyle(selected ? activeInk : .primary.opacity(0.8))
+                .padding(.horizontal, 13)
+                .frame(height: 32)
+                .background(selected ? activeFill : idleFill, in: RoundedRectangle(cornerRadius: 8))
+        }
+        .buttonStyle(.plain)
+        .accessibilityAddTraits(selected ? .isSelected : [])
+    }
+
+    @ViewBuilder
+    private func rankRow(_ item: RankItem) -> some View {
+        let isSeries = !item.seriesID.isEmpty
+        let detail = isSeries ? store.detailsBySeriesID[item.seriesID] : nil
+        let targetSeries = mergedRankSeries(item: item, detail: detail)
+        let coverURL = isSeries ? (detail?.coverURL.nonempty ?? item.coverURL) : item.avatarURL
+
+        HStack(alignment: .top, spacing: 12) {
+            ZStack(alignment: .topLeading) {
+                Group {
+                    if isSeries {
+                        Button { playSeries(targetSeries) } label: {
+                            PosterImage(url: coverURL, radius: 9)
+                                .frame(width: 78)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("播放 \(targetSeries.title)")
                     } else if !item.userID.isEmpty {
                         NavigationLink(value: Route.person(id: item.userID, name: item.actor)) {
-                            row(item)
-                        }.buttonStyle(.plain)
+                            PosterImage(url: coverURL, radius: 9)
+                                .frame(width: 78)
+                        }
+                        .buttonStyle(.plain)
                     } else {
-                        row(item)
+                        PosterImage(url: coverURL, radius: 9)
+                            .frame(width: 78)
                     }
                 }
-                FeedFooter(feed: feed) { Task { await load(reset: !feed.hasNext) } }
+
+                if item.position > 0 {
+                    rankBadge(item.position)
+                }
             }
-            .padding(18)
+
+            Group {
+                if isSeries {
+                    NavigationLink(value: Route.series(targetSeries)) {
+                        rankTextColumn(item: item, detail: detail, series: targetSeries, isSeries: true)
+                    }
+                    .buttonStyle(.plain)
+                } else if !item.userID.isEmpty {
+                    NavigationLink(value: Route.person(id: item.userID, name: item.actor)) {
+                        rankTextColumn(item: item, detail: nil, series: targetSeries, isSeries: false)
+                    }
+                    .buttonStyle(.plain)
+                } else {
+                    rankTextColumn(item: item, detail: nil, series: targetSeries, isSeries: false)
+                }
+            }
         }
-        .modifier(PageSurface())
-        .toolbar(.hidden, for: .navigationBar)
-        .task(id: selection) { await load(reset: true) }
-        .refreshable { await load(reset: true) }
     }
 
-    private func load(reset: Bool) async {
-        let active = selection
-        let content = !reset ? current?.id ?? active.content : active.content
-        let board = !reset ? currentBoard ?? active.board : active.board
-        await feed.load(reset: reset) { Request(action: "rank", cursor: $0, content: content, board: board) }
-        if !Task.isCancelled, let values = feed.page?.contents, !values.isEmpty { contents = values }
-    }
-
-    private func row(_ item: RankItem) -> some View {
-        HStack(spacing: 10) {
-            Text(item.position > 0 ? "\(item.position)" : "·")
-                .font(.title2.monospacedDigit().weight(.heavy))
-                .foregroundStyle((1...3).contains(item.position) ? HongguoStyle.coral : Color.secondary)
-                .frame(minWidth: 28)
-            SeriesRow(
-                series: item.seriesID.isEmpty
-                    ? Series(id: item.userID, title: item.actor.nonempty ?? item.title, coverURL: item.avatarURL)
-                    : item.series,
-                subtitle: [item.score, item.seriesID.isEmpty ? item.intro : item.actor]
-                    .filter { !$0.isEmpty }.joined(separator: " · "),
-                opensSeries: !item.seriesID.isEmpty
+    private func rankBadge(_ position: Int) -> some View {
+        let fill: AnyShapeStyle
+        switch position {
+        case 1:
+            fill = AnyShapeStyle(LinearGradient(
+                colors: [Color(red: 0.98, green: 0.72, blue: 0.25), Color(red: 0.91, green: 0.50, blue: 0.14)],
+                startPoint: .topLeading, endPoint: .bottomTrailing
+            ))
+        case 2:
+            fill = AnyShapeStyle(LinearGradient(
+                colors: [Color(red: 0.16, green: 0.78, blue: 0.60), Color(red: 0.10, green: 0.64, blue: 0.49)],
+                startPoint: .topLeading, endPoint: .bottomTrailing
+            ))
+        case 3:
+            fill = AnyShapeStyle(LinearGradient(
+                colors: [Color(red: 0.30, green: 0.62, blue: 0.98), Color(red: 0.20, green: 0.46, blue: 0.88)],
+                startPoint: .topLeading, endPoint: .bottomTrailing
+            ))
+        default:
+            fill = AnyShapeStyle(Color.black.opacity(0.68))
+        }
+        return Text("\(position)")
+            .font(.system(size: 12, weight: .heavy).monospacedDigit())
+            .foregroundStyle(.white)
+            .padding(.horizontal, position >= 10 ? 5 : 7)
+            .frame(minWidth: 22, minHeight: 20)
+            .background(
+                fill,
+                in: UnevenRoundedRectangle(topLeadingRadius: 9, bottomTrailingRadius: 8)
             )
+            .allowsHitTesting(false)
+    }
+
+    private func rankTextColumn(item: RankItem, detail: Series?, series: Series, isSeries: Bool) -> some View {
+        let displayTitle = isSeries ? (detail?.title.nonempty ?? item.title) : (item.actor.nonempty ?? item.title)
+        let metaLine = rankMetaLine(item: item, detail: detail, isSeries: isSeries)
+        let synopsis = (detail?.abstract.nonempty ?? item.intro.nonempty) ?? ""
+        let chips = rankTagChips(item: item, detail: detail, series: series, isSeries: isSeries)
+
+        return VStack(alignment: .leading, spacing: 5) {
+            HStack(alignment: .firstTextBaseline, spacing: 8) {
+                Text(displayTitle)
+                    .font(.system(size: 16, weight: .semibold))
+                    .foregroundStyle(.primary)
+                    .lineLimit(1)
+                Spacer(minLength: 4)
+                if !item.score.isEmpty {
+                    HStack(spacing: 2) {
+                        Image(systemName: "flame.fill")
+                            .font(.system(size: 11))
+                        Text(item.score)
+                            .font(.system(size: 12.5, weight: .semibold).monospacedDigit())
+                    }
+                    .foregroundStyle(Color(red: 0.93, green: 0.43, blue: 0.16))
+                    .fixedSize()
+                }
+            }
+
+            if !metaLine.isEmpty {
+                Text(metaLine)
+                    .font(.system(size: 12))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
+
+            if !synopsis.isEmpty {
+                Text(synopsis)
+                    .font(.system(size: 12.5))
+                    .foregroundStyle(.secondary.opacity(0.9))
+                    .lineLimit(2)
+            }
+
+            if !chips.isEmpty {
+                HStack(spacing: 6) {
+                    ForEach(chips, id: \.self) { chip in
+                        Text(chip)
+                            .font(.system(size: 11, weight: .medium))
+                            .foregroundStyle(scheme == .dark ? Color(red: 0.92, green: 0.78, blue: 0.62) : Color(red: 0.63, green: 0.44, blue: 0.25))
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2.5)
+                            .background(
+                                scheme == .dark ? Color.white.opacity(0.08) : Color(red: 0.98, green: 0.95, blue: 0.91),
+                                in: RoundedRectangle(cornerRadius: 4)
+                            )
+                            .lineLimit(1)
+                    }
+                }
+                .padding(.top, 1)
+            }
         }
+        .frame(maxWidth: .infinity, minHeight: 96, alignment: .topLeading)
+        .contentShape(Rectangle())
+    }
+
+    private func mergedRankSeries(item: RankItem, detail: Series?) -> Series {
+        var s = detail ?? item.series
+        if s.id.isEmpty { s.id = item.seriesID }
+        if s.title.isEmpty { s.title = item.title }
+        if s.coverURL.isEmpty { s.coverURL = item.coverURL }
+        if s.score.isEmpty { s.score = item.score }
+        if s.episodeCount == 0 { s.episodeCount = item.episodeCount }
+        return s
+    }
+
+    private func rankMetaLine(item: RankItem, detail: Series?, isSeries: Bool) -> String {
+        guard isSeries else { return item.intro }
+        var parts: [String] = []
+        if let ct = detail?.resolvedContentType, ct > 0 {
+            if ct == Series.motionComicType { parts.append("漫剧") }
+            else if ct == 1 || ct == 7 || ct == 2 || ct == 1002 { parts.append("真人剧") }
+        }
+        if let cat = detail?.category.nonempty {
+            parts.append(cat)
+        }
+        if let actors = detail?.actors, !actors.isEmpty {
+            parts.append(actors.prefix(2).joined(separator: " · "))
+        } else if !item.actor.isEmpty {
+            parts.append(item.actor)
+        }
+        if parts.isEmpty && item.episodeCount > 0 {
+            parts.append("共\(item.episodeCount)集")
+        }
+        return parts.joined(separator: " · ")
+    }
+
+    private func rankTagChips(item: RankItem, detail: Series?, series: Series, isSeries: Bool) -> [String] {
+        guard isSeries else { return [] }
+        var out: [String] = []
+        if !series.status.isEmpty {
+            out.append(series.status)
+        } else if item.episodeCount > 0 {
+            out.append("全\(item.episodeCount)集")
+        }
+        if let tags = detail?.tags {
+            for tag in tags where !tag.isEmpty && !out.contains(tag) {
+                out.append(tag)
+                if out.count >= 3 { break }
+            }
+        }
+        return out
     }
 }
 

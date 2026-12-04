@@ -134,6 +134,7 @@ type streamProxy struct {
 	addr   string
 	err    error
 	client *http.Client
+	server *http.Server
 
 	mu     sync.RWMutex
 	routes map[string]*proxyRoute
@@ -275,8 +276,8 @@ func (p *streamProxy) ensureStarted() error {
 			return
 		}
 		p.addr = ln.Addr().String()
-		srv := &http.Server{Handler: p}
-		go func() { _ = srv.Serve(ln) }()
+		p.server = &http.Server{Handler: p}
+		go func() { _ = p.server.Serve(ln) }()
 	})
 	return p.err
 }
@@ -355,6 +356,53 @@ func singleLineHTTPURL(s string) string {
 func ExposeProxy(ctx context.Context, source string, opts StreamOptions, vod bool) (string, func(), error) {
 	opts.passthrough = true
 	return localProxy.registerOptions(ctx, source, opts, vod)
+}
+
+// LoopbackProxy owns a loopback listener for on-demand streams that can be closed before app suspension.
+// The next Expose starts a new listener. Callers still release each route when done.
+type LoopbackProxy struct {
+	mu    sync.Mutex
+	proxy *streamProxy
+}
+
+func (p *LoopbackProxy) Expose(ctx context.Context, source string, opts StreamOptions) (string, func(), error) {
+	if err := ctx.Err(); err != nil {
+		return "", nil, err
+	}
+	p.mu.Lock()
+	if p.proxy == nil {
+		proxy := &streamProxy{routes: make(map[string]*proxyRoute), client: localProxy.client}
+		if err := proxy.ensureStarted(); err != nil {
+			p.mu.Unlock()
+			return "", nil, err
+		}
+		p.proxy = proxy
+	}
+	proxy := p.proxy
+	p.mu.Unlock()
+
+	address, release, err := proxy.registerOptions(ctx, source, opts, true)
+	if err != nil {
+		return "", nil, err
+	}
+	p.mu.Lock()
+	current := p.proxy == proxy
+	p.mu.Unlock()
+	if !current || ctx.Err() != nil {
+		release()
+		return "", nil, context.Canceled
+	}
+	return address, release, nil
+}
+
+func (p *LoopbackProxy) Close() {
+	p.mu.Lock()
+	proxy := p.proxy
+	p.proxy = nil
+	p.mu.Unlock()
+	if proxy != nil {
+		_ = proxy.server.Close()
+	}
 }
 
 // ExposeLANProxy works like ExposeProxy but binds a LAN-reachable listener and

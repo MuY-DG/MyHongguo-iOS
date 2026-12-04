@@ -1,0 +1,241 @@
+// !$*UTF8*$!
+{
+	archiveVersion = 1;
+	classes = {};
+	objectVersion = 56;
+	objects = {
+
+/* Begin PBXBuildFile section */
+		400000000000000000000040 /* BrowseViews.swift */ = {isa = PBXBuildFile; fileRef = 400000000000000000000020 /* BrowseViews.swift */; };
+		400000000000000000000041 /* Components.swift */ = {isa = PBXBuildFile; fileRef = 400000000000000000000021 /* Components.swift */; };
+		400000000000000000000042 /* DetailViews.swift */ = {isa = PBXBuildFile; fileRef = 400000000000000000000022 /* DetailViews.swift */; };
+		400000000000000000000043 /* HongguoAPI.swift */ = {isa = PBXBuildFile; fileRef = 400000000000000000000023 /* HongguoAPI.swift */; };
+		400000000000000000000044 /* Models.swift */ = {isa = PBXBuildFile; fileRef = 400000000000000000000024 /* Models.swift */; };
+		400000000000000000000045 /* MyHongguoApp.swift */ = {isa = PBXBuildFile; fileRef = 400000000000000000000025 /* MyHongguoApp.swift */; };
+		400000000000000000000046 /* PlayerScreen.swift */ = {isa = PBXBuildFile; fileRef = 400000000000000000000026 /* PlayerScreen.swift */; };
+		400000000000000000000047 /* Assets.xcassets */ = {isa = PBXBuildFile; fileRef = 400000000000000000000027 /* Assets.xcassets */; };
+		400000000000000000000048 /* PrivacyInfo.xcprivacy */ = {isa = PBXBuildFile; fileRef = 400000000000000000000028 /* PrivacyInfo.xcprivacy */; };
+/* End PBXBuildFile section */
+
+/* Begin PBXFileReference section */
+		400000000000000000000020 /* BrowseViews.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BrowseViews.swift; sourceTree = "<group>"; };
+		400000000000000000000021 /* Components.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Components.swift; sourceTree = "<group>"; };
+		400000000000000000000022 /* DetailViews.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DetailViews.swift; sourceTree = "<group>"; };
+		400000000000000000000023 /* HongguoAPI.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HongguoAPI.swift; sourceTree = "<group>"; };
+		400000000000000000000024 /* Models.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Models.swift; sourceTree = "<group>"; };
+		400000000000000000000025 /* MyHongguoApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MyHongguoApp.swift; sourceTree = "<group>"; };
+		400000000000000000000026 /* PlayerScreen.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PlayerScreen.swift; sourceTree = "<group>"; };
+		400000000000000000000027 /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
+		400000000000000000000028 /* PrivacyInfo.xcprivacy */ = {isa = PBXFileReference; lastKnownFileType = text.xml; path = PrivacyInfo.xcprivacy; sourceTree = "<group>"; };
+		400000000000000000000029 /* HongguoBridge.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = HongguoBridge.h; sourceTree = "<group>"; };
+		40000000000000000000002A /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
+		400000000000000000000003 /* MyHongguo.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; path = MyHongguo.app; sourceTree = BUILT_PRODUCTS_DIR; };
+		40000000000000000000000F /* build-go.sh */ = {isa = PBXFileReference; lastKnownFileType = text.script.sh; path = "build-go.sh"; sourceTree = "<group>"; };
+/* End PBXFileReference section */
+
+/* Begin PBXGroup section */
+		400000000000000000000001 = {
+			isa = PBXGroup;
+			children = (400000000000000000000002, 40000000000000000000000F, 400000000000000000000004);
+			sourceTree = "<group>";
+		};
+		400000000000000000000002 /* MyHongguo */ = {
+			isa = PBXGroup;
+			children = (
+				400000000000000000000020 /* BrowseViews.swift */,
+				400000000000000000000021 /* Components.swift */,
+				400000000000000000000022 /* DetailViews.swift */,
+				400000000000000000000023 /* HongguoAPI.swift */,
+				400000000000000000000024 /* Models.swift */,
+				400000000000000000000025 /* MyHongguoApp.swift */,
+				400000000000000000000026 /* PlayerScreen.swift */,
+				400000000000000000000027 /* Assets.xcassets */,
+				400000000000000000000028 /* PrivacyInfo.xcprivacy */,
+				400000000000000000000029 /* HongguoBridge.h */,
+				40000000000000000000002A /* Info.plist */,
+			);
+			path = MyHongguo;
+			sourceTree = "<group>";
+		};
+		400000000000000000000004 /* Products */ = {
+			isa = PBXGroup;
+			children = (400000000000000000000003);
+			name = Products;
+			sourceTree = "<group>";
+		};
+/* End PBXGroup section */
+
+/* Begin PBXNativeTarget section */
+		400000000000000000000005 /* MyHongguo */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = 40000000000000000000000B;
+			buildPhases = (400000000000000000000006, 400000000000000000000007, 400000000000000000000008, 400000000000000000000009);
+			buildRules = ();
+			dependencies = ();
+			name = MyHongguo;
+			productName = MyHongguo;
+			productReference = 400000000000000000000003;
+			productType = "com.apple.product-type.application";
+		};
+/* End PBXNativeTarget section */
+
+/* Begin PBXProject section */
+		400000000000000000000000 /* Project object */ = {
+			isa = PBXProject;
+			attributes = { LastUpgradeCheck = 1600; };
+			buildConfigurationList = 40000000000000000000000A;
+			compatibilityVersion = "Xcode 14.0";
+			developmentRegion = "zh-Hans";
+			hasScannedForEncodings = 0;
+			knownRegions = ("zh-Hans", Base);
+			mainGroup = 400000000000000000000001;
+			productRefGroup = 400000000000000000000004;
+			projectDirPath = "";
+			projectRoot = "";
+			targets = (400000000000000000000005);
+		};
+/* End PBXProject section */
+
+/* Begin PBXSourcesBuildPhase section */
+		400000000000000000000007 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				400000000000000000000040 /* BrowseViews.swift */,
+				400000000000000000000041 /* Components.swift */,
+				400000000000000000000042 /* DetailViews.swift */,
+				400000000000000000000043 /* HongguoAPI.swift */,
+				400000000000000000000044 /* Models.swift */,
+				400000000000000000000045 /* MyHongguoApp.swift */,
+				400000000000000000000046 /* PlayerScreen.swift */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXSourcesBuildPhase section */
+
+/* Begin PBXFrameworksBuildPhase section */
+		400000000000000000000008 /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXFrameworksBuildPhase section */
+
+/* Begin PBXResourcesBuildPhase section */
+		400000000000000000000009 /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				400000000000000000000047 /* Assets.xcassets */,
+				400000000000000000000048 /* PrivacyInfo.xcprivacy */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXResourcesBuildPhase section */
+
+/* Begin PBXShellScriptBuildPhase section */
+		400000000000000000000006 /* Build Go bridge */ = {
+			isa = PBXShellScriptBuildPhase;
+			alwaysOutOfDate = 1;
+			buildActionMask = 2147483647;
+			files = ();
+			inputPaths = ("$(SRCROOT)/build-go.sh");
+			name = "Build Go bridge";
+			outputPaths = ("$(DERIVED_FILE_DIR)/HongguoBridge/libHongguoBridge.a");
+			runOnlyForDeploymentPostprocessing = 0;
+			shellPath = /bin/sh;
+			shellScript = "/bin/sh \"$SRCROOT/build-go.sh\"\n";
+		};
+/* End PBXShellScriptBuildPhase section */
+
+/* Begin XCBuildConfiguration section */
+		40000000000000000000000C /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				CLANG_ENABLE_MODULES = YES;
+				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
+				SDKROOT = iphoneos;
+				ONLY_ACTIVE_ARCH = YES;
+				SWIFT_OPTIMIZATION_LEVEL = "-Onone";
+			};
+			name = Debug;
+		};
+		40000000000000000000000D /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				CLANG_ENABLE_MODULES = YES;
+				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
+				SDKROOT = iphoneos;
+				SWIFT_COMPILATION_MODE = wholemodule;
+			};
+			name = Release;
+		};
+		40000000000000000000000E /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 13;
+				ENABLE_USER_SCRIPT_SANDBOXING = NO;
+				GENERATE_INFOPLIST_FILE = NO;
+				INFOPLIST_FILE = MyHongguo/Info.plist;
+				LIBRARY_SEARCH_PATHS = ("$(inherited)", "$(DERIVED_FILE_DIR)/HongguoBridge");
+				MARKETING_VERSION = 0.2.67;
+				OTHER_LDFLAGS = ("$(inherited)", "-lHongguoBridge", "-lresolv", "-framework", CoreFoundation, "-framework", Security);
+				PRODUCT_BUNDLE_IDENTIFIER = dev.margbug.myhongguo;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
+				SUPPORTS_MACCATALYST = NO;
+				SUPPORTS_MAC_DESIGNED_FOR_IPHONE_IPAD = NO;
+				SWIFT_OBJC_BRIDGING_HEADER = MyHongguo/HongguoBridge.h;
+				SWIFT_VERSION = 5.0;
+				TARGETED_DEVICE_FAMILY = 1;
+			};
+			name = Debug;
+		};
+		400000000000000000000010 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 13;
+				ENABLE_USER_SCRIPT_SANDBOXING = NO;
+				GENERATE_INFOPLIST_FILE = NO;
+				INFOPLIST_FILE = MyHongguo/Info.plist;
+				LIBRARY_SEARCH_PATHS = ("$(inherited)", "$(DERIVED_FILE_DIR)/HongguoBridge");
+				MARKETING_VERSION = 0.2.67;
+				OTHER_LDFLAGS = ("$(inherited)", "-lHongguoBridge", "-lresolv", "-framework", CoreFoundation, "-framework", Security);
+				PRODUCT_BUNDLE_IDENTIFIER = dev.margbug.myhongguo;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
+				SUPPORTS_MACCATALYST = NO;
+				SUPPORTS_MAC_DESIGNED_FOR_IPHONE_IPAD = NO;
+				SWIFT_OBJC_BRIDGING_HEADER = MyHongguo/HongguoBridge.h;
+				SWIFT_VERSION = 5.0;
+				TARGETED_DEVICE_FAMILY = 1;
+			};
+			name = Release;
+		};
+/* End XCBuildConfiguration section */
+
+/* Begin XCConfigurationList section */
+		40000000000000000000000A = {
+			isa = XCConfigurationList;
+			buildConfigurations = (40000000000000000000000C, 40000000000000000000000D);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+		40000000000000000000000B = {
+			isa = XCConfigurationList;
+			buildConfigurations = (40000000000000000000000E, 400000000000000000000010);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+/* End XCConfigurationList section */
+
+	};
+	rootObject = 400000000000000000000000;
+}

@@ -99,6 +99,8 @@ MyDouyin 的抖音模式为桌面端提供完整的刷视频、看直播、逛�
 
 ## 红果短剧模式（MyHongguo）：电脑端免登录看免费短剧与漫剧
 
+独立的 iPhone 版使用 SwiftUI 与 AVPlayer，支持 iOS 17 及以上版本。开发运行方式见 [MyHongguo for iPhone](ios/MyHongguo/README.md)。
+
 MyHongguo 是内置在 MyDouyin 中的红果短剧电脑端模式（`⌘2` / `Ctrl+2` 进入），支持在 Mac 与 Windows 上免登录、免安卓模拟器直接浏览和播放红果免费短剧与漫剧，包含双星引力场首页、榜单分类、流式加密解密、弹幕评论与本地追剧续播。
 
 <div align="center">

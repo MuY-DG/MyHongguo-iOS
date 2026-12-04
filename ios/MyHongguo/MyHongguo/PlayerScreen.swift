@@ -1,0 +1,2636 @@
+import AVFoundation
+import AVKit
+import SwiftUI
+import UIKit
+
+struct PlayerScreen: View {
+    private let incomingSelection: PlayerSelection
+    @State private var selection: PlayerSelection
+    private let onFeedSwipe: ((Int) async -> PlayerSelection?)?
+    private let onFeedCommit: ((PlayerSelection, Int) -> Void)?
+    private let onFullscreenChange: ((Bool) -> Void)?
+    private let onOpenFullStory: ((PlayerSelection) -> Void)?
+    private let onOpenSeries: ((Series) -> Void)?
+    private let neighboringSelection: ((Int) -> PlayerSelection?)?
+    private let onSpeedHoldChange: ((Bool) -> Void)?
+
+    @Environment(\.dismiss) private var dismiss
+    @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @EnvironmentObject private var library: WatchLibrary
+    @AppStorage("quality") private var defaultQuality = "auto"
+    @AppStorage("autoplay") private var autoplay = true
+    @AppStorage("danmaku") private var showDanmaku = true
+
+    @State private var player = AVPlayer()
+    @State private var episode: Episode
+    @State private var qualityOverride: String?
+    @State private var speed: Float = 1
+    @State private var speedHold: SpeedHold?
+    @State private var speedLocked = false
+    @State private var speedLockFlash: SpeedHold?
+    @State private var speedLockTask: Task<Void, Never>?
+    @State private var lease: PlaybackLease?
+    @State private var prefetched: Prefetched?
+    @State private var timeObserver: Any?
+    @State private var itemObserver: NSKeyValueObservation?
+    @State private var position: Double = 0
+    @State private var duration: Double = 0
+    @State private var lastSaved: Double = 0
+    @State private var activeEpisode: Episode?
+    @GestureState private var dragging = false
+    @State private var gesture: PlaybackGesture?
+    @State private var dragPosition: Double?
+    @State private var portraitProgressFrame = CGRect.null
+    @State private var landscapeProgressFrame = CGRect.null
+    @State private var pageOffset: CGFloat = 0
+    @State private var previewDirection = 0
+    @State private var pagingTo: Episode?
+    @State private var feedTurnTask: Task<Void, Never>?
+    @State private var feedTurnID: UUID?
+    @State private var feedTurnTarget: PlayerSelection?
+    @State private var feedDraggedAt: Date?
+    @State private var feedback: Feedback?
+    @State private var feedbackTask: Task<Void, Never>?
+    @State private var landscapePlaybackFlash = false
+    @State private var landscapePlaybackTask: Task<Void, Never>?
+    @State private var fullscreen = false
+    @State private var fullscreenLandscape = false
+    @State private var fullscreenControlsVisible = false
+    @State private var fullscreenControlsTask: Task<Void, Never>?
+    @State private var clean = false
+    @State private var videoRatio: CGFloat = 9.0 / 16
+    @State private var displayedItem: AVPlayerItem?
+    @ObservedObject private var firstFrames = EpisodeFirstFrames.shared
+    @State private var foreground = true
+    @State private var suspended = false
+    @State private var canRecover = true
+    @State private var loading = true
+    @State private var wantsPlayback = true
+    @State private var ready = false
+    @State private var streaming = false
+    @State private var failure: String?
+    @State private var attempt = 0
+    @State private var panel: Panel?
+    @GestureState private var drawerDrag: CGFloat = 0
+    @State private var controlsLocked = false
+    @State private var landscapeAdjustment: LandscapeAdjustment?
+    private enum LandscapeAdjustment: Equatable { case brightness, volume }
+    @State private var showingDetails = false
+    @State private var pendingRelated: Series?
+    @State private var pendingSeason: PlayerSelection?
+    @State private var pendingStoryEpisode: Episode?
+    @State private var portraitPause = false
+    @State private var sleepTask: Task<Void, Never>?
+    @State private var sleepMinutes: Int?
+    @State private var pictureInPicture: AVPictureInPictureController?
+    @AppStorage("danmakuSize") private var danmakuSize = "标准"
+    @AppStorage("danmakuLanes") private var danmakuLanes = 4
+    @AppStorage("danmakuOpacity") private var danmakuOpacity = 1.0
+    @State private var danmakuStart: Double = 0
+    @State private var danmakuEpisode: String?
+    @State private var danmakuTask: Task<Void, Never>?
+    @StateObject private var bullets = Feed<Page<Danmaku>>()
+
+    private enum Panel: String, Identifiable {
+        case episodes, danmaku, speed, quality, options, danmakuSettings, fontSize, sleep
+        var id: String { rawValue }
+    }
+
+    private enum PlaybackGesture {
+        case episodes
+        case back
+        case seek(Double)
+        case brightness(CGFloat)
+        case volume(Float)
+    }
+
+    private struct SpeedHold {
+        let start: CGPoint
+        let target: CGRect
+        let landscape: Bool
+        var overLockTarget = false
+    }
+
+    private enum Feedback {
+        case level(String, Float)
+        case seek(Double)
+        case playback(Bool)
+    }
+
+    static let portraitBackdrop = Color(red: 0.09, green: 0.10, blue: 0.105)
+    private var backdrop: Color { Self.portraitBackdrop }
+    private let mint = Color(red: 0.02, green: 0.75, blue: 0.64)
+    private var episodeTitle: String { episode.index > 0 ? "第\(episode.index)集" : episode.title }
+    private let speeds: [Float] = [3, 2, 1.5, 1.25, 1, 0.75]
+    private let heldSpeed: Float = 2
+    private let qualities = ["auto", "360p", "480p", "540p", "720p", "1080p"]
+
+    private struct PageLabels {
+        let series: Series
+        let episode: Episode
+        let total: Int
+        let elapsed: Double
+        let duration: Double
+
+        var episodeStatus: String {
+            series.releaseStatus == 3 ? "更新至\(total)集" : "全\(total)集"
+        }
+        var episodeTitle: String { episode.index > 0 ? "第\(episode.index)集" : episode.title }
+    }
+
+    private func pageLabels(_ upcoming: PlayerSelection? = nil, episode next: Episode? = nil) -> PageLabels {
+        let source = upcoming ?? selection
+        let item = next ?? upcoming?.initial ?? episode
+        let preview = upcoming != nil || next != nil
+        let elapsed = preview ? library.entry(for: source.series)?.positions[item.id] ?? 0 : dragPosition ?? position
+        return PageLabels(series: source.series, episode: item,
+                          total: max(source.series.episodeCount, source.episodes.count),
+                          elapsed: elapsed, duration: preview ? item.seconds : duration)
+    }
+
+    private struct LoadID: Hashable {
+        let episode: String
+        let quality: String
+        let attempt: Int
+    }
+
+    private struct Prefetched {
+        let episode: String
+        let quality: String
+        let lease: PlaybackLease
+        let time = Date()
+    }
+
+    init(selection: PlayerSelection, onFeedSwipe: ((Int) async -> PlayerSelection?)? = nil,
+         onFeedCommit: ((PlayerSelection, Int) -> Void)? = nil,
+         onFullscreenChange: ((Bool) -> Void)? = nil,
+         onOpenFullStory: ((PlayerSelection) -> Void)? = nil,
+         onOpenSeries: ((Series) -> Void)? = nil,
+         neighboringSelection: ((Int) -> PlayerSelection?)? = nil,
+         onSpeedHoldChange: ((Bool) -> Void)? = nil) {
+        self.incomingSelection = selection
+        _selection = State(initialValue: selection)
+        self.onFeedSwipe = onFeedSwipe
+        self.onFeedCommit = onFeedCommit
+        self.onFullscreenChange = onFullscreenChange
+        self.onOpenFullStory = onOpenFullStory
+        self.onOpenSeries = onOpenSeries
+        self.neighboringSelection = neighboringSelection
+        self.onSpeedHoldChange = onSpeedHoldChange
+        _episode = State(initialValue: selection.initial)
+    }
+
+    private var isFeed: Bool { onFeedSwipe != nil }
+    private var fillsHomeFullscreen: Bool { isFeed && fullscreen && drawer == nil }
+    private var acceptsFeedTap: Bool {
+        !isFeed || (!dragging && gesture == nil && feedTurnID == nil && pageOffset == 0 &&
+            (feedDraggedAt.map { Date().timeIntervalSince($0) > 0.20 } ?? true))
+    }
+    private var drawer: Panel? {
+        guard let panel, panel == .episodes || panel == .options else { return nil }
+        return panel
+    }
+
+    private var presentedSheet: Binding<Panel?> {
+        Binding(get: { drawer == nil ? panel : nil }, set: { value in
+            if drawer == nil { panel = value }
+        })
+    }
+
+    private var quality: String { qualityOverride ?? defaultQuality }
+    private var effectiveSpeed: Float { speedHold != nil || speedLocked ? heldSpeed : speed }
+    private var loadID: LoadID { LoadID(episode: episode.id, quality: quality, attempt: attempt) }
+    private var danmakuEnd: Double { bullets.items.map(\.seconds).max() ?? danmakuStart }
+    private var selectedIndex: Int { selection.episodes.firstIndex(of: episode) ?? 0 }
+
+    private var previousEpisode: Episode? { neighbor(-1) }
+    private var nextEpisode: Episode? { neighbor(1) }
+
+    private func neighbor(_ step: Int) -> Episode? {
+        let index = selectedIndex + step
+        return selection.episodes.indices.contains(index) ? selection.episodes[index] : nil
+    }
+
+    private var prefetchID: LoadID? {
+        guard !suspended, foreground, ready, let nextEpisode else { return nil }
+        return LoadID(episode: nextEpisode.id, quality: quality, attempt: 0)
+    }
+
+    var body: some View {
+        GeometryReader { geometry in
+            GeometryReader { viewport in
+                playbackCanvas(size: viewport.size, insets: geometry.safeAreaInsets)
+            }
+            .ignoresSafeArea()
+        }
+        .preferredColorScheme(.dark)
+        .tint(HongguoStyle.warm)
+        .statusBarHidden(fullscreenLandscape)
+        .task(id: suspended ? nil : loadID) {
+            if !suspended { await loadEpisode() }
+        }
+        .task(id: prefetchID) { await prefetch() }
+        .task(id: ready && !suspended ? loadID : nil) {
+            guard ready, !suspended, let lease else { return }
+            let current = episode
+            let quality = quality
+            await firstFrames.warm(current, quality: quality, lease: lease)
+        }
+        .task(id: ready && !suspended && !isFeed ? previousEpisode?.id : nil) {
+            if ready, !suspended, !isFeed, let previousEpisode {
+                await firstFrames.warm(previousEpisode, quality: quality)
+            }
+        }
+        .onChange(of: incomingSelection.id) {
+            adoptSelection(incomingSelection)
+        }
+        .onChange(of: speedHold != nil) {
+            onSpeedHoldChange?(speedHold != nil)
+        }
+        .onAppear(perform: startObserving)
+        .onDisappear(perform: tearDown)
+        .onChange(of: scenePhase, initial: true) { updateScenePhase() }
+        .onChange(of: panel) {
+            if panel == nil { scheduleFullscreenControlsHide() }
+            else { fullscreenControlsTask?.cancel() }
+        }
+        .onChange(of: dragging) { _, active in
+            guard !active else { return }
+            // A system-cancelled drag may reset the gesture state without onEnded.
+            Task { @MainActor in
+                if !dragging, gesture != nil { cancelDrag() }
+            }
+        }
+        .onChange(of: showDanmaku) {
+            if showDanmaku { refreshDanmaku(at: position) }
+        }
+        .onReceive(player.publisher(for: \.timeControlStatus).receive(on: DispatchQueue.main)) {
+            streaming = $0 == .playing
+        }
+        .onReceive(NotificationCenter.default.publisher(for: AVPlayerItem.didPlayToEndTimeNotification)
+            .receive(on: DispatchQueue.main)) { note in
+                guard !suspended, pagingTo == nil, feedTurnID == nil, note.object as? AVPlayerItem === player.currentItem else { return }
+                if let activeEpisode {
+                    library.record(selection.series, activeEpisode, seconds: 0)
+                }
+                ready = false
+                if (isFeed || autoplay), let nextEpisode {
+                    switchTo(nextEpisode)
+                } else {
+                    speedHold = nil
+                    wantsPlayback = false
+                    player.pause()
+                    player.seek(to: .zero)
+                    position = 0
+                    lastSaved = 0
+                    ready = true
+                    portraitPause = true
+                }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: AVPlayerItem.failedToPlayToEndTimeNotification)
+            .receive(on: DispatchQueue.main)) { note in
+                guard note.object as? AVPlayerItem === player.currentItem else { return }
+                playbackFailed()
+        }
+        .fullScreenCover(isPresented: $showingDetails, onDismiss: {
+            if let chosen = pendingSeason {
+                pendingSeason = nil
+                if isFeed {
+                    save()
+                    player.pause()
+                    onOpenFullStory?(chosen)
+                } else {
+                    adoptSelection(chosen)
+                }
+            } else if let chosen = pendingStoryEpisode {
+                pendingStoryEpisode = nil
+                openFullStory(at: chosen)
+            } else if let related = pendingRelated {
+                pendingRelated = nil
+                onOpenSeries?(related)
+            } else {
+                playIfNeeded()
+            }
+        }) {
+            PlaybackSeriesDetail(selection: selection, current: episode, onSelect: { chosen in
+                if isFeed {
+                    pendingStoryEpisode = chosen
+                    showingDetails = false
+                } else {
+                    if chosen.id != episode.id { switchTo(chosen) }
+                    wantsPlayback = true
+                    portraitPause = false
+                    showingDetails = false
+                }
+            }, onOpenSeries: { related in
+                pendingRelated = related
+                showingDetails = false
+            }, onPlaySeason: { chosen in
+                pendingSeason = chosen
+                showingDetails = false
+            })
+            .environmentObject(library)
+        }
+        .sheet(item: presentedSheet) { current in
+            switch current {
+            case .speed:
+                playerSheet("倍速") {
+                    ForEach(speeds, id: \.self) { rate in
+                        Button {
+                            setSpeed(rate)
+                            panel = nil
+                        } label: {
+                            HStack {
+                                Text(rate == 1 ? "1×（默认）" : speedLabel(rate))
+                                Spacer()
+                                if effectiveSpeed == rate { Image(systemName: "checkmark") }
+                            }
+                            .foregroundStyle(effectiveSpeed == rate ? HongguoStyle.warm : .primary)
+                            .frame(minHeight: 44)
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityAddTraits(effectiveSpeed == rate ? .isSelected : [])
+                    }
+                }
+            case .quality:
+                playerSheet("清晰度") {
+                    ForEach(qualities, id: \.self) { value in
+                        Button {
+                            setQuality(value)
+                            panel = nil
+                        } label: {
+                            HStack {
+                                Text(qualityLabel(value))
+                                Spacer()
+                                if quality == value { Image(systemName: "checkmark") }
+                            }
+                            .foregroundStyle(quality == value ? HongguoStyle.warm : .primary)
+                            .frame(minHeight: 44)
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityAddTraits(quality == value ? .isSelected : [])
+                    }
+                }
+            case .episodes, .options:
+                EmptyView()
+            case .danmakuSettings:
+                playerSheet("弹幕设置") {
+                    Stepper("屏幕行数：\(danmakuLanes)", value: $danmakuLanes, in: 1...5)
+                    LabeledContent("透明度") {
+                        Slider(value: $danmakuOpacity, in: 0.3...1)
+                    }
+                }
+            case .fontSize:
+                playerSheet("字体大小") {
+                    settingsChoices(["小", "标准", "大"], selected: danmakuSize, label: { $0 }) { value in
+                        danmakuSize = value
+                        panel = nil
+                    }
+                }
+            case .sleep:
+                playerSheet("定时关闭") {
+                    settingsChoices([0, 15, 30, 60], selected: sleepMinutes ?? 0,
+                                    label: { $0 == 0 ? "关闭" : "\($0) 分钟" }) { minutes in
+                        startSleepTimer(minutes)
+                        panel = nil
+                    }
+                }
+            case .danmaku:
+                playerSheet("弹幕") {
+                    Toggle("在画面中显示弹幕", isOn: $showDanmaku)
+                    ForEach(bullets.items) { item in
+                        Button {
+                            panel = nil
+                            seek(to: item.seconds)
+                        } label: {
+                            HStack(alignment: .top, spacing: 12) {
+                                Text(clock(item.seconds)).font(.caption.monospacedDigit())
+                                    .foregroundStyle(HongguoStyle.warm)
+                                Text(item.text).frame(maxWidth: .infinity, alignment: .leading)
+                            }
+                            .frame(minHeight: 38)
+                        }.buttonStyle(.plain)
+                    }
+                    FeedFooter(feed: bullets, empty: "该时段暂无弹幕") {
+                        if bullets.hasNext { loadMoreDanmaku() } else { refreshDanmaku(at: position) }
+                    }
+                }
+                .task { if danmakuEpisode == nil { refreshDanmaku(at: position) } }
+            }
+        }
+    }
+
+    private func playbackCanvas(size: CGSize, insets: EdgeInsets) -> some View {
+        let landscape = size.width > size.height
+        let showsCenterPlayback = ready && failure == nil && !loading &&
+            (landscape ? (!wantsPlayback || landscapePlaybackFlash) : portraitPause) && gesture == nil && feedback == nil &&
+            speedHold == nil && pagingTo == nil && pageOffset == 0 && panel == nil
+        let waitingFrameAspect = !ready ? firstFrame(for: episode).map { CGFloat($0.width) / CGFloat($0.height) } : nil
+        let rect = videoRect(in: size, insets: insets, landscape: landscape, aspect: waitingFrameAspect)
+        let activeDrawer = drawer
+        return ZStack {
+            landscape ? Color.black : backdrop
+            if previewDirection != 0 {
+                let upcoming = isFeed ? (feedTurnTarget ?? neighboringSelection?(previewDirection)) : nil
+                let target = isFeed ? upcoming?.initial : (pagingTo ?? neighbor(previewDirection))
+                if let target {
+                    let labels = pageLabels(upcoming, episode: target)
+                    let travel = pageOffset + CGFloat(previewDirection) * size.height
+                    previewPage(labels, size: size, insets: insets, landscape: landscape, travel: travel)
+                        .offset(y: travel)
+                        .allowsHitTesting(false)
+                        .accessibilityHidden(true)
+                }
+            }
+
+            ZStack {
+                landscape ? Color.black : backdrop
+                mediaPage(rect: rect)
+            }
+            .frame(width: size.width, height: size.height)
+            .offset(y: pageOffset)
+            .allowsHitTesting(false)
+
+            if !landscape, !fullscreen, !clean, activeDrawer == nil, showDanmaku,
+               !reduceMotion, !bullets.items.isEmpty, danmakuEpisode == episode.id, ready {
+                DanmakuOverlay(player: player, items: bullets.items.sorted { $0.at < $1.at },
+                               playing: streaming, lanes: danmakuLanes, fontSize: danmakuFont, top: 0)
+                    .opacity(danmakuOpacity)
+                    .frame(width: size.width, height: max(0, size.height - insets.top - 190))
+                    .clipped()
+                    .position(x: size.width / 2, y: (size.height + insets.top - 66) / 2)
+                    .offset(y: pageOffset)
+                    .allowsHitTesting(false).accessibilityHidden(true)
+            }
+
+            gestureSurface(size: size, insets: insets, videoRect: rect)
+                .allowsHitTesting(activeDrawer == nil)
+                .accessibilityHidden(activeDrawer != nil)
+
+            if speedHold == nil && activeDrawer == nil {
+                pageFooter(pageLabels(), size: size, insets: insets, rect: rect,
+                           landscape: landscape, preview: false)
+                    .mask { footerMask(travel: pageOffset, insets: insets, landscape: landscape) }
+                    .offset(y: pageOffset)
+                    .allowsHitTesting(pageOffset == 0 && feedTurnID == nil && pagingTo == nil)
+
+                if fullscreen && landscape {
+                    landscapeFixedControls(size: size, insets: insets)
+                } else if fullscreen {
+                    portraitFullscreenHeader(insets: insets)
+                } else if !isFeed {
+                    VStack {
+                        playbackHeader(landscape: landscape)
+                        Spacer(minLength: 0)
+                    }
+                    .padding(.top, insets.top + 3)
+                    .padding(.leading, insets.leading + 10)
+                    .padding(.trailing, insets.trailing + 4)
+                }
+            }
+
+            if pagingTo == nil && pageOffset == 0 && activeDrawer == nil {
+                if let failure {
+                    FailureView(message: failure, retry: retry)
+                        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 20))
+                        .frame(maxWidth: 320)
+                        .padding(.horizontal, 24)
+                } else if loading || (ready && wantsPlayback && !streaming && foreground && !showsCenterPlayback) {
+                    ProgressView().tint(.white).allowsHitTesting(false)
+                        .accessibilityLabel("正在缓冲")
+                }
+            }
+
+            if let feedback {
+                feedbackView(feedback, landscape: landscape)
+                    .allowsHitTesting(false)
+                    .accessibilityHidden(true)
+            }
+
+            if showsCenterPlayback && activeDrawer == nil && (!landscape || !controlsLocked) {
+                centerPlaybackButton(landscape: landscape)
+                    .position(x: rect.midX, y: rect.midY)
+                    .transition(.opacity)
+            }
+
+            if activeDrawer == nil { speedOverlay(size: size, insets: insets) }
+
+            if let activeDrawer {
+                drawerLayer(activeDrawer, size: size, insets: insets, landscape: landscape)
+                    .transition(reduceMotion ? .opacity : .move(edge: landscape ? .trailing : .bottom))
+                    .zIndex(5)
+            }
+        }
+        .frame(width: size.width, height: size.height)
+        .animation(reduceMotion ? nil : .smooth(duration: 0.27), value: activeDrawer)
+        .coordinateSpace(name: "player")
+        .simultaneousGesture(
+            DragGesture(minimumDistance: 12, coordinateSpace: .named("player"))
+                .updating($dragging) { _, state, _ in state = true }
+                .onChanged { updateDrag($0, size: size, insets: insets) }
+                .onEnded { finishDrag($0, size: size) }
+        )
+        .clipped()
+    }
+
+    private func videoRect(in size: CGSize, insets: EdgeInsets, landscape: Bool,
+                           aspect: CGFloat? = nil) -> CGRect {
+        let videoRatio = aspect ?? self.videoRatio
+        if let drawer {
+            if !landscape {
+                let bottom = size.height * (drawer == .episodes ? 0.365 : 0.30)
+                let top = insets.top + 2
+                let availableHeight = max(40, bottom - top)
+                let maxWidth = size.width * (drawer == .episodes ? 1.0 : 0.89)
+                let width = min(maxWidth, availableHeight * videoRatio)
+                let height = width / videoRatio
+                return CGRect(x: (size.width - width) / 2, y: max(top, bottom - height),
+                              width: width, height: height)
+            }
+            if drawer == .episodes {
+                let left = max(0, insets.leading)
+                let availableWidth = max(80, size.width - drawerWidth(size, kind: drawer) - left - 8)
+                let height = min(size.height - 12, availableWidth / videoRatio)
+                let width = height * videoRatio
+                return CGRect(x: left + (availableWidth - width) / 2, y: (size.height - height) / 2,
+                              width: width, height: height)
+            }
+        }
+        if fillsHomeFullscreen {
+            return CGRect(origin: .zero, size: size)
+        }
+        let width = min(size.width, size.height * videoRatio)
+        let height = width / videoRatio
+        let center = landscape || fullscreen || videoRatio < 1 ? size.height / 2 : size.height * 0.448
+        return CGRect(x: (size.width - width) / 2, y: max(0, center - height / 2), width: width, height: height)
+    }
+
+    private var hasDisplayedVideo: Bool {
+        ready && displayedItem != nil && displayedItem === player.currentItem
+    }
+
+    private func mediaPage(rect: CGRect) -> some View {
+        let hasVideo = hasDisplayedVideo
+        let key = loadID
+        return ZStack {
+            fullscreenLandscape ? Color.black : backdrop
+            VideoSurface(player: player, fillsFrame: fillsHomeFullscreen, onLayer: { layer in
+                guard !isFeed, AVPictureInPictureController.isPictureInPictureSupported() else { return }
+                pictureInPicture = AVPictureInPictureController(playerLayer: layer)
+                PlayerOrientationDelegate.pictureInPictureController = pictureInPicture
+            }) { item in
+                guard key == loadID, item === player.currentItem else { return }
+                displayedItem = item
+            }
+            .id(key)
+
+            if !hasVideo, let first = firstFrame(for: episode) {
+                firstFrameImage(first, rect: rect)
+            }
+
+            if showDanmaku && fullscreen && !clean && !reduceMotion && !bullets.items.isEmpty &&
+                danmakuEpisode == episode.id && hasVideo {
+                DanmakuOverlay(player: player, items: bullets.items.sorted { $0.at < $1.at }, playing: streaming,
+                               lanes: danmakuLanes, fontSize: danmakuFont, top: 30)
+                    .opacity(danmakuOpacity)
+            }
+        }
+        .frame(width: rect.width, height: rect.height)
+        .clipped()
+        .position(x: rect.midX, y: rect.midY)
+        .accessibilityHidden(true)
+    }
+
+    private func firstFrameImage(_ image: CGImage, rect: CGRect) -> some View {
+        Image(decorative: image, scale: 1).resizable()
+            .aspectRatio(contentMode: fillsHomeFullscreen ? .fill : .fit)
+            .frame(width: rect.width, height: rect.height, alignment: .center)
+            .clipped()
+    }
+
+    private func firstFrame(for target: Episode) -> CGImage? {
+        firstFrames.image(for: target.id, quality: quality)
+    }
+
+    private func previewPage(_ labels: PageLabels, size: CGSize, insets: EdgeInsets, landscape: Bool,
+                             travel: CGFloat) -> some View {
+        let first = firstFrame(for: labels.episode)
+        let aspect = first.map { CGFloat($0.width) / CGFloat($0.height) }
+        let rect = videoRect(in: size, insets: insets, landscape: landscape, aspect: aspect)
+        return ZStack {
+            landscape ? Color.black : backdrop
+            if let first {
+                firstFrameImage(first, rect: rect)
+                    .position(x: rect.midX, y: rect.midY)
+            }
+            pageFooter(labels, size: size, insets: insets, rect: rect, landscape: landscape, preview: true)
+                .mask { footerMask(travel: travel, insets: insets, landscape: landscape) }
+        }
+        .frame(width: size.width, height: size.height)
+    }
+
+    private func footerMask(travel: CGFloat, insets: EdgeInsets, landscape: Bool) -> some View {
+        // Keep the clip in screen coordinates while the two pages travel.
+        // The outgoing/incoming buttons must pass behind, not across, the fixed header.
+        let fixedHeaderBottom = landscape ? max(2, insets.top) + 58 : insets.top + 49
+        return Rectangle().padding(.top, max(0, fixedHeaderBottom - travel))
+    }
+
+    @ViewBuilder
+    private func pageFooter(_ labels: PageLabels, size: CGSize, insets: EdgeInsets, rect: CGRect,
+                            landscape: Bool, preview: Bool) -> some View {
+        if !fullscreen {
+            portraitActions(size: size, insets: insets, rect: rect, labels: labels, preview: preview)
+        } else if fullscreenControlsVisible && !controlsLocked {
+            if landscape {
+                VStack {
+                    Spacer(minLength: 0)
+                    landscapeFooter(labels, preview: preview)
+                }
+                .padding(.leading, max(insets.leading + 12, rect.minX + 14))
+                .padding(.trailing, max(insets.trailing + 12, size.width - rect.maxX + 14))
+                .padding(.bottom, max(insets.bottom, 9))
+                .font(.system(size: 14, weight: .medium))
+                .foregroundStyle(.white)
+                .transition(.opacity)
+            } else {
+                portraitFullscreenFooter(labels, insets: insets)
+            }
+        }
+    }
+
+    private func landscapeFixedControls(size: CGSize, insets: EdgeInsets) -> some View {
+        // Do not anchor the header to the aspect ratio of the incoming frame.
+        let left = max(insets.leading + 12, size.width * 0.09 + 14)
+        let right = max(insets.trailing + 12, size.width * 0.09 + 14)
+        let visible = fullscreenControlsVisible && !controlsLocked
+        return ZStack {
+            if visible {
+                VStack(spacing: 0) {
+                    LandscapeStatus()
+                        .frame(height: 20)
+                    landscapeHeader
+                    Spacer(minLength: 0)
+                }
+                .padding(.leading, left)
+                .padding(.trailing, right)
+                .padding(.top, max(2, insets.top))
+                .transition(.opacity)
+            }
+            if visible || controlsLocked {
+                HStack(alignment: .center, spacing: 10) {
+                    if visible { landscapeLevelButton(.brightness) }
+                    Spacer()
+                    VStack(spacing: 6) {
+                        Button {
+                            controlsLocked.toggle()
+                            landscapeAdjustment = nil
+                            if controlsLocked { setFullscreenControlsVisible(false) }
+                            else { setFullscreenControlsVisible(true) }
+                        } label: {
+                            Image(systemName: controlsLocked ? "lock" : "lock.open")
+                                .frame(width: 36, height: 36)
+                                .background(.black.opacity(0.32), in: RoundedRectangle(cornerRadius: 9))
+                                .frame(width: 44, height: 44)
+                                .contentShape(Rectangle())
+                        }
+                        .accessibilityLabel(controlsLocked ? "解锁屏幕" : "锁定屏幕")
+                        if visible { landscapeLevelButton(.volume) }
+                    }
+                }
+                .buttonStyle(.plain)
+                .padding(.leading, left)
+                .padding(.trailing, right)
+            }
+            if visible, let adjustment = landscapeAdjustment {
+                landscapeLevelSlider(adjustment)
+                    .frame(width: 172)
+                    .padding(12)
+                    .background(.black.opacity(0.68), in: RoundedRectangle(cornerRadius: 12))
+                    .transition(.opacity)
+            }
+        }
+        .font(.system(size: 14, weight: .medium))
+        .foregroundStyle(.white)
+    }
+
+    private var landscapeHeader: some View {
+        HStack(spacing: 8) {
+            Button { setFullscreen(false) } label: {
+                Image(systemName: "chevron.left")
+                    .font(.system(size: 19, weight: .semibold))
+                    .frame(width: 32, height: 38)
+                    .contentShape(Rectangle())
+            }
+            .accessibilityLabel("退出全屏")
+            Text("\(selection.series.title) · \(episodeTitle)")
+                .font(.system(size: 17, weight: .semibold))
+                .lineLimit(1)
+            Spacer(minLength: 6)
+            ShareLink(item: "\(selection.series.title) · \(episodeTitle)") {
+                Image(systemName: "square.and.arrow.up")
+                    .font(.system(size: 18))
+                    .frame(width: 36, height: 38)
+            }
+            .accessibilityLabel("分享剧集")
+            Button { panel = .options } label: {
+                Image(systemName: "ellipsis")
+                    .rotationEffect(.degrees(90))
+                    .font(.system(size: 18, weight: .semibold))
+                    .frame(width: 33, height: 38)
+                    .contentShape(Rectangle())
+            }
+            .accessibilityLabel("更多播放设置")
+        }
+        .buttonStyle(.plain)
+        .shadow(color: .black.opacity(0.85), radius: 4)
+    }
+
+    private func landscapeFooter(_ labels: PageLabels, preview: Bool) -> some View {
+        VStack(alignment: .leading, spacing: 3) {
+            Button { panel = .episodes } label: {
+                Label("观看完整剧情", systemImage: "chevron.right")
+                    .labelStyle(TrailingPlaybackIcon())
+                    .padding(.horizontal, 13)
+                    .frame(height: 36)
+                    .background(.black.opacity(0.38), in: RoundedRectangle(cornerRadius: 8))
+            }
+            .accessibilityLabel("观看完整剧情")
+            HStack(spacing: 8) {
+                Text(clock(labels.elapsed, showHours: true))
+                if preview {
+                    progressLine(labels, tint: .white.opacity(0.86))
+                        .frame(height: 24)
+                } else {
+                    landscapeProgress
+                }
+                Text(clock(labels.duration, showHours: true))
+            }
+            .font(.system(size: 12, weight: .medium).monospacedDigit())
+            .shadow(color: .black.opacity(0.75), radius: 3)
+            HStack(spacing: 8) {
+                let saved = library.entry(for: labels.series)?.favorite == true
+                landscapeCompactAction(saved ? "已收藏" : "收藏", icon: "star.fill", selected: saved) {
+                    library.toggle(labels.series)
+                    scheduleFullscreenControlsHide()
+                }
+                landscapeCompactAction(showDanmaku ? "关闭弹幕" : "开启弹幕",
+                                       icon: "captions.bubble", selected: showDanmaku) {
+                    showDanmaku.toggle()
+                    scheduleFullscreenControlsHide()
+                }
+                Button { panel = .danmaku } label: {
+                    Text("查看弹幕")
+                        .font(.system(size: 13, weight: .medium))
+                        .padding(.horizontal, 12)
+                        .frame(height: 30)
+                        .background(.black.opacity(0.38), in: RoundedRectangle(cornerRadius: 8))
+                }
+                Spacer(minLength: 0)
+                speedButton
+                Button { panel = .quality } label: { landscapeTextControl(qualityLabel(quality).uppercased()) }
+                    .accessibilityLabel("清晰度")
+                Button { panel = .episodes } label: { landscapeTextControl("选集") }
+            }
+        }
+        .buttonStyle(.plain)
+        .shadow(color: .black.opacity(0.6), radius: 4)
+    }
+
+    private var landscapeProgress: some View {
+        GeometryReader { geometry in
+            let width = geometry.size.width
+            let fraction = duration > 0 ? max(0, min(1, (dragPosition ?? position) / duration)) : 0
+            ZStack(alignment: .leading) {
+                Capsule().fill(.white.opacity(0.32)).frame(height: 2)
+                Capsule().fill(.white.opacity(0.86)).frame(width: width * fraction, height: 2)
+                Circle().fill(.white).frame(width: 5, height: 5)
+                    .offset(x: max(0, min(width - 5, width * fraction - 2.5)))
+            }
+            .frame(height: geometry.size.height)
+            .contentShape(Rectangle())
+            .highPriorityGesture(DragGesture(minimumDistance: 0)
+                .onChanged { value in
+                    guard ready, duration > 0, width > 0 else { return }
+                    fullscreenControlsTask?.cancel()
+                    dragPosition = duration * max(0, min(1, value.location.x / width))
+                }
+                .onEnded { _ in
+                    if let target = dragPosition { seek(to: target) }
+                    dragPosition = nil
+                    scheduleFullscreenControlsHide()
+                })
+        }
+        .frame(height: 24)
+        .onGeometryChange(for: CGRect.self) { $0.frame(in: .named("player")) } action: {
+            landscapeProgressFrame = $0
+        }
+        .accessibilityLabel("播放进度")
+        .accessibilityValue(clock(dragPosition ?? position))
+        .accessibilityAdjustableAction { direction in
+            if direction == .increment { seek(to: position + 10) }
+            else if direction == .decrement { seek(to: position - 10) }
+        }
+    }
+
+    private func landscapeTextControl(_ title: String) -> some View {
+        Text(title).font(.system(size: 14, weight: .semibold))
+            .frame(minWidth: 42, minHeight: 38).contentShape(Rectangle())
+    }
+
+    private func landscapeCompactAction(_ title: String, icon: String, detail: String? = nil,
+                                        selected: Bool = false, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            HStack(alignment: .bottom, spacing: 2) {
+                Image(systemName: icon).font(.system(size: 19, weight: .medium))
+                    .foregroundStyle(selected ? mint : .white)
+                if let detail { Text(detail).font(.system(size: 10)) }
+            }
+            .frame(minWidth: 35, minHeight: 42)
+            .contentShape(Rectangle())
+        }
+        .accessibilityLabel(title)
+    }
+
+    private func landscapeLevelButton(_ kind: LandscapeAdjustment) -> some View {
+        Button {
+            landscapeAdjustment = landscapeAdjustment == kind ? nil : kind
+            if landscapeAdjustment == nil { scheduleFullscreenControlsHide() }
+            else { fullscreenControlsTask?.cancel() }
+        } label: {
+            Image(systemName: kind == .brightness ? "sun.max" : "speaker.wave.2")
+                .frame(width: 36, height: 36)
+                .background(.black.opacity(0.32), in: RoundedRectangle(cornerRadius: 9))
+                .frame(width: 44, height: 44)
+                .contentShape(Rectangle())
+        }
+        .accessibilityLabel(kind == .brightness ? "亮度" : "音量")
+    }
+
+    private func landscapeLevelSlider(_ kind: LandscapeAdjustment) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text(kind == .brightness ? "亮度" : "音量")
+            Slider(value: Binding(get: {
+                kind == .brightness ? Double(UIScreen.mainForPlayback?.brightness ?? 0.5) : Double(player.volume)
+            }, set: { value in
+                if kind == .brightness { UIScreen.mainForPlayback?.brightness = value }
+                else { player.volume = Float(value) }
+            }), in: 0...1)
+            .tint(.white)
+            .accessibilityLabel(kind == .brightness ? "亮度" : "音量")
+        }
+    }
+
+    private func portraitFullscreenHeader(insets: EdgeInsets) -> some View {
+        VStack(spacing: 0) {
+            playbackHeader(landscape: false)
+                .padding(.top, insets.top + 3)
+                .padding(.bottom, 12)
+                .background(alignment: .top) {
+                    LinearGradient(colors: [.black.opacity(0.82), .clear],
+                                   startPoint: .top, endPoint: .bottom)
+                        .padding(.horizontal, -(max(insets.leading, insets.trailing) + 18))
+                        .allowsHitTesting(false)
+                }
+                .offset(y: fullscreenControlsVisible || reduceMotion ? 0 : -(insets.top + 72))
+            Spacer(minLength: 0)
+        }
+        .padding(.leading, insets.leading + 14)
+        .padding(.trailing, insets.trailing + 14)
+        .opacity(fullscreenControlsVisible ? 1 : 0)
+        .allowsHitTesting(fullscreenControlsVisible)
+        .accessibilityHidden(!fullscreenControlsVisible)
+    }
+
+    private func portraitFullscreenFooter(_ labels: PageLabels, insets: EdgeInsets) -> some View {
+        VStack(spacing: 0) {
+            Spacer(minLength: 0)
+            VStack(spacing: 9) {
+                episodeActions(labels)
+                fullscreenPlaybackRow(labels, landscape: false)
+            }
+            .padding(.bottom, insets.bottom + 4)
+            .padding(.top, 10)
+            .background(alignment: .bottom) {
+                LinearGradient(colors: [.clear, .black.opacity(0.82)],
+                               startPoint: .top, endPoint: .bottom)
+                    .padding(.horizontal, -(max(insets.leading, insets.trailing) + 18))
+                    .allowsHitTesting(false)
+            }
+        }
+        .padding(.leading, insets.leading + 14)
+        .padding(.trailing, insets.trailing + 14)
+        .transition(reduceMotion ? .opacity : .offset(y: insets.bottom + 120).combined(with: .opacity))
+    }
+
+    private func fullscreenPlaybackRow(_ labels: PageLabels, landscape: Bool) -> some View {
+        HStack(spacing: landscape ? 14 : 8) {
+            Button {
+                togglePlayback(landscape: landscape)
+                scheduleFullscreenControlsHide()
+            } label: {
+                Image(systemName: wantsPlayback ? "pause.fill" : "play.fill")
+                    .font(.system(size: 17, weight: .semibold))
+                    .frame(width: 44, height: 44)
+                    .contentShape(Rectangle())
+            }
+            .accessibilityLabel(wantsPlayback ? "暂停" : "播放")
+            timeReadout(labels, landscape: landscape)
+            Spacer(minLength: 0)
+            Button {
+                panel = .quality
+            } label: {
+                Text(qualityLabel(quality).uppercased())
+                    .font(.subheadline.weight(.semibold))
+                    .frame(minWidth: 48, minHeight: 44)
+                    .contentShape(Rectangle())
+            }
+            .accessibilityLabel("清晰度")
+            .accessibilityValue(qualityLabel(quality))
+            speedButton
+            if !landscape {
+                Button {
+                    panel = .episodes
+                } label: {
+                    Text("选集")
+                        .font(.subheadline.weight(.semibold))
+                        .frame(minWidth: 44, minHeight: 44)
+                        .contentShape(Rectangle())
+                }
+            }
+        }
+        .buttonStyle(.plain)
+        .shadow(color: .black.opacity(0.8), radius: 5)
+    }
+
+    private func timeReadout(_ labels: PageLabels, landscape: Bool) -> some View {
+        let elapsed = clock(labels.elapsed, showHours: landscape)
+        let total = clock(labels.duration, showHours: landscape)
+        return Text("\(elapsed) / \(total)")
+            .font(.subheadline.monospacedDigit().weight(.semibold))
+            .lineLimit(1)
+            .minimumScaleFactor(0.7)
+            .accessibilityLabel("播放进度")
+            .accessibilityValue("\(elapsed)，总长 \(total)")
+    }
+
+    private func playbackHeader(landscape: Bool) -> some View {
+        HStack(spacing: 8) {
+            if !isFeed || fullscreen {
+                Button {
+                    if fullscreen {
+                        setFullscreen(false)
+                    } else {
+                        leavePlayback()
+                    }
+                } label: {
+                    Image(systemName: "chevron.left")
+                        .font(.system(size: 20, weight: .semibold))
+                        .frame(width: 44, height: 44)
+                        .contentShape(Rectangle())
+                }
+                .accessibilityLabel(fullscreen ? "退出全屏" : "退出播放")
+            }
+
+            if landscape || !fullscreen {
+                Text(landscape ? "\(selection.series.title) · \(episode.label)" : episodeTitle)
+                    .font(.system(size: 17, weight: .semibold)).lineLimit(1)
+            }
+            Spacer(minLength: 4)
+            if landscape {
+                LandscapeStatus()
+            } else if !fullscreen {
+                speedButton
+            }
+            Button { panel = .options } label: {
+                Image(systemName: "ellipsis")
+                    .rotationEffect(landscape ? .zero : .degrees(90))
+                    .font(.system(size: 18, weight: .medium))
+                    .frame(width: 44, height: 44)
+                    .contentShape(Rectangle())
+            }
+            .accessibilityLabel("更多播放设置")
+        }
+        .buttonStyle(.plain)
+        .shadow(color: .black.opacity(0.8), radius: 5)
+    }
+
+    private var speedButton: some View {
+        Button {
+            if speedLocked {
+                unlockSpeed()
+                scheduleFullscreenControlsHide()
+            } else {
+                panel = .speed
+            }
+        } label: {
+            HStack(spacing: 5) {
+                if !fullscreen { Image(systemName: "timer").font(.system(size: 16, weight: .regular)) }
+                Text(effectiveSpeed == 1 ? "倍速" : speedLabel(effectiveSpeed))
+                    .font(.system(size: 14, weight: .medium))
+            }
+                .padding(.horizontal, 6)
+                .frame(minWidth: 44, minHeight: 44)
+                .contentShape(Rectangle())
+        }
+        .accessibilityLabel(speedLocked ? "解除倍速锁定" : "倍速")
+        .accessibilityValue(speedLabel(effectiveSpeed))
+        .accessibilityHint(speedLocked ? "轻点恢复原倍速" : "选择播放速度")
+    }
+
+    private func portraitActions(size: CGSize, insets: EdgeInsets, rect: CGRect,
+                                 labels: PageLabels, preview: Bool) -> some View {
+        let showsWideEntry = rect.width > rect.height && !clean
+        return ZStack(alignment: .bottom) {
+            if showsWideEntry {
+                Button { setFullscreen(true) } label: {
+                    Label("全屏观看", systemImage: "rectangle.on.rectangle")
+                        .font(.system(size: 12, weight: .medium))
+                        .padding(.horizontal, 11)
+                        .frame(height: 28)
+                        .background(.white.opacity(0.10), in: RoundedRectangle(cornerRadius: 8))
+                        .frame(minHeight: 44)
+                }
+                .buttonStyle(.plain)
+                .position(x: size.width / 2, y: min(rect.maxY + 32, size.height - insets.bottom - 145))
+            }
+
+            VStack(spacing: isFeed ? 3 : 12) {
+                HStack(alignment: .bottom, spacing: 9) {
+                    if !clean { episodeActions(labels) }
+                    if !clean { playbackRail(labels).padding(.trailing, isFeed ? 11 : 0) }
+                }
+                if !isFeed {
+                    progressLine(labels)
+                        .onGeometryChange(for: CGRect.self) { $0.frame(in: .named("player")) } action: {
+                            if !preview { portraitProgressFrame = $0 }
+                        }
+                }
+                HStack(spacing: 8) {
+                    Button {
+                        if isFeed {
+                            guard acceptsFeedTap else { return }
+                            openFullStory(at: episode)
+                        }
+                        else { panel = .episodes }
+                    } label: {
+                        HStack(spacing: 5) {
+                            if isFeed { Image(systemName: "play.rectangle.fill").font(.system(size: 12)) }
+                            Text(isFeed ? "观看完整剧情·\(labels.episodeStatus)" : "选集 · \(labels.episodeStatus) · 免费观看")
+                                .font(.system(size: 14, weight: .semibold)).lineLimit(1)
+                            Spacer()
+                            if !isFeed { Image(systemName: "chevron.up").font(.system(size: 12, weight: .medium)) }
+                        }
+                        .padding(.horizontal, 14)
+                        .frame(minHeight: isFeed ? 38 : 40)
+                        .background(.white.opacity(0.10), in: RoundedRectangle(cornerRadius: isFeed ? 0 : 8))
+                        .contentShape(Rectangle())
+                    }
+                    if !isFeed {
+                        Button {
+                            if showsWideEntry { clean.toggle() }
+                            else { setFullscreen(true) }
+                        } label: {
+                            Image(systemName: showsWideEntry ? "viewfinder" : "arrow.up.left.and.arrow.down.right")
+                                .font(.system(size: 18, weight: .regular))
+                                .frame(width: 38, height: 40)
+                                .contentShape(Rectangle())
+                        }
+                        .accessibilityLabel(showsWideEntry ? (clean ? "退出清屏" : "清屏播放") : "全屏观看")
+                    }
+                }
+                if isFeed {
+                    progressLine(labels)
+                        .padding(.horizontal, 10)
+                        .onGeometryChange(for: CGRect.self) { $0.frame(in: .named("player")) } action: {
+                            if !preview { portraitProgressFrame = $0 }
+                        }
+                }
+            }
+            .buttonStyle(.plain)
+            .padding(.horizontal, isFeed ? 0 : 16)
+            .padding(.bottom, insets.bottom + (isFeed ? 0 : 1))
+        }
+        .frame(width: size.width, height: size.height, alignment: .bottom)
+    }
+
+    private func episodeActions(_ labels: PageLabels) -> some View {
+        VStack(alignment: .leading, spacing: 7) {
+            Button { if acceptsFeedTap { showDanmaku.toggle() } } label: {
+                Image(systemName: showDanmaku ? "text.bubble" : "text.bubble.fill")
+                    .font(.system(size: 15, weight: .medium))
+                    .frame(width: 30, height: 30)
+                    .background(.white.opacity(0.065), in: RoundedRectangle(cornerRadius: 8))
+            }
+            .accessibilityLabel(showDanmaku ? "关闭弹幕" : "开启弹幕")
+            Button(action: showDetails) {
+                HStack(spacing: 6) {
+                    if !isFeed && !labels.series.category.isEmpty {
+                        Text(labels.series.category).font(.system(size: 11, weight: .semibold))
+                            .padding(.horizontal, 4).padding(.vertical, 3)
+                            .background(Color(red: 0.94, green: 0.35, blue: 0.25), in: RoundedRectangle(cornerRadius: 4))
+                    }
+                    Text(labels.series.title).font(.system(size: 16, weight: .semibold)).lineLimit(1)
+                    Image(systemName: "chevron.right").font(.system(size: 10, weight: .medium))
+                }
+                .frame(minHeight: 27, alignment: .leading)
+                .contentShape(Rectangle())
+            }
+            .accessibilityHint("打开剧集详情")
+            .accessibilityIdentifier("story-title")
+            if isFeed, let tags = labels.series.tags, !tags.isEmpty {
+                HStack(spacing: 5) {
+                    ForEach(Array(Set(tags)).sorted().prefix(5), id: \.self) { tag in
+                        Text(tag).font(.system(size: 10, weight: .medium)).lineLimit(1)
+                            .foregroundStyle(.white.opacity(0.72))
+                            .padding(.horizontal, 5).padding(.vertical, 3)
+                            .background(.white.opacity(0.11), in: RoundedRectangle(cornerRadius: 3))
+                    }
+                }
+            }
+            if !labels.series.abstract.isEmpty {
+                Button(action: showDetails) {
+                    Text(labels.series.abstract)
+                        .font(.system(size: 13)).lineLimit(1)
+                        .foregroundStyle(.white.opacity(0.68))
+                }
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.horizontal, isFeed ? 12 : 0)
+        .padding(.bottom, isFeed ? 7 : 2)
+        .buttonStyle(.plain)
+    }
+
+    private func playbackRail(_ labels: PageLabels) -> some View {
+        let favorite = library.entry(for: labels.series)?.favorite == true
+        return VStack(spacing: 11) {
+            actionButton(favorite ? "已收藏" : "收藏", icon: "star.fill",
+                         highlighted: favorite) { library.toggle(labels.series) }
+            ShareLink(item: "\(labels.series.title) · \(labels.episodeTitle)") {
+                actionLabel("分享", icon: "arrowshape.turn.up.right.fill")
+            }
+            .accessibilityLabel("分享剧集")
+        }
+        .frame(width: 44)
+        .buttonStyle(.plain)
+    }
+
+    private func actionLabel(_ title: String, icon: String, highlighted: Bool = false) -> some View {
+        VStack(spacing: 4) {
+            Image(systemName: icon)
+                .font(.system(size: 28, weight: .regular))
+                .foregroundStyle(highlighted ? mint : .white)
+            Text(title).font(.system(size: 11, weight: .medium))
+                .foregroundStyle(.white.opacity(0.72)).lineLimit(1)
+        }
+        .frame(width: 44, height: 51)
+        .contentShape(Rectangle())
+    }
+
+    private func actionButton(_ title: String, icon: String, highlighted: Bool = false,
+                              spoken: String? = nil, action: @escaping () -> Void) -> some View {
+        Button { if acceptsFeedTap { action() } } label: {
+            actionLabel(title, icon: icon, highlighted: highlighted)
+        }
+            .accessibilityLabel(spoken ?? title)
+    }
+
+    private func progressLine(_ labels: PageLabels, tint: Color? = nil) -> some View {
+        let elapsed = labels.elapsed
+        let duration = labels.duration
+        return GeometryReader { geometry in
+            let fraction = duration > 0 ? max(0, min(1, elapsed / duration)) : 0
+            Capsule().fill(.white.opacity(0.24))
+                .overlay(alignment: .leading) {
+                    ZStack(alignment: .leading) {
+                        Capsule().fill(tint ?? mint).frame(width: geometry.size.width * fraction, height: 3)
+                        if fraction > 0 {
+                            Circle().fill(.white).frame(width: 5, height: 5)
+                                .offset(x: max(0, min(geometry.size.width - 5, geometry.size.width * fraction - 2.5)))
+                        }
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                }
+        }
+        .frame(height: 3)
+        .allowsHitTesting(false)
+        .accessibilityElement()
+        .accessibilityLabel("播放进度")
+        .accessibilityValue("\(clock(elapsed)) / \(clock(duration))")
+    }
+
+    private var danmakuFont: CGFloat { danmakuSize == "大" ? 19 : danmakuSize == "小" ? 12 : 15 }
+
+    private func drawerWidth(_ size: CGSize, kind: Panel) -> CGFloat {
+        min(size.width * 0.50, max(kind == .episodes ? 218 : 300,
+                                  size.width * (kind == .episodes ? 0.29 : 0.445)))
+    }
+
+    private func drawerLayer(_ kind: Panel, size: CGSize, insets: EdgeInsets, landscape: Bool) -> some View {
+        let width = landscape ? drawerWidth(size, kind: kind) : size.width
+        let height = landscape ? size.height : size.height * (kind == .episodes ? 0.60 : 0.70)
+        let content = Group {
+            if kind == .episodes {
+                PlayerEpisodePanel(selection: selection, current: episode, landscape: landscape,
+                                   onChoose: { chosen in
+                    panel = nil
+                    if chosen.id != episode.id { switchTo(chosen) }
+                }, onClose: { panel = nil }, onDetails: {
+                    panel = nil
+                    if fullscreenLandscape { setFullscreen(false) }
+                    showDetails()
+                }, onOpenSeries: { series in
+                    panel = nil
+                    if fullscreen { setFullscreen(false) }
+                    save()
+                    onOpenSeries?(series)
+                })
+            } else {
+                playbackOptions(landscape: landscape)
+            }
+        }
+        .frame(width: width, height: height)
+        .background {
+            if landscape && kind == .options {
+                Rectangle().fill(.ultraThinMaterial).overlay(.black.opacity(0.53))
+            } else {
+                (landscape ? Color(white: 0.09) : kind == .episodes ? .white : Color(white: 0.97))
+            }
+        }
+        .clipShape(UnevenRoundedRectangle(topLeadingRadius: landscape ? 26 : 17,
+                         bottomLeadingRadius: landscape ? 26 : 0,
+                         bottomTrailingRadius: 0, topTrailingRadius: landscape ? 0 : 17))
+        .offset(y: !landscape ? drawerDrag : 0)
+        .simultaneousGesture(DragGesture(minimumDistance: 12)
+            .updating($drawerDrag) { value, state, _ in
+                guard !landscape, value.startLocation.y < 28, value.translation.height > 0,
+                      abs(value.translation.width) < value.translation.height else { return }
+                state = value.translation.height
+            }
+            .onEnded { value in
+                guard !landscape, value.startLocation.y < 28, value.translation.height > 35,
+                      abs(value.translation.width) < value.translation.height else { return }
+                panel = nil
+            }
+        )
+        .accessibilityAddTraits(.isModal)
+        .accessibilityAction(.escape) { panel = nil }
+
+        return ZStack(alignment: landscape ? .trailing : .bottom) {
+            Button { panel = nil } label: {
+                Color.clear.contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(kind == .episodes ? "收起选集" : "收起更多设置")
+            .frame(width: landscape ? size.width - width : size.width,
+                   height: landscape ? size.height : size.height - height)
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: landscape ? .leading : .top)
+            content
+        }
+        .frame(width: size.width, height: size.height)
+    }
+
+    private func playbackOptions(landscape: Bool) -> some View {
+        VStack(spacing: 0) {
+            if landscape {
+                Text("更多").font(.system(size: 17, weight: .semibold))
+                    .frame(maxWidth: .infinity)
+                    .frame(height: 48)
+                    .overlay(alignment: .leading) {
+                        Button { panel = nil } label: {
+                            Image(systemName: "xmark")
+                                .font(.system(size: 16, weight: .semibold))
+                                .frame(width: 48, height: 46)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("关闭更多设置")
+                    }
+            } else {
+                Capsule().fill(Color(white: 0.86)).frame(width: 34, height: 4)
+                    .padding(.top, 7).padding(.bottom, 12)
+            }
+            ScrollView {
+                VStack(spacing: landscape ? 10 : 12) {
+                    VStack(spacing: 0) {
+                        optionSelections(landscape: landscape)
+                        if !landscape {
+                            optionRow(clean ? "退出清屏" : "清屏播放", icon: "viewfinder", arrow: false) {
+                                clean.toggle()
+                                panel = nil
+                            }
+                        }
+                        Toggle(isOn: $showDanmaku) { optionLabel("弹幕", icon: "captions.bubble") }
+                            .tint(mint).frame(minHeight: 50)
+                        optionRow("弹幕设置", icon: "slider.horizontal.3") { panel = .danmakuSettings }
+                        if !landscape {
+                            optionRow("字体大小", icon: "textformat.size", value: danmakuSize) { panel = .fontSize }
+                        }
+                    }
+                    .padding(.horizontal, landscape ? 12 : 14)
+                    .background(landscape ? .white.opacity(0.08) : .white, in: RoundedRectangle(cornerRadius: 11))
+                    if landscape {
+                        VStack(spacing: 0) {
+                            optionRow(clean ? "恢复弹幕和控件" : "清屏播放", icon: "viewfinder", arrow: false) {
+                                clean.toggle()
+                                panel = nil
+                                if clean { setFullscreenControlsVisible(false) }
+                            }
+                            optionRow("定时关闭", icon: "alarm", value: sleepMinutes.map { "\($0) 分钟" }) { panel = .sleep }
+                        }
+                        .padding(.horizontal, 12)
+                        .background(.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 11))
+                    } else {
+                        VStack(spacing: 0) {
+                            HStack {
+                                optionLabel("投屏", icon: "tv")
+                                Spacer()
+                                AppleRoutePicker().frame(width: 44, height: 44)
+                            }
+                            .frame(minHeight: 50)
+                            optionRow("定时关闭", icon: "alarm", value: sleepMinutes.map { "\($0) 分钟" }) { panel = .sleep }
+                            if !isFeed { pipToggle }
+                        }
+                        .padding(.horizontal, 14)
+                        .background(.white, in: RoundedRectangle(cornerRadius: 11))
+                    }
+                }
+                .padding(.horizontal, landscape ? 18 : 19)
+                .padding(.top, landscape ? 4 : 1)
+                .padding(.bottom, 12)
+            }
+            .scrollIndicators(.hidden)
+        }
+        .foregroundStyle(landscape ? .white : .black)
+        .environment(\.colorScheme, landscape ? .dark : .light)
+    }
+
+    private func optionSelections(landscape: Bool) -> some View {
+        VStack(spacing: 0) {
+            HStack(spacing: 6) {
+                optionLabel("倍速", icon: "timer").frame(width: landscape ? 78 : 93, alignment: .leading)
+                menuChoices(Array(speeds.reversed()), selected: effectiveSpeed, dark: landscape,
+                            name: { speedLabel($0).replacingOccurrences(of: "×", with: "x") }, select: setSpeed)
+            }
+            .frame(minHeight: 50)
+            HStack(spacing: 6) {
+                let displayQualities = qualities.filter { $0 != "auto" }
+                optionLabel("清晰度", icon: "rectangle.badge.checkmark").frame(width: landscape ? 78 : 93, alignment: .leading)
+                menuChoices(displayQualities, selected: quality, dark: landscape,
+                            name: { $0.uppercased() }, select: setQuality)
+                    .accessibilityValue(quality == "auto" ? "当前智能清晰度" : quality.uppercased())
+                    .contextMenu { Button("智能清晰度") { setQuality("auto") } }
+            }
+            .frame(minHeight: 50)
+        }
+    }
+
+    private var pipToggle: some View {
+        Toggle(isOn: Binding(get: { pictureInPicture?.isPictureInPictureActive == true }, set: { enabled in
+            let controller = pictureInPicture
+            panel = nil
+            Task { @MainActor in
+                try? await Task.sleep(for: .milliseconds(350))
+                if enabled { controller?.startPictureInPicture() }
+                else { controller?.stopPictureInPicture() }
+            }
+        })) { optionLabel("小窗模式", icon: "pip") }
+            .disabled(pictureInPicture?.isPictureInPicturePossible != true)
+            .tint(mint).frame(minHeight: 50)
+    }
+
+    private func optionLabel(_ name: String, icon: String) -> some View {
+        Label {
+            Text(name).font(.system(size: 14, weight: .semibold)).lineLimit(1)
+        } icon: {
+            Image(systemName: icon).font(.system(size: 18, weight: .regular)).frame(width: 20)
+        }
+    }
+
+    private func optionRow(_ name: String, icon: String, value: String? = nil, arrow: Bool = true,
+                           action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            HStack {
+                optionLabel(name, icon: icon)
+                Spacer()
+                if let value { Text(value).font(.system(size: 12)).foregroundStyle(.gray) }
+                if arrow { Image(systemName: "chevron.right").font(.system(size: 10)).foregroundStyle(.gray) }
+            }
+            .frame(minHeight: 51)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+    }
+
+    private func menuChoices<Value: Hashable>(_ values: [Value], selected: Value, dark: Bool,
+                                              name: @escaping (Value) -> String, select: @escaping (Value) -> Void) -> some View {
+        HStack(spacing: 0) {
+            ForEach(values, id: \.self) { value in
+                let active = value == selected
+                Button { select(value) } label: {
+                    Text(name(value))
+                        .font(.system(size: 12, weight: active ? .semibold : .regular))
+                        .lineLimit(1).minimumScaleFactor(0.65)
+                        .foregroundStyle(active ? .black : dark ? .white.opacity(0.52) : .gray)
+                        .frame(maxWidth: .infinity, minHeight: 28)
+                        .background(active ? .white : .clear, in: RoundedRectangle(cornerRadius: 6))
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityAddTraits(active ? .isSelected : [])
+            }
+        }
+        .padding(3)
+        .background(dark ? .white.opacity(0.08) : Color(white: 0.956), in: RoundedRectangle(cornerRadius: 8))
+    }
+
+    private func settingsChoices<Value: Hashable>(_ values: [Value], selected: Value,
+                                                   label: @escaping (Value) -> String,
+                                                   select: @escaping (Value) -> Void) -> some View {
+        HStack(spacing: 4) {
+            ForEach(values, id: \.self) { value in
+                let isSelected = selected == value
+                let weight: Font.Weight = isSelected ? .bold : .medium
+                let fill = isSelected ? Color.primary.opacity(0.12) : Color.clear
+                Button { select(value) } label: {
+                    Text(label(value)).font(.caption.weight(weight))
+                        .lineLimit(1).minimumScaleFactor(0.7)
+                        .frame(maxWidth: .infinity, minHeight: 44)
+                        .background(fill, in: RoundedRectangle(cornerRadius: 8))
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityAddTraits(isSelected ? .isSelected : [])
+            }
+        }
+    }
+
+    private func gestureSurface(size: CGSize, insets: EdgeInsets, videoRect: CGRect) -> some View {
+        let landscape = size.width > size.height
+        let surface = SpeedHoldSurface { point in
+            let side = min(190, max(54, size.width * (landscape ? 0.23 : 0.25)))
+            let leftEdge = landscape ? max(side, videoRect.minX + 45) : side
+            let rightEdge = landscape ? max(side, size.width - videoRect.maxX + 45) : side
+            return ready && wantsPlayback && foreground && !controlsLocked && panel == nil &&
+                gesture == nil && pagingTo == nil && feedTurnID == nil && pageOffset == 0 &&
+                (point.x < max(leftEdge, insets.leading + 24) ||
+                 point.x > size.width - max(rightEdge, insets.trailing + 24))
+        } onPress: { state, point in
+            let target = speedTarget(size: size, insets: insets, videoRect: videoRect,
+                                     landscape: landscape, left: point.x <= size.width / 2)
+            updateSpeedHold(state, at: point, target: target, landscape: landscape)
+        }
+        .contentShape(Rectangle())
+
+        return Group {
+            if landscape {
+                surface.gesture(
+                    TapGesture(count: 2).exclusively(before: TapGesture())
+                        .onEnded { tap in
+                            guard gesture == nil, speedHold == nil, panel == nil, !controlsLocked else { return }
+                            if landscapeAdjustment != nil {
+                                landscapeAdjustment = nil
+                                scheduleFullscreenControlsHide()
+                                return
+                            }
+                            switch tap {
+                            case .first: togglePlayback(landscape: true)
+                            case .second:
+                                if fullscreen { setFullscreenControlsVisible(!fullscreenControlsVisible) }
+                            }
+                        }
+                )
+            } else {
+                surface.onTapGesture {
+                    guard gesture == nil, speedHold == nil, panel == nil else { return }
+                    togglePlayback(landscape: false)
+                }
+            }
+        }
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel("视频画面")
+            .accessibilityActions {
+                if fullscreen {
+                    Button(fullscreenControlsVisible ? "隐藏播放控件" : "显示播放控件") {
+                        setFullscreenControlsVisible(!fullscreenControlsVisible)
+                    }
+                }
+                if speedLocked { Button("解除倍速锁定", action: unlockSpeed) }
+            }
+            .accessibilityAction(named: Text(wantsPlayback ? "暂停" : "播放")) {
+                togglePlayback(landscape: landscape)
+            }
+            .accessibilityAction(named: Text("快进 10 秒")) { seek(to: position + 10) }
+            .accessibilityAction(named: Text("后退 10 秒")) { seek(to: position - 10) }
+            .accessibilityAction(named: Text(isFeed ? "下一部剧" : "下一集")) {
+                if isFeed { turnFeed(1, height: size.height) }
+                else if let nextEpisode { switchTo(nextEpisode) }
+            }
+            .accessibilityAction(named: Text(isFeed ? "上一部剧" : "上一集")) {
+                if isFeed { turnFeed(-1, height: size.height) }
+                else if let previousEpisode { switchTo(previousEpisode) }
+            }
+    }
+
+    private func speedTarget(size: CGSize, insets: EdgeInsets, videoRect: CGRect,
+                             landscape: Bool, left: Bool) -> CGRect {
+        if landscape {
+            let width: CGFloat = 145
+            let height: CGFloat = 44
+            let leftInset = max(insets.leading, videoRect.minX) + 18
+            let rightInset = max(insets.trailing, size.width - videoRect.maxX) + 18
+            let x = left ? min(leftInset, size.width / 2 - width - 8) :
+                max(size.width / 2 + 8, size.width - rightInset - width)
+            return CGRect(x: x, y: size.height - max(20, insets.bottom + 3) - height,
+                          width: width, height: height)
+        }
+        let width: CGFloat = 140
+        let height: CGFloat = 40
+        return CGRect(x: (size.width - width) / 2, y: size.height * 0.813 - height / 2,
+                      width: width, height: height)
+    }
+
+    @ViewBuilder
+    private func speedOverlay(size: CGSize, insets: EdgeInsets) -> some View {
+        // Home reserves its tab strip while hidden, so keep the entire hint
+        // inside the clipped feed above that reserved space.
+        let safeEdge = size.height - insets.bottom
+        let textY = min(size.height * 0.936, safeEdge - (isFeed && !fullscreen ? 28 : 14))
+        let progressY = min(size.height * 0.894, textY - 23)
+        if let hold = speedHold {
+            ZStack {
+                if hold.landscape {
+                    landscapeSpeedHint(locked: speedLocked)
+                        .frame(width: hold.target.width, height: hold.target.height)
+                        .position(x: hold.target.midX, y: hold.target.midY)
+                } else {
+                    portraitLockHint(armed: hold.overLockTarget)
+                        .frame(width: hold.target.width, height: hold.target.height)
+                        .position(x: hold.target.midX, y: hold.target.midY)
+                    speedProgress
+                        .frame(width: max(0, size.width - 32), height: 6)
+                        .position(x: size.width / 2, y: progressY)
+                    HStack(spacing: 5) {
+                        SpeedPulse(size: 9, animated: !reduceMotion)
+                            .padding(.trailing, 10)
+                        Text("2.0").foregroundStyle(mint)
+                        Text("倍速快进中").foregroundStyle(.white)
+                    }
+                    .font(.system(size: 16, weight: .semibold))
+                    .position(x: size.width / 2, y: textY)
+                }
+            }
+            .frame(width: size.width, height: size.height)
+            .allowsHitTesting(false)
+            .accessibilityHidden(true)
+        } else if let flash = speedLockFlash, speedLocked {
+            Button(action: unlockSpeed) {
+                if flash.landscape {
+                    landscapeSpeedHint(locked: true)
+                        .frame(width: flash.target.width, height: flash.target.height)
+                } else {
+                    Label("已锁定倍速", systemImage: "lock.fill")
+                        .font(.system(size: 14, weight: .medium))
+                        .foregroundStyle(.black)
+                        .frame(width: flash.target.width, height: flash.target.height)
+                        .background(.white.opacity(0.76), in: Capsule())
+                }
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("解除倍速锁定")
+            .accessibilityHint("恢复长按前的播放速度")
+            .position(x: flash.target.midX, y: flash.target.midY)
+            .transition(.opacity)
+        }
+    }
+
+    private func landscapeSpeedHint(locked: Bool) -> some View {
+        HStack(spacing: 5) {
+            if locked {
+                Image(systemName: "lock.fill").font(.system(size: 11, weight: .medium))
+                    .padding(.trailing, 4)
+            } else {
+                SpeedPulse(size: 9, animated: !reduceMotion)
+                    .padding(.trailing, 4)
+            }
+            Text("2倍速").foregroundStyle(mint)
+            Text(locked ? "已锁定" : "快进中")
+        }
+        .font(.system(size: 14, weight: .semibold))
+        .foregroundStyle(.white)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background {
+            RoundedRectangle(cornerRadius: 8)
+                .fill(.ultraThinMaterial)
+                .overlay {
+                    RoundedRectangle(cornerRadius: 8).fill(.white.opacity(locked ? 0.25 : 0.10))
+                }
+        }
+    }
+
+    private func portraitLockHint(armed: Bool) -> some View {
+        Label(armed ? "松手锁定倍速" : "上滑锁定倍速",
+              systemImage: armed ? "lock.open" : "chevron.up.2")
+            .font(.system(size: 14, weight: .medium))
+            .foregroundStyle(armed ? .black : .white)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .background(armed ? .white.opacity(0.73) : .black.opacity(0.48), in: Capsule())
+    }
+
+    private var speedProgress: some View {
+        GeometryReader { geometry in
+            let fraction = duration > 0 ? max(0, min(1, position / duration)) : 0
+            let width = geometry.size.width
+            ZStack(alignment: .leading) {
+                Capsule().fill(.white.opacity(0.22)).frame(height: 2)
+                Capsule().fill(.white.opacity(0.47)).frame(width: width * fraction, height: 2)
+                Circle().fill(.white).frame(width: 4, height: 4)
+                    .offset(x: max(0, min(width - 4, width * fraction - 2)))
+            }
+            .frame(height: geometry.size.height)
+        }
+    }
+
+    private func updateSpeedHold(_ state: UIGestureRecognizer.State, at point: CGPoint,
+                                 target: CGRect, landscape: Bool) {
+        switch state {
+        case .began:
+            guard gesture == nil, speedHold == nil, ready, wantsPlayback, foreground else { return }
+            if speedLocked {
+                unlockSpeed()
+                return
+            }
+            speedHold = SpeedHold(start: point, target: target, landscape: landscape)
+            if fullscreen { setFullscreenControlsVisible(false) }
+            playIfNeeded()
+        case .changed, .ended:
+            guard var hold = speedHold else { return }
+            let distance = hypot(point.x - hold.start.x, point.y - hold.start.y)
+            let hit = hold.target.insetBy(dx: -12, dy: -8).contains(point)
+            // The portrait pill is feedback, not a drop target. Thumb travel
+            // up either side is enough; hysteresis keeps the cue from flickering.
+            let upwardTravel = hold.start.y - point.y
+            let armed = hold.landscape ? (distance >= 18 && hit) :
+                upwardTravel >= (hold.overLockTarget ? 14 : 28)
+            if hold.landscape && armed && !speedLocked {
+                speedLocked = true
+                UIImpactFeedbackGenerator(style: .light).impactOccurred()
+            }
+            if state == .ended {
+                if !hold.landscape { speedLocked = armed }
+                speedHold = nil
+                if speedLocked { flashSpeedLock(hold) }
+                else { playIfNeeded() }
+            } else if hold.overLockTarget != armed {
+                hold.overLockTarget = armed
+                speedHold = hold
+                if armed && !hold.landscape { UIImpactFeedbackGenerator(style: .light).impactOccurred() }
+            }
+        case .cancelled, .failed:
+            if speedHold != nil {
+                speedHold = nil
+                playIfNeeded()
+            }
+        default:
+            break
+        }
+    }
+
+    private func flashSpeedLock(_ hold: SpeedHold) {
+        speedLockTask?.cancel()
+        speedLockFlash = hold
+        speedLockTask = Task { @MainActor in
+            do { try await Task.sleep(for: .milliseconds(950)) } catch { return }
+            withAnimation(reduceMotion ? nil : .easeOut(duration: 0.16)) { speedLockFlash = nil }
+        }
+    }
+
+    private func updateDrag(_ drag: DragGesture.Value, size: CGSize, insets: EdgeInsets) {
+        guard pagingTo == nil, feedTurnID == nil, foreground, speedHold == nil, panel == nil,
+              !controlsLocked, landscapeAdjustment == nil, !showingDetails else { return }
+        let x = drag.translation.width
+        let y = drag.translation.height
+        if size.width > size.height, fullscreenControlsVisible,
+           landscapeProgressFrame.contains(drag.startLocation) { return }
+        if gesture == nil {
+            if abs(x) > abs(y) {
+                if !isFeed, !fullscreen, size.width < size.height,
+                   !portraitProgressFrame.insetBy(dx: -16, dy: -24).contains(drag.startLocation) {
+                    gesture = .back
+                    return
+                }
+                guard ready, duration > 0 else { return }
+                gesture = .seek(position)
+                if fullscreen { setFullscreenControlsVisible(false) }
+            } else {
+                let edge = min(68, max(44, size.width * 0.13))
+                if isFeed && !fullscreen {
+                    gesture = .episodes
+                } else if drag.startLocation.x < max(edge, insets.leading + 24),
+                   let screen = UIScreen.mainForPlayback {
+                    gesture = .brightness(screen.brightness)
+                } else if drag.startLocation.x > size.width - max(edge, insets.trailing + 24) {
+                    gesture = .volume(player.volume)
+                } else {
+                    gesture = .episodes
+                }
+            }
+        }
+        switch gesture {
+        case .back:
+            break
+        case .episodes:
+            if fullscreen { fullscreenControlsTask?.cancel() }
+            if isFeed { feedDraggedAt = Date() }
+            if isFeed && !reduceMotion {
+                previewDirection = y < 0 ? 1 : -1
+                let readyToShow = neighboringSelection?(previewDirection) != nil
+                let travel = readyToShow ? y : y * 0.22
+                pageOffset = min(size.height, max(-size.height, travel))
+            } else if !reduceMotion {
+                let direction = y < 0 ? 1 : -1
+                let hasNeighbor = neighbor(direction) != nil
+                previewDirection = hasNeighbor ? direction : 0
+                pageOffset = hasNeighbor ? min(size.height, max(-size.height, y)) : y * 0.16
+            }
+        case .seek(let start):
+            let seconds = min(duration, max(0, start + x / size.width * min(duration, 120)))
+            dragPosition = seconds
+            showFeedback(.seek(seconds))
+        case .brightness(let start):
+            let level = min(1, max(0, start - y / (size.height * 0.55)))
+            UIScreen.mainForPlayback?.brightness = level
+            showFeedback(.level("sun.max.fill", Float(level)))
+        case .volume(let start):
+            let level = min(1, max(0, start - Float(y / (size.height * 0.55))))
+            player.volume = level
+            showFeedback(.level("speaker.wave.2.fill", level))
+        case nil:
+            break
+        }
+    }
+
+    private func finishDrag(_ drag: DragGesture.Value, size: CGSize) {
+        guard let gesture else { return }
+        defer {
+            self.gesture = nil
+            dragPosition = nil
+            dismissFeedback()
+        }
+        switch gesture {
+        case .back:
+            let travel = drag.translation.width
+            let projected = drag.predictedEndTranslation.width
+            let threshold = min(size.width * 0.20, 84)
+            guard abs(travel) > abs(drag.translation.height),
+                  abs(travel) >= threshold ||
+                  (abs(travel) >= 32 && abs(projected) >= threshold && travel.sign == projected.sign) else { return }
+            leavePlayback()
+        case .seek:
+            if let target = dragPosition { seek(to: target) }
+        case .episodes:
+            if fullscreen { scheduleFullscreenControlsHide() }
+            let travel = drag.translation.height
+            let projected = drag.predictedEndTranslation.height
+            let threshold = min(size.height * 0.16, 105)
+            let commit = abs(travel) >= threshold ||
+                (abs(travel) >= 30 && abs(projected) >= threshold && travel.sign == projected.sign)
+            if isFeed {
+                if commit { turnFeed(travel < 0 ? 1 : -1, height: size.height) }
+                else { settlePage() }
+            } else if commit, let target = travel < 0 ? nextEpisode : previousEpisode {
+                completePageTurn(to: target, offset: travel < 0 ? -size.height : size.height)
+            } else {
+                settlePage()
+            }
+        default:
+            break
+        }
+    }
+
+    private func turnFeed(_ direction: Int, height: CGFloat) {
+        guard let onFeedSwipe, let onFeedCommit, feedTurnID == nil else { return }
+        let id = UUID()
+        feedTurnID = id
+        feedTurnTask = Task { @MainActor in
+            let next = await onFeedSwipe(direction)
+            guard !Task.isCancelled, feedTurnID == id else { return }
+            guard let next else {
+                clearFeedTurn()
+                settlePage()
+                return
+            }
+            if reduceMotion {
+                clearFeedTurn()
+                adoptSelection(next)
+                onFeedCommit(next, direction)
+                return
+            }
+            feedTurnTarget = next
+            previewDirection = direction
+            // Only the drag layer animates. The parent swaps the page after
+            // the incoming video frame has reached its final position.
+            let finish = -CGFloat(direction) * height
+            let remaining = min(1, abs(finish - pageOffset) / max(1, height))
+            withAnimation(.easeOut(duration: 0.14 + 0.16 * remaining), completionCriteria: .removed) {
+                pageOffset = finish
+            } completion: {
+                guard feedTurnID == id else { return }
+                adoptSelection(next)
+                onFeedCommit(next, direction)
+            }
+        }
+    }
+
+    private func clearFeedTurn() {
+        feedTurnTask?.cancel()
+        feedTurnTask = nil
+        feedTurnID = nil
+        feedTurnTarget = nil
+    }
+
+    private func completePageTurn(to target: Episode, offset: CGFloat) {
+        if reduceMotion {
+            switchTo(target)
+            return
+        }
+        pagingTo = target
+        previewDirection = offset < 0 ? 1 : -1
+        withAnimation(.smooth(duration: 0.24), completionCriteria: .logicallyComplete) {
+            pageOffset = offset
+        } completion: {
+            guard pagingTo?.id == target.id else { return }
+            switchTo(target)
+        }
+    }
+
+    private func settlePage() {
+        withAnimation(.smooth(duration: 0.24), completionCriteria: .logicallyComplete) {
+            pageOffset = 0
+        } completion: {
+            if gesture == nil && pagingTo == nil && pageOffset == 0 { previewDirection = 0 }
+        }
+    }
+
+    private func cancelDrag() {
+        if case .episodes = gesture, fullscreen { scheduleFullscreenControlsHide() }
+        gesture = nil
+        dragPosition = nil
+        settlePage()
+        dismissFeedback()
+    }
+
+    private func feedbackView(_ hint: Feedback, landscape: Bool) -> some View {
+        Group {
+            switch hint {
+            case .level(let icon, let level):
+                VStack(spacing: 9) {
+                    Image(systemName: icon)
+                    ProgressView(value: level).tint(.white).frame(width: 86)
+                    Text(level.formatted(.percent.precision(.fractionLength(0))))
+                        .font(.caption.monospacedDigit())
+                }
+            case .seek(let time):
+                Text("\(clock(time, showHours: landscape)) / \(clock(duration, showHours: landscape))")
+                    .font((fullscreen ? Font.title2 : .subheadline).monospacedDigit().weight(.semibold))
+            case .playback(let playing):
+                Image(systemName: playing ? "play.fill" : "pause.fill").font(.title2.weight(.semibold))
+            }
+        }
+        .padding(.horizontal, 18).padding(.vertical, 13)
+        .background(.black.opacity(0.78), in: RoundedRectangle(cornerRadius: 16))
+    }
+
+    private func showFeedback(_ value: Feedback) {
+        feedbackTask?.cancel()
+        feedback = value
+    }
+
+    private func dismissFeedback() {
+        feedbackTask?.cancel()
+        feedbackTask = Task {
+            try? await Task.sleep(for: .milliseconds(650))
+            if !Task.isCancelled { feedback = nil }
+        }
+    }
+
+    private func centerPlaybackButton(landscape: Bool) -> some View {
+        Button {
+            togglePlayback(landscape: landscape)
+        } label: {
+            Image(systemName: wantsPlayback ? "pause.fill" : "play.fill")
+                .font(.system(size: landscape ? 25 : 34, weight: .semibold))
+                .frame(width: 64, height: 64)
+                .background(.black.opacity(landscape ? 0.63 : 0), in: Circle())
+                .contentShape(Circle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(wantsPlayback ? "暂停" : "播放")
+    }
+
+    private func togglePlayback(landscape: Bool) {
+        guard failure == nil, pagingTo == nil, speedHold == nil else { return }
+        wantsPlayback.toggle()
+        if wantsPlayback { playIfNeeded() } else { player.pause() }
+
+        if landscape {
+            feedbackTask?.cancel()
+            feedback = nil
+            landscapePlaybackTask?.cancel()
+            landscapePlaybackFlash = wantsPlayback
+            if wantsPlayback {
+                landscapePlaybackTask = Task { @MainActor in
+                    do { try await Task.sleep(for: .milliseconds(850)) } catch { return }
+                    guard !Task.isCancelled else { return }
+                    withAnimation(.easeOut(duration: reduceMotion ? 0 : 0.2)) {
+                        landscapePlaybackFlash = false
+                    }
+                }
+            }
+        } else {
+            if fullscreen { setFullscreenControlsVisible(true) }
+            portraitPause = !wantsPlayback
+            feedback = nil
+        }
+    }
+
+    private func showDetails() {
+        guard acceptsFeedTap else { return }
+        save()
+        player.pause()
+        showingDetails = true
+    }
+
+    private func openFullStory(at chosen: Episode) {
+        save()
+        player.pause()
+        onOpenFullStory?(PlayerSelection(series: selection.series, episodes: selection.episodes, initial: chosen))
+    }
+
+    private func startSleepTimer(_ minutes: Int) {
+        sleepTask?.cancel()
+        sleepMinutes = minutes > 0 ? minutes : nil
+        guard minutes > 0 else { return }
+        sleepTask = Task { @MainActor in
+            do { try await Task.sleep(for: .seconds(60 * minutes)) } catch { return }
+            guard !Task.isCancelled else { return }
+            wantsPlayback = false
+            portraitPause = true
+            player.pause()
+            save()
+            sleepMinutes = nil
+        }
+    }
+
+    private func unlockSpeed() {
+        speedLockTask?.cancel()
+        speedLockFlash = nil
+        speedLocked = false
+        playIfNeeded()
+    }
+
+    private func setSpeed(_ rate: Float) {
+        speedLockTask?.cancel()
+        speedLockFlash = nil
+        speedLocked = false
+        speed = rate
+        playIfNeeded()
+    }
+
+    private func leavePlayback() {
+        save()
+        dismiss()
+    }
+
+    private func setQuality(_ value: String) {
+        guard value != quality else { return }
+        save()
+        discardItem()
+        prefetched = nil
+        canRecover = true
+        qualityOverride = value
+    }
+
+    private func setFullscreen(_ enabled: Bool) {
+        speedLockTask?.cancel()
+        speedLockFlash = nil
+        if !enabled {
+            controlsLocked = false
+            landscapeAdjustment = nil
+        }
+        if speedHold != nil {
+            speedHold = nil
+            playIfNeeded()
+        }
+        fullscreen = enabled
+        onFullscreenChange?(enabled)
+        updateFullscreenOrientation()
+        cancelDrag()
+        setFullscreenControlsVisible(enabled)
+    }
+
+    private func updateFullscreenOrientation() {
+        let prefersLandscape = fullscreen && videoRatio > 1
+        guard prefersLandscape != fullscreenLandscape else { return }
+        fullscreenLandscape = prefersLandscape
+        PlayerOrientationDelegate.setFullscreen(prefersLandscape)
+    }
+
+    private func setFullscreenControlsVisible(_ visible: Bool) {
+        fullscreenControlsTask?.cancel()
+        withAnimation(.easeInOut(duration: reduceMotion ? 0.15 : 0.28)) {
+            fullscreenControlsVisible = visible
+        }
+        if visible { scheduleFullscreenControlsHide() }
+    }
+
+    private func scheduleFullscreenControlsHide() {
+        fullscreenControlsTask?.cancel()
+        guard fullscreen, fullscreenControlsVisible, panel == nil, !UIAccessibility.isVoiceOverRunning else { return }
+        fullscreenControlsTask = Task { @MainActor in
+            do { try await Task.sleep(for: .seconds(2.7)) } catch { return }
+            guard !Task.isCancelled, fullscreen, panel == nil else { return }
+            setFullscreenControlsVisible(false)
+        }
+    }
+
+    private func playerSheet<Content: View>(_ title: String, @ViewBuilder content: () -> Content) -> some View {
+        NavigationStack {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 12, content: content).padding(16)
+            }
+            .modifier(PageSurface())
+            .navigationTitle(title)
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar { ToolbarItem(placement: .confirmationAction) { Button("完成") { panel = nil } } }
+        }
+        .presentationDetents([.medium, .large])
+    }
+
+    private func startObserving() {
+        guard timeObserver == nil else { return }
+        timeObserver = player.addPeriodicTimeObserver(
+            forInterval: CMTime(seconds: 0.5, preferredTimescale: 600), queue: .main
+        ) { time in
+            MainActor.assumeIsolated { tick(time.seconds) }
+        }
+    }
+
+    private func tick(_ seconds: Double) {
+        guard ready, let activeEpisode, activeEpisode.id == episode.id, seconds.isFinite, seconds >= 0 else { return }
+        position = seconds
+        if let size = player.currentItem?.presentationSize { updateVideoRatio(size) }
+        let actual = player.currentItem?.duration.seconds ?? 0
+        if actual.isFinite && actual > 0 { duration = actual }
+        if abs(seconds - lastSaved) >= 5 {
+            save()
+            lastSaved = seconds
+        }
+        if showDanmaku && !bullets.loading && bullets.error == nil && bullets.hasNext &&
+            seconds + 12 >= danmakuEnd {
+            loadMoreDanmaku()
+        }
+    }
+
+    private func adoptSelection(_ next: PlayerSelection) {
+        guard selection.id != next.id else { return }
+        // Keep the player and its action bar mounted. Only the media and
+        // the labels belonging to the selected work change.
+        save()
+        discardItem()
+        clearFeedTurn()
+        prefetched = nil
+        unlockSpeed()
+        selection = next
+        enterEpisode(next.initial)
+        attempt = 0
+    }
+
+    private func switchTo(_ chosen: Episode) {
+        guard chosen.id != episode.id else { return }
+        save()
+        discardItem()
+        enterEpisode(chosen)
+    }
+
+    private func enterEpisode(_ chosen: Episode) {
+        episode = chosen
+        duration = chosen.seconds
+        position = library.entry(for: selection.series)?.positions[chosen.id] ?? 0
+        lastSaved = position
+        if let first = firstFrame(for: chosen) {
+            updateVideoRatio(CGSize(width: first.width, height: first.height))
+        }
+        wantsPlayback = true
+        portraitPause = false
+        canRecover = true
+        pagingTo = nil
+        previewDirection = 0
+        pageOffset = 0
+        gesture = nil
+        dragPosition = nil
+        panel = nil
+    }
+
+    private func loadEpisode() async {
+        guard !suspended, !Task.isCancelled else { return }
+        let target = episode
+        let key = loadID
+        let start = library.entry(for: selection.series)?.positions[target.id] ?? 0
+        discardItem()
+        duration = target.seconds
+        position = start
+        lastSaved = start
+        dragPosition = nil
+        danmakuTask?.cancel()
+        danmakuEpisode = nil
+        if showDanmaku || panel == .danmaku { refreshDanmaku(at: start) }
+
+        do {
+            let resource: PlaybackLease
+            if let warm = prefetched, warm.episode == target.id, warm.quality == key.quality,
+               Date().timeIntervalSince(warm.time) < 90 {
+                resource = warm.lease
+                prefetched = nil
+            } else if let warmed = firstFrames.takeLease(for: target.id, quality: key.quality) {
+                prefetched = nil
+                resource = warmed
+            } else {
+                prefetched = nil
+                resource = try await HongguoAPI.play(target, quality: key.quality)
+            }
+            guard !Task.isCancelled, !suspended, key == loadID else { return }
+            lease = resource
+            let item = AVPlayerItem(url: resource.url)
+            player.replaceCurrentItem(with: item)
+            itemObserver = item.observe(\.status, options: [.initial, .new]) { item, _ in
+                DispatchQueue.main.async {
+                    guard item === player.currentItem, key == loadID, !suspended else { return }
+                    if item.status == .readyToPlay && activeEpisode == nil {
+                        prepare(item, episode: target, resumeAt: start)
+                    } else if item.status == .failed {
+                        playbackFailed()
+                    }
+                }
+            }
+        } catch {
+            guard !Task.isCancelled, !suspended, key == loadID else { return }
+            failure = error.localizedDescription
+            loading = false
+        }
+    }
+
+    private func prepare(_ item: AVPlayerItem, episode: Episode, resumeAt: Double) {
+        activeEpisode = episode
+        updateVideoRatio(item.presentationSize)
+        let actual = item.duration.seconds
+        if actual.isFinite && actual > 0 { duration = actual }
+        let start = duration > 0 && resumeAt >= duration - 1 ? 0 : resumeAt
+        if start <= 0 {
+            didPrepare(at: 0)
+            return
+        }
+        player.seek(to: CMTime(seconds: start, preferredTimescale: 600),
+                    toleranceBefore: .zero, toleranceAfter: .zero) { finished in
+            DispatchQueue.main.async {
+                guard item === player.currentItem else { return }
+                didPrepare(at: finished ? start : max(0, player.currentTime().seconds))
+            }
+        }
+    }
+
+    private func didPrepare(at seconds: Double) {
+        position = seconds.isFinite ? seconds : 0
+        lastSaved = position
+        ready = true
+        loading = false
+        playIfNeeded()
+    }
+
+    private func updateVideoRatio(_ size: CGSize) {
+        guard size.width.isFinite, size.height.isFinite, size.width > 0, size.height > 0 else { return }
+        let ratio = size.width / size.height
+        if abs(ratio - videoRatio) > 0.001 {
+            videoRatio = ratio
+            updateFullscreenOrientation()
+        }
+    }
+
+    private func playIfNeeded() {
+        guard foreground, !suspended, ready, wantsPlayback, !showingDetails else { return }
+        let audio = AVAudioSession.sharedInstance()
+        try? audio.setCategory(.playback)
+        try? audio.setActive(true)
+        player.playImmediately(atRate: effectiveSpeed)
+    }
+
+    private func updateScenePhase() {
+        foreground = scenePhase == .active
+        if foreground {
+            if suspended {
+                // Resolve a fresh URL and AVPlayerItem after iOS has suspended the app.
+                suspended = false
+            } else if failure != nil && canRecover {
+                reload()
+            } else {
+                playIfNeeded()
+            }
+        } else {
+            speedHold = nil
+            guard pictureInPicture?.isPictureInPictureActive != true else { return }
+            player.pause()
+            if scenePhase == .background && !suspended {
+                save()
+                pagingTo = nil
+                clearFeedTurn()
+                previewDirection = 0
+                pageOffset = 0
+                cancelDrag()
+                suspended = true
+                canRecover = true
+                discardItem()
+                prefetched = nil
+                danmakuTask?.cancel()
+            }
+        }
+    }
+
+    private func discardItem() {
+        speedHold = nil
+        player.pause()
+        itemObserver = nil
+        player.replaceCurrentItem(with: nil)
+        displayedItem = nil
+        lease = nil
+        ready = false
+        activeEpisode = nil
+        loading = true
+        failure = nil
+    }
+
+    private func playbackFailed() {
+        guard !suspended else { return }
+        save(useLastPosition: true)
+        discardItem()
+        if foreground && canRecover {
+            reload()
+        } else {
+            loading = false
+            failure = "视频播放失败，请重试"
+        }
+    }
+
+    private func retry() {
+        reload(allowRecovery: true)
+    }
+
+    private func reload(allowRecovery: Bool = false) {
+        discardItem()
+        prefetched = nil
+        HGResetMedia()
+        canRecover = allowRecovery
+        attempt += 1
+    }
+
+    private func seek(to seconds: Double) {
+        guard ready, seconds.isFinite else { return }
+        let target = max(0, duration > 0 ? min(seconds, duration) : seconds)
+        let item = player.currentItem
+        player.seek(to: CMTime(seconds: target, preferredTimescale: 600),
+                    toleranceBefore: .zero, toleranceAfter: .zero) { finished in
+            DispatchQueue.main.async {
+                guard finished, item === player.currentItem else { return }
+                position = target
+                if showDanmaku && (target < danmakuStart || target > danmakuEnd) {
+                    refreshDanmaku(at: target)
+                }
+                save()
+            }
+        }
+    }
+
+    private func save(useLastPosition: Bool = false) {
+        guard ready, let activeEpisode, activeEpisode.id == episode.id else { return }
+        let seconds = useLastPosition ? position : player.currentTime().seconds
+        guard seconds.isFinite && seconds >= 0 else { return }
+        library.record(selection.series, activeEpisode, seconds: duration > 0 && seconds >= duration - 1 ? 0 : seconds)
+    }
+
+    private func tearDown() {
+        save()
+        clearFeedTurn()
+        pagingTo = nil
+        if fullscreenLandscape { PlayerOrientationDelegate.setFullscreen(false) }
+        onFullscreenChange?(false)
+        onSpeedHoldChange?(false)
+        if let timeObserver { player.removeTimeObserver(timeObserver) }
+        timeObserver = nil
+        discardItem()
+        prefetched = nil
+        danmakuTask?.cancel()
+        feedbackTask?.cancel()
+        landscapePlaybackTask?.cancel()
+        fullscreenControlsTask?.cancel()
+        speedLockTask?.cancel()
+        sleepTask?.cancel()
+        pictureInPicture?.stopPictureInPicture()
+        pictureInPicture = nil
+        try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+    }
+
+    private func prefetch() async {
+        guard let key = prefetchID, let nextEpisode else { return }
+        if let warm = prefetched, warm.episode == key.episode, warm.quality == key.quality,
+           Date().timeIntervalSince(warm.time) < 90 { return }
+        let resource: PlaybackLease?
+        if let warmed = firstFrames.takeLease(for: nextEpisode.id, quality: key.quality) {
+            resource = warmed
+        } else {
+            resource = try? await HongguoAPI.play(nextEpisode, quality: key.quality)
+        }
+        guard let resource, !Task.isCancelled, prefetchID == key else { return }
+        prefetched = Prefetched(episode: key.episode, quality: key.quality, lease: resource)
+        await firstFrames.warm(nextEpisode, quality: key.quality, lease: resource)
+    }
+
+    private func refreshDanmaku(at seconds: Double) {
+        danmakuTask?.cancel()
+        let active = episode
+        let start = max(0, seconds - 1)
+        danmakuStart = start
+        danmakuEpisode = nil
+        danmakuTask = Task {
+            await bullets.load(reset: true) {
+                Request(action: "danmaku", cursor: $0, seriesID: selection.series.id, episodeID: active.id,
+                        startMS: Int64(start * 1000))
+            }
+            if !Task.isCancelled && active.id == episode.id { danmakuEpisode = active.id }
+        }
+    }
+
+    private func loadMoreDanmaku() {
+        guard danmakuEpisode == episode.id, !bullets.loading else { return }
+        let active = episode
+        danmakuTask = Task {
+            await bullets.load(reset: false) {
+                Request(action: "danmaku", cursor: $0, seriesID: selection.series.id, episodeID: active.id)
+            }
+        }
+    }
+
+    private func speedLabel(_ rate: Float) -> String { String(format: "%g×", Double(rate)) }
+    private func qualityLabel(_ value: String) -> String { value == "auto" ? "智能" : value }
+}
+
+private struct TrailingPlaybackIcon: LabelStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        HStack(spacing: 5) {
+            configuration.title
+            configuration.icon.font(.system(size: 10, weight: .semibold))
+        }
+    }
+}
+
+private struct LandscapeStatus: View {
+    @State private var batteryLevel: Float?
+    @State private var enabledMonitoring = false
+
+    var body: some View {
+        ZStack {
+            TimelineView(.everyMinute) { context in
+                Text(context.date, style: .time)
+                    .accessibilityLabel("当前时间")
+                    .accessibilityValue(context.date.formatted(date: .omitted, time: .shortened))
+            }
+            if let batteryLevel {
+                let percentage = batteryLevel.formatted(.percent.precision(.fractionLength(0)))
+                HStack(spacing: 4) {
+                    Text(percentage)
+                    Image(systemName: batteryIcon(batteryLevel))
+                }
+                .frame(maxWidth: .infinity, alignment: .trailing)
+                .accessibilityElement(children: .ignore)
+                .accessibilityLabel("电池电量")
+                .accessibilityValue(percentage)
+            }
+        }
+        .frame(maxWidth: .infinity)
+        .font(.caption.monospacedDigit().weight(.semibold))
+        .onAppear {
+            let device = UIDevice.current
+            enabledMonitoring = !device.isBatteryMonitoringEnabled
+            if enabledMonitoring { device.isBatteryMonitoringEnabled = true }
+            readBatteryLevel()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: UIDevice.batteryLevelDidChangeNotification)) { _ in
+            readBatteryLevel()
+        }
+        .onDisappear {
+            if enabledMonitoring { UIDevice.current.isBatteryMonitoringEnabled = false }
+        }
+    }
+
+    private func readBatteryLevel() {
+        let value = UIDevice.current.batteryLevel
+        batteryLevel = (0...1).contains(value) ? value : nil
+    }
+
+    private func batteryIcon(_ level: Float) -> String {
+        switch level {
+        case 0..<0.125: "battery.0percent"
+        case 0.125..<0.375: "battery.25percent"
+        case 0.375..<0.625: "battery.50percent"
+        case 0.625..<0.875: "battery.75percent"
+        default: "battery.100percent"
+        }
+    }
+}
+
+private struct SpeedPulse: View {
+    var size: CGFloat
+    var animated: Bool
+
+    var body: some View {
+        TimelineView(.animation(minimumInterval: 1.0 / 24, paused: !animated)) { timeline in
+            let step = animated ? timeline.date.timeIntervalSinceReferenceDate.truncatingRemainder(dividingBy: 0.86) / 0.86 : 0
+            HStack(spacing: 1) {
+                triangle(opacity: 0.25 + 0.75 * max(0, 1 - step * 2))
+                triangle(opacity: 0.25 + 0.75 * max(0, 1 - abs(step - 0.50) * 2.5))
+            }
+        }
+        .accessibilityHidden(true)
+    }
+
+    private func triangle(opacity: Double) -> some View {
+        Image(systemName: "play.fill")
+            .font(.system(size: size, weight: .regular))
+            .foregroundStyle(.white.opacity(opacity))
+    }
+}
+
+private struct SpeedHoldSurface: UIViewRepresentable {
+    let allowsPress: (CGPoint) -> Bool
+    let onPress: (UIGestureRecognizer.State, CGPoint) -> Void
+
+    func makeCoordinator() -> Coordinator { Coordinator(surface: self) }
+
+    func makeUIView(context: Context) -> UIView {
+        let view = UIView()
+        let coordinator = context.coordinator
+        let recognizer = UILongPressGestureRecognizer(target: coordinator, action: #selector(Coordinator.handle(_:)))
+        recognizer.minimumPressDuration = 0.35
+        recognizer.allowableMovement = 10
+        recognizer.cancelsTouchesInView = false
+        recognizer.delegate = coordinator
+        view.addGestureRecognizer(recognizer)
+        return view
+    }
+
+    func updateUIView(_ view: UIView, context: Context) {
+        context.coordinator.surface = self
+    }
+
+    final class Coordinator: NSObject, UIGestureRecognizerDelegate {
+        var surface: SpeedHoldSurface
+
+        init(surface: SpeedHoldSurface) {
+            self.surface = surface
+        }
+
+        func gestureRecognizer(_ recognizer: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
+            surface.allowsPress(touch.location(in: recognizer.view))
+        }
+
+        func gestureRecognizer(_ recognizer: UIGestureRecognizer,
+                               shouldRecognizeSimultaneouslyWith other: UIGestureRecognizer) -> Bool {
+            true
+        }
+
+        @objc func handle(_ recognizer: UILongPressGestureRecognizer) {
+            surface.onPress(recognizer.state, recognizer.location(in: recognizer.view))
+        }
+    }
+}
+
+private struct VideoSurface: UIViewRepresentable {
+    let player: AVPlayer
+    let fillsFrame: Bool
+    let onLayer: (AVPlayerLayer) -> Void
+    let onDisplay: (AVPlayerItem) -> Void
+
+    func makeUIView(context: Context) -> PlayerLayerView {
+        let view = PlayerLayerView()
+        view.onDisplay = onDisplay
+        view.videoLayer.videoGravity = fillsFrame ? .resizeAspectFill : .resizeAspect
+        view.videoLayer.player = player
+        view.observeDisplay()
+        DispatchQueue.main.async { [weak view] in
+            if let view { onLayer(view.videoLayer) }
+        }
+        return view
+    }
+
+    func updateUIView(_ view: PlayerLayerView, context: Context) {
+        view.onDisplay = onDisplay
+        let gravity: AVLayerVideoGravity = fillsFrame ? .resizeAspectFill : .resizeAspect
+        if view.videoLayer.videoGravity != gravity { view.videoLayer.videoGravity = gravity }
+    }
+}
+
+private final class PlayerLayerView: UIView {
+    override class var layerClass: AnyClass { AVPlayerLayer.self }
+    var videoLayer: AVPlayerLayer { layer as! AVPlayerLayer }
+    var onDisplay: ((AVPlayerItem) -> Void)?
+    private var displayObserver: NSKeyValueObservation?
+
+    func observeDisplay() {
+        displayObserver = videoLayer.observe(\.isReadyForDisplay, options: [.initial, .new]) { [weak self] layer, _ in
+            guard layer.isReadyForDisplay, let item = layer.player?.currentItem else { return }
+            DispatchQueue.main.async { self?.onDisplay?(item) }
+        }
+    }
+}
+
+private extension UIScreen {
+    static var mainForPlayback: UIScreen? {
+        UIApplication.shared.connectedScenes
+            .compactMap { $0 as? UIWindowScene }
+            .first(where: { $0.keyWindow != nil })?.screen
+    }
+}
+
+private struct AppleRoutePicker: UIViewRepresentable {
+    func makeUIView(context: Context) -> AVRoutePickerView {
+        let view = AVRoutePickerView()
+        view.tintColor = .black
+        view.activeTintColor = UIColor(red: 0.02, green: 0.64, blue: 0.55, alpha: 1)
+        view.prioritizesVideoDevices = true
+        return view
+    }
+
+    func updateUIView(_ view: AVRoutePickerView, context: Context) {}
+}
+
+private struct DanmakuOverlay: View {
+    let player: AVPlayer
+    let items: [Danmaku]
+    let playing: Bool
+    let lanes: Int
+    let fontSize: CGFloat
+    let top: CGFloat
+
+    var body: some View {
+        TimelineView(.animation(minimumInterval: 1.0 / 30, paused: !playing)) { _ in
+            let seconds = player.currentTime().seconds
+            Canvas { context, size in
+                guard seconds.isFinite else { return }
+                var lanes: Set<Int> = []
+                for index in firstIndex(after: seconds - 6)..<items.count {
+                    let item = items[index]
+                    let flight = seconds - item.seconds
+                    if flight < 0 { break }
+                    let laneCount = max(1, self.lanes)
+                    let lane = index % laneCount
+                    guard lanes.insert(lane).inserted else { continue }
+                    let label = context.resolve(Text(item.text).font(.system(size: fontSize, weight: .semibold)).foregroundStyle(.white))
+                    let width = label.measure(in: size).width
+                    let x = size.width - (size.width + width) * flight / 6
+                    let y = top + 10 + CGFloat(lane) * (fontSize + 16)
+                    var drawing = context
+                    drawing.addFilter(.shadow(color: .black, radius: 2))
+                    drawing.draw(label, at: CGPoint(x: x, y: y), anchor: .leading)
+                    if lanes.count == laneCount { break }
+                }
+            }
+        }
+    }
+
+    private func firstIndex(after seconds: Double) -> Int {
+        var low = 0
+        var high = items.count
+        while low < high {
+            let mid = low + (high - low) / 2
+            if items[mid].seconds <= seconds {
+                low = mid + 1
+            } else {
+                high = mid
+            }
+        }
+        return low
+    }
+}
+
+private func clock(_ seconds: Double, showHours: Bool = false) -> String {
+    guard seconds.isFinite && seconds >= 0 && seconds < Double(Int.max) else {
+        return showHours ? "00:00:00" : "0:00"
+    }
+    let whole = Int(seconds)
+    if showHours || whole >= 3_600 {
+        return String(format: "%02ld:%02ld:%02ld", whole / 3_600, (whole / 60) % 60, whole % 60)
+    }
+    return String(format: "%ld:%02ld", whole / 60, whole % 60)
+}

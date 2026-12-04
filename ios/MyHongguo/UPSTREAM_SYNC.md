@@ -63,14 +63,18 @@
    go test -count=1 ./ios/MyHongguo/Bridge/... ./internal/hg/...
    go test -count=1 -run 'TestProxy|TestLoopback' ./internal/media
    ```
-4. 真机编译并安装至已连接的 iPhone（保持 `project.pbxproj` 中不写死签名 Team，通过命令行传参）：
+4. iOS 编译验证与按需真机安装（保持 `project.pbxproj` 中不写死签名 Team，通过命令行传参）：
+   - **纯对齐基线、无红果功能/播放/UI 行为变化时**：仅执行编译检查，**不安装到真机**；
+   - **包含红果功能、播放修复或 iOS 代码改动时**：编译通过后再执行安装命令推送至已连接的 iPhone。
    ```sh
+   # 编译验证（所有同步场景必跑）
    DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer xcodebuild \
      -project ios/MyHongguo/MyHongguo.xcodeproj -scheme MyHongguo \
      -configuration Debug -sdk iphoneos -destination 'id=<YOUR_DEVICE_UDID>' \
      -derivedDataPath "${TMPDIR:-/tmp}/MyHongguo-device-derived" \
      DEVELOPMENT_TEAM=<YOUR_TEAM_ID> -allowProvisioningUpdates build
 
+   # 真机安装（仅当存在红果功能/播放/iOS 代码变化时执行）
    DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer xcrun devicectl device install app \
      --device <YOUR_DEVICE_UDID> \
      "${TMPDIR:-/tmp}/MyHongguo-device-derived/Build/Products/Debug-iphoneos/MyHongguo.app"

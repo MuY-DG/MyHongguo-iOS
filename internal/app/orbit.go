@@ -63,6 +63,7 @@ var (
 	iconRefresh = strokeIcon(`<path d="M21 12a9 9 0 1 1-2.64-6.36"/><path d="M21 3v6h-6"/>`)
 	iconEye     = strokeIcon(`<path d="M2 12s3.5-6.5 10-6.5S22 12 22 12s-3.5 6.5-10 6.5S2 12 2 12z"/><circle cx="12" cy="12" r="2.8"/>`)
 	iconEyeOff  = strokeIcon(`<path d="M10.6 5.6A10.4 10.4 0 0 1 12 5.5c6.5 0 10 6.5 10 6.5a17 17 0 0 1-3.3 4.2"/><path d="M6.6 6.6A17.6 17.6 0 0 0 2 12s3.5 6.5 10 6.5c1.5 0 2.9-.3 4.1-.9"/><path d="m3 3 18 18"/>`)
+	iconShuffle = strokeIcon(`<path d="m18 14 4 4-4 4"/><path d="m18 2 4 4-4 4"/><path d="M2 18h2a4 4 0 0 0 3.3-1.7l5.4-8.6A4 4 0 0 1 16 6h6"/><path d="M2 6h2a4 4 0 0 1 3.6 2.2"/><path d="M22 18h-6a4 4 0 0 1-3.3-1.8l-.4-.5"/>`)
 	iconTrend   = strokeIcon(`<path d="m21 7-7.5 7.5-4.5-4.5L3 16"/><path d="M16 7h5v5"/>`)
 	iconSun     = strokeIcon(`<circle cx="12" cy="12" r="4"/><path d="M12 2v2"/><path d="M12 20v2"/><path d="m4.93 4.93 1.41 1.41"/><path d="m17.66 17.66 1.41 1.41"/><path d="M2 12h2"/><path d="M20 12h2"/><path d="m6.34 17.66-1.41 1.41"/><path d="m19.07 4.93-1.41 1.41"/>`)
 	iconMoon    = strokeIcon(`<path d="M20.985 12.486a9 9 0 1 1-9.473-9.472c.405-.022.617.46.402.803a6 6 0 0 0 8.268 8.268c.344-.215.825-.004.803.401"/>`)
@@ -315,7 +316,7 @@ func (a *app) handleOrbitScroll(ev ui.InputEvent) bool {
 // prefetchOrbitCovers warms visible (and upcoming) orbital covers as soon as
 // videos arrive so covers render without waiting for an extra frame cycle.
 func (a *app) prefetchOrbitCovers() {
-	if a.img == nil {
+	if a.img == nil || a.mode != modeDouyin {
 		return
 	}
 	src := a.orbitSourcePage(a.orbit.source)
@@ -760,7 +761,7 @@ func (a *app) relationsDialog(c *ui.Context) {
 				})
 				if b.Clicked() {
 					d.open = false
-					a.openAuthor(a.cur(), u.Name, u.ID)
+					a.openAuthorHandle(a.cur(), u.Name, u.ID, u.Handle)
 				}
 				a.followPill(c, u.ID, u.UID, u.Name, fallback)
 			})
@@ -862,7 +863,9 @@ func (a *app) accountRow(c *ui.Context, tab, label string, icon *ui.SVG, value s
 
 func (a *app) topRight(c *ui.Context) {
 	right := float32(18)
-	if runtime.GOOS == "windows" {
+	if bar := c.TitleBar(); bar.Right > 0 {
+		right += bar.Right
+	} else if runtime.GOOS == "windows" || runtime.GOOS == "linux" {
 		right += 138 // three native caption buttons, 46 DIPs each
 	}
 	row := ui.Row(c.Key("top-right")).Absolute().Top(11).Right(right).Gap(6).AlignItems(ui.Center).ZIndex(30)

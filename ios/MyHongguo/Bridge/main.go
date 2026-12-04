@@ -66,7 +66,11 @@ func HGCall(token C.uintptr_t, directory, input *C.char) *C.char {
 		return encodeResponse(nil, runtimeService.err)
 	}
 	parent := cgo.Handle(token).Value().(requestContext)
-	ctx, cancel := context.WithTimeout(parent.ctx, 25*time.Second)
+	timeout := 25 * time.Second
+	if req.Action == "cloud_history" {
+		timeout = 40 * time.Second
+	}
+	ctx, cancel := context.WithTimeout(parent.ctx, timeout)
 	defer cancel()
 	value, err := runtimeService.service.Load().call(ctx, req)
 	return encodeResponse(value, err)

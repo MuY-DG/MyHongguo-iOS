@@ -85,6 +85,7 @@ struct MyHongguoApp: App {
             .environmentObject(library)
             .environment(\.playSeries, playSeries)
             .preferredColorScheme(appearance == "dark" ? .dark : appearance == "light" ? .light : nil)
+            .task { await library.restoreSession() }
             .overlay {
                 if loadingSeries != nil {
                     ZStack {
@@ -205,38 +206,69 @@ private struct ComicPlaybackFeed: View {
     let onSpeedHoldChange: (Bool) -> Void
     let openPlayer: (PlayerSelection) -> Void
 
-    @State private var channel = "漫剧"
+    @AppStorage("homeFeedScope") private var storedScope = "漫剧"
+    @AppStorage("homeFeedSwipeEpisodes") private var swipeEpisodes = false
+
+    private var scope: String {
+        switch storedScope {
+        case "全部", "真人剧", "漫剧": return storedScope
+        case "短剧": return "真人剧"
+        default: return "漫剧"
+        }
+    }
 
     var body: some View {
-        FeedChannel(active: active, channel: channel, switchChannel: { channel = $0 },
+        FeedChannel(active: active, scope: scope, swipeEpisodes: swipeEpisodes,
+                    switchScope: { storedScope = $0 },
+                    toggleSwipeEpisodes: { swipeEpisodes.toggle() },
                     onFullscreenChange: onFullscreenChange, onSpeedHoldChange: onSpeedHoldChange,
                     openPlayer: openPlayer)
-            .id(channel)
+            .id(scope)
     }
 }
 
 struct HomeFeedTabs: View {
-    let channel: String
+    let scope: String
+    let swipeEpisodes: Bool
     let select: (String) -> Void
+    let toggleSwipeEpisodes: () -> Void
+
+    private let scopes = ["全部", "真人剧", "漫剧"]
 
     var body: some View {
-        HStack(spacing: 22) {
-            ForEach(["短剧", "漫剧"], id: \.self) { name in
+        HStack(spacing: 18) {
+            ForEach(scopes, id: \.self) { name in
                 Button { select(name) } label: {
                     VStack(spacing: 4) {
-                        Text(name).font(.system(size: 17, weight: name == channel ? .semibold : .medium))
-                            .foregroundStyle(.white.opacity(name == channel ? 1 : 0.62))
-                        Capsule().fill(name == channel ? .white : .clear)
+                        Text(name).font(.system(size: 16, weight: name == scope ? .semibold : .medium))
+                            .foregroundStyle(.white.opacity(name == scope ? 1 : 0.62))
+                        Capsule().fill(name == scope ? .white : .clear)
                             .frame(width: 16, height: 2)
                     }
-                    .frame(minWidth: 44, minHeight: 44)
+                    .frame(minWidth: 40, minHeight: 44)
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
-                .accessibilityAddTraits(name == channel ? .isSelected : [])
+                .accessibilityAddTraits(name == scope ? .isSelected : [])
             }
         }
         .frame(maxWidth: .infinity)
+        .overlay(alignment: .leading) {
+            Button(action: toggleSwipeEpisodes) {
+                Text(swipeEpisodes ? "换集" : "换剧")
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(.white.opacity(0.92))
+                    .padding(.horizontal, 10)
+                    .frame(minHeight: 28)
+                    .background(.white.opacity(swipeEpisodes ? 0.24 : 0.14), in: Capsule())
+                    .frame(minWidth: 44, minHeight: 44)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("刷剧下滑：\(swipeEpisodes ? "换一集" : "换一部")")
+            .accessibilityHint("轻点切换上下滑换剧或换集")
+            .padding(.leading, 11)
+        }
         .overlay(alignment: .trailing) {
             NavigationLink(value: Route.search(query: "")) {
                 Image(systemName: "magnifyingglass")
@@ -254,8 +286,10 @@ struct HomeFeedTabs: View {
 
 private struct FeedChannel: View {
     let active: Bool
-    let channel: String
-    let switchChannel: (String) -> Void
+    let scope: String
+    let swipeEpisodes: Bool
+    let switchScope: (String) -> Void
+    let toggleSwipeEpisodes: () -> Void
     let onFullscreenChange: (Bool) -> Void
     let onSpeedHoldChange: (Bool) -> Void
     let openPlayer: (PlayerSelection) -> Void
@@ -264,19 +298,26 @@ private struct FeedChannel: View {
     @State private var request = ComicFeed.Move(direction: 1)
     @State private var feedFullscreen = false
     @AppStorage("quality") private var feedQuality = "auto"
+    @EnvironmentObject private var library: WatchLibrary
     @Environment(\.playSeries) private var openSeries
 
-    init(active: Bool, channel: String, switchChannel: @escaping (String) -> Void,
+    init(active: Bool, scope: String, swipeEpisodes: Bool,
+         switchScope: @escaping (String) -> Void,
+         toggleSwipeEpisodes: @escaping () -> Void,
          onFullscreenChange: @escaping (Bool) -> Void, onSpeedHoldChange: @escaping (Bool) -> Void,
          openPlayer: @escaping (PlayerSelection) -> Void) {
         self.active = active
-        self.channel = channel
-        self.switchChannel = switchChannel
+        self.scope = scope
+        self.swipeEpisodes = swipeEpisodes
+        self.switchScope = switchScope
+        self.toggleSwipeEpisodes = toggleSwipeEpisodes
         self.onFullscreenChange = onFullscreenChange
         self.onSpeedHoldChange = onSpeedHoldChange
         self.openPlayer = openPlayer
-        _feed = StateObject(wrappedValue: ComicFeed(channel: channel))
+        _feed = StateObject(wrappedValue: ComicFeed(scope: scope))
     }
+
+    private var loadingNoun: String { scope == "全部" ? "短剧" : scope }
 
     var body: some View {
         ZStack(alignment: .top) {
@@ -286,7 +327,7 @@ private struct FeedChannel: View {
                     PlayerScreen(
                         selection: selection,
                         onFeedSwipe: { direction in
-                            await feed.prepare(direction, channel: channel)
+                            await feed.prepare(direction, scope: scope, isWatched: { library.hasWatched($0) })
                         },
                         onFeedCommit: { next, direction in
                             feed.commit(next, direction: direction)
@@ -298,7 +339,8 @@ private struct FeedChannel: View {
                         onOpenFullStory: openPlayer,
                         onOpenSeries: openSeries,
                         neighboringSelection: { feed.neighbor($0) },
-                        onSpeedHoldChange: onSpeedHoldChange
+                        onSpeedHoldChange: onSpeedHoldChange,
+                        feedSwipeEpisodes: swipeEpisodes
                     )
                 } else if active, let error = feed.error {
                     FailureView(message: error) { request = ComicFeed.Move(direction: 1, refresh: true) }
@@ -306,14 +348,15 @@ private struct FeedChannel: View {
                 } else if active {
                     VStack(spacing: 12) {
                         ProgressView().tint(.white)
-                        Text("正在为你随机挑选\(channel)").font(.subheadline).foregroundStyle(.secondary)
+                        Text("正在为你随机挑选\(loadingNoun)").font(.subheadline).foregroundStyle(.secondary)
                     }
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .clipped()
             if active && !feedFullscreen {
-                HomeFeedTabs(channel: channel, select: switchChannel)
+                HomeFeedTabs(scope: scope, swipeEpisodes: swipeEpisodes,
+                             select: switchScope, toggleSwipeEpisodes: toggleSwipeEpisodes)
                 if feed.selection != nil, let error = feed.error {
                     Button {
                         request = ComicFeed.Move(direction: request.direction, refresh: true)
@@ -333,11 +376,11 @@ private struct FeedChannel: View {
         .environment(\.colorScheme, .dark)
         .task(id: active ? request.id : nil) {
             guard active else { return }
-            await feed.move(request, channel: channel)
+            await feed.move(request, scope: scope, isWatched: { library.hasWatched($0) })
         }
         .task(id: active ? feed.selection?.id : nil) {
             guard active, feed.selection != nil else { return }
-            await feed.prime(channel: channel)
+            await feed.prime(scope: scope, isWatched: { library.hasWatched($0) })
         }
         .task(id: frameKey(feed.neighbor(-1))) {
             await warmFirstFrame(feed.neighbor(-1))
@@ -386,15 +429,17 @@ private final class ComicFeed: ObservableObject {
         let index: Int
         let title: String
         let duration: Int64
+        var contentType: Int? = nil
 
         init(_ episode: Episode) {
             id = episode.id
             index = episode.index
             title = episode.title
             duration = episode.duration
+            contentType = episode.contentType
         }
 
-        var episode: Episode { Episode(id: id, index: index, title: title, duration: duration) }
+        var episode: Episode { Episode(id: id, index: index, title: title, duration: duration, contentType: contentType) }
     }
 
     // Persist only catalog/episode metadata, never access tokens or playable URLs.
@@ -402,6 +447,12 @@ private final class ComicFeed: ObservableObject {
         let stored: Date
         let series: Series
         let episodes: [CachedEpisode]
+    }
+
+    private struct ChannelPageState {
+        var cursor = ""
+        var cursors: Set<String> = []
+        var exhausted = false
     }
 
     private struct LookupTimeout: Error {}
@@ -422,29 +473,37 @@ private final class ComicFeed: ObservableObject {
     private static let maxCacheAge: TimeInterval = 18 * 60 * 60
     private static let maxCacheBytes = 512 * 1024
     private static let maxCachedEpisodes = 2_500
+    private static let minFreshBuffer = 6
     private let defaults: UserDefaults
     private let cacheKey: String
     private var history: [PlayerSelection] = []
     private var index = -1
-    private var queue: [Series] = []
+    private var freshQueue: [Series] = []
+    private var watchedQueue: [Series] = []
     private var catalogIDs: Set<String> = []
     private var shownIDs: Set<String> = []
-    private var cursors: Set<String> = []
-    private var cursor = ""
-    private var exhausted = false
+    private var channels: [String: ChannelPageState] = [:]
+    private var channelTurn = 0
     private var activeRun: UUID?
     private var nextTask: Task<PlayerSelection?, Error>?
     private var nextTaskID: UUID?
     private var moveID: UUID?
 
-    init(channel: String, defaults: UserDefaults = .standard) {
+    init(scope: String, defaults: UserDefaults = .standard) {
         self.defaults = defaults
-        cacheKey = "feed.startup.v1." + (channel == "漫剧" ? "comic" : "short")
+        let suffix: String
+        switch scope {
+        case "漫剧": suffix = "comic"
+        case "真人剧": suffix = "live"
+        default: suffix = "all"
+        }
+        cacheKey = "feed.startup.v2." + suffix
         guard let bytes = defaults.data(forKey: cacheKey),
               bytes.count <= Self.maxCacheBytes,
               let cached = try? JSONDecoder().decode(CachedSelection.self, from: bytes),
               (0..<Self.maxCacheAge).contains(Date().timeIntervalSince(cached.stored)),
               !cached.series.id.isEmpty, cached.series.releaseStatus != 1,
+              cached.series.matchesFeedScope(scope),
               !cached.episodes.isEmpty, cached.episodes.count <= Self.maxCachedEpisodes else {
             Self.logger.debug("Feed cold start metadata cache miss")
             return
@@ -460,6 +519,14 @@ private final class ComicFeed: ObservableObject {
         shownIDs = [restored.series.id]
         catalogIDs = [restored.series.id]
         Self.logger.debug("Feed cold start metadata cache hit with \(episodes.count, privacy: .public) episodes")
+    }
+
+    private func discoverChannels(for scope: String) -> [String] {
+        switch scope {
+        case "漫剧": return ["漫剧"]
+        case "真人剧": return ["真人剧"]
+        default: return ["推荐", "真人剧", "漫剧"]
+        }
     }
 
     private func cache(_ item: PlayerSelection) {
@@ -478,12 +545,13 @@ private final class ComicFeed: ObservableObject {
     }
 
     func neighbor(_ direction: Int) -> PlayerSelection? {
-        pastOrFuture(direction) ?? preparedNext
+        if direction < 0 { return pastOrFuture(-1) }
+        return pastOrFuture(1) ?? preparedNext
     }
 
-    func prime(channel: String) async {
+    func prime(scope: String, isWatched: @escaping (String) -> Bool) async {
         guard !Task.isCancelled, !history.indices.contains(index + 1) else { return }
-        _ = try? await loadNext(channel: channel)
+        _ = try? await loadNext(scope: scope, isWatched: isWatched)
     }
 
     func cancelPriming() {
@@ -495,22 +563,26 @@ private final class ComicFeed: ObservableObject {
         loading = false
     }
 
-    func prepare(_ direction: Int, channel: String) async -> PlayerSelection? {
+    func prepare(_ direction: Int, scope: String, isWatched: @escaping (String) -> Bool) async -> PlayerSelection? {
         guard !Task.isCancelled else { return nil }
         error = nil
+        if direction < 0 {
+            return pastOrFuture(-1)
+        }
         if let neighbor = neighbor(direction) { return neighbor }
+        let noun = scope == "全部" ? "短剧" : scope
         do {
-            let next = try await loadNext(channel: channel)
+            let next = try await loadNext(scope: scope, isWatched: isWatched)
             guard !Task.isCancelled else { return nil }
-            if next == nil { error = "暂时没有更多可播放的\(channel)" }
+            if next == nil { error = "暂时没有更多可播放的\(noun)" }
             return next
         } catch is CancellationError {
             return nil
         } catch is LookupTimeout {
-            if !Task.isCancelled { self.error = "\(channel)推荐响应较慢，请重试" }
+            if !Task.isCancelled { self.error = "\(noun)推荐响应较慢，请重试" }
             return nil
         } catch {
-            if !Task.isCancelled { self.error = "加载\(channel)失败" }
+            if !Task.isCancelled { self.error = "加载\(noun)失败" }
             return nil
         }
     }
@@ -533,7 +605,7 @@ private final class ComicFeed: ObservableObject {
         selection = next
     }
 
-    func move(_ request: Move, channel: String) async {
+    func move(_ request: Move, scope: String, isWatched: @escaping (String) -> Bool) async {
         guard !Task.isCancelled, selection == nil || request.refresh, !loading else { return }
         let id = UUID()
         moveID = id
@@ -545,17 +617,27 @@ private final class ComicFeed: ObservableObject {
             }
         }
         if request.refresh {
-            exhausted = false
-            cursor = ""
-            cursors.removeAll()
-            catalogIDs = shownIDs.union(queue.map(\.id))
+            resetCatalog(keepingCurrent: true)
         }
-        guard let next = await prepare(request.direction, channel: channel), !Task.isCancelled,
+        guard let next = await prepare(request.direction, scope: scope, isWatched: isWatched), !Task.isCancelled,
               moveID == id else { return }
         commit(next, direction: request.direction)
     }
 
-    private func loadNext(channel: String) async throws -> PlayerSelection? {
+    private func resetCatalog(keepingCurrent: Bool) {
+        channels.removeAll()
+        channelTurn = 0
+        if keepingCurrent, let cur = selection?.series.id {
+            shownIDs = [cur]
+        } else {
+            shownIDs.removeAll()
+        }
+        catalogIDs = shownIDs
+            .union(freshQueue.map(\.id))
+            .union(watchedQueue.map(\.id))
+    }
+
+    private func loadNext(scope: String, isWatched: @escaping (String) -> Bool) async throws -> PlayerSelection? {
         if let preparedNext { return preparedNext }
         if let nextTask { return try await nextTask.value }
         let id = UUID()
@@ -574,7 +656,7 @@ private final class ComicFeed: ObservableObject {
                     self.activeRun = nil
                 }
             }
-            let item = try await self.findPlayable(run: id, channel: channel, cold: cold)
+            let item = try await self.findPlayable(run: id, scope: scope, cold: cold, isWatched: isWatched)
             guard let item else { return nil }
             try Task.checkCancellation()
             guard self.activeRun == id else { throw CancellationError() }
@@ -587,7 +669,19 @@ private final class ComicFeed: ObservableObject {
         return try await task.value
     }
 
-    private func findPlayable(run: UUID, channel: String, cold: Bool) async throws -> PlayerSelection? {
+    private func nextChannelToFetch(in list: [String]) -> String? {
+        for offset in 0..<list.count {
+            let idx = (channelTurn + offset) % list.count
+            let name = list[idx]
+            if channels[name]?.exhausted != true {
+                channelTurn = (idx + 1) % list.count
+                return name
+            }
+        }
+        return nil
+    }
+
+    private func findPlayable(run: UUID, scope: String, cold: Bool, isWatched: (String) -> Bool) async throws -> PlayerSelection? {
         let coldDeadline = cold ? ContinuousClock.now.advanced(by: .seconds(12)) : nil
         func remaining(_ perRequest: Duration) throws -> Duration {
             guard let coldDeadline else { return perRequest }
@@ -596,52 +690,101 @@ private final class ComicFeed: ObservableObject {
             return min(budget, perRequest)
         }
 
+        let channelList = discoverChannels(for: scope)
+        let apiScope = scope == "全部" ? "" : scope
         var pages = 0
         var candidates = 0
+        var recycled = false
         var lastError: Error?
         var transient: [Series] = []
-        let limit = cold ? 6 : 10
+        let limit = cold ? 6 : 12
         defer {
-            if activeRun == run { queue.append(contentsOf: transient) }
+            if activeRun == run {
+                for item in transient {
+                    if isWatched(item.id) { watchedQueue.append(item) }
+                    else { freshQueue.append(item) }
+                }
+            }
         }
+
         while candidates < limit {
             try Task.checkCancellation()
             guard activeRun == run else { throw CancellationError() }
-            if queue.isEmpty {
-                guard !exhausted, pages < (cold ? 3 : 4) else { break }
+
+            // Re-classify any fresh items that were watched since being queued.
+            if !freshQueue.isEmpty {
+                let newlyWatched = freshQueue.filter { isWatched($0.id) }
+                if !newlyWatched.isEmpty {
+                    freshQueue.removeAll { isWatched($0.id) }
+                    watchedQueue.append(contentsOf: newlyWatched)
+                }
+            }
+
+            let needMore = freshQueue.isEmpty || (!cold && freshQueue.count < Self.minFreshBuffer && watchedQueue.isEmpty)
+            if needMore, let ch = nextChannelToFetch(in: channelList), pages < (cold ? 4 : 6) {
                 pages += 1
-                let currentCursor = cursor
-                let request = Request(action: "discover", channel: channel == "漫剧" ? "漫剧" : "真人剧", cursor: currentCursor)
+                var state = channels[ch] ?? ChannelPageState()
+                let currentCursor = state.cursor
+                let request = Request(action: "feed_discover", channel: ch, scope: apiScope, cursor: currentCursor)
                 let began = ContinuousClock.now
                 let page: Page<Series>
                 do {
                     page = try await Self.bounded(remaining(.seconds(8))) { try await HongguoAPI.call(request) }
-                    Self.logger.debug("Feed discover items=\(page.items?.count ?? 0, privacy: .public) ms=\(Self.elapsed(from: began), privacy: .public)")
+                    Self.logger.debug("Feed discover(\(ch, privacy: .public)) items=\(page.items?.count ?? 0, privacy: .public) ms=\(Self.elapsed(from: began), privacy: .public)")
                 } catch {
-                    Self.logger.debug("Feed discover failed ms=\(Self.elapsed(from: began), privacy: .public)")
-                    throw error
+                    Self.logger.debug("Feed discover(\(ch, privacy: .public)) failed ms=\(Self.elapsed(from: began), privacy: .public)")
+                    if channelList.count == 1 || (freshQueue.isEmpty && watchedQueue.isEmpty) {
+                        throw error
+                    }
+                    state.exhausted = true
+                    channels[ch] = state
+                    lastError = error
+                    continue
                 }
                 try Task.checkCancellation()
                 guard activeRun == run else { throw CancellationError() }
+
                 for series in (page.items ?? []).shuffled()
-                    where !series.id.isEmpty && !series.title.isEmpty && series.releaseStatus != 1 {
-                    if catalogIDs.insert(series.id).inserted { queue.append(series) }
+                    where !series.id.isEmpty && !series.title.isEmpty && series.releaseStatus != 1 && series.matchesFeedScope(scope) {
+                    if !shownIDs.contains(series.id), catalogIDs.insert(series.id).inserted {
+                        if isWatched(series.id) {
+                            watchedQueue.append(series)
+                        } else {
+                            freshQueue.append(series)
+                        }
+                    }
                 }
-                let next = page.cursor
-                if page.hasMore && !next.isEmpty && next != currentCursor && cursors.insert(next).inserted {
-                    cursor = next
+                let nextCursor = page.cursor
+                if page.hasMore && !nextCursor.isEmpty && nextCursor != currentCursor && state.cursors.insert(nextCursor).inserted {
+                    state.cursor = nextCursor
                 } else {
-                    exhausted = true
+                    state.exhausted = true
                 }
-                continue
+                channels[ch] = state
+                if freshQueue.isEmpty && watchedQueue.isEmpty { continue }
             }
 
-            let next = Array(queue.prefix(min(cold ? 2 : 1, limit - candidates)))
-            candidates += next.count
-            let batch = await Self.firstPlayable(next, timeout: try remaining(.seconds(cold ? 5 : 8)))
+            // Prefer unseen dramas first, then fall back to watched, then recycle shown dramas.
+            let batchSize = min(cold ? 2 : 1, limit - candidates)
+            let picked: [Series]
+            if !freshQueue.isEmpty {
+                picked = Array(freshQueue.prefix(batchSize))
+            } else if !watchedQueue.isEmpty {
+                picked = Array(watchedQueue.prefix(batchSize))
+            } else if !recycled && shownIDs.count > 1 {
+                recycled = true
+                resetCatalog(keepingCurrent: true)
+                continue
+            } else {
+                break
+            }
+
+            candidates += picked.count
+            let batch = await Self.firstPlayable(picked, scope: scope, timeout: try remaining(.seconds(cold ? 5 : 8)))
             try Task.checkCancellation()
             guard activeRun == run else { throw CancellationError() }
-            queue.removeAll { batch.processed.contains($0.id) }
+            freshQueue.removeAll { batch.processed.contains($0.id) }
+            watchedQueue.removeAll { batch.processed.contains($0.id) }
             transient.append(contentsOf: batch.transient)
             if let item = batch.next { return item }
             lastError = batch.lastError ?? lastError
@@ -650,7 +793,7 @@ private final class ComicFeed: ObservableObject {
         return nil
     }
 
-    nonisolated private static func firstPlayable(_ candidates: [Series], timeout: Duration) async -> Batch {
+    nonisolated private static func firstPlayable(_ candidates: [Series], scope: String, timeout: Duration) async -> Batch {
         await withTaskGroup(of: Outcome.self) { tasks in
             for series in candidates {
                 tasks.addTask {
@@ -663,7 +806,16 @@ private final class ComicFeed: ObservableObject {
                         logger.debug("Feed episodes items=\(episodes.count, privacy: .public) ms=\(elapsed(from: began), privacy: .public)")
                         var ids: Set<String> = []
                         let usable = episodes.filter { !$0.id.isEmpty && ids.insert($0.id).inserted }
-                        return usable.isEmpty ? .empty(series) : .playable(series, usable)
+                        guard !usable.isEmpty else { return .empty(series) }
+                        var verified = series
+                        if verified.resolvedContentType == 0,
+                           let epType = usable.first(where: { $0.resolvedContentType > 0 })?.resolvedContentType {
+                            verified.contentType = epType
+                        }
+                        if !verified.matchesFeedScope(scope) {
+                            return .empty(series)
+                        }
+                        return .playable(verified, usable)
                     } catch {
                         if Task.isCancelled { return .cancelled }
                         logger.debug("Feed episodes failed ms=\(elapsed(from: began), privacy: .public)")

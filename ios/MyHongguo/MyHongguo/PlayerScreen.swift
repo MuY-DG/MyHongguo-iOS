@@ -13,6 +13,7 @@ struct PlayerScreen: View {
     private let onOpenSeries: ((Series) -> Void)?
     private let neighboringSelection: ((Int) -> PlayerSelection?)?
     private let onSpeedHoldChange: ((Bool) -> Void)?
+    private let feedSwipeEpisodes: Bool
 
     @Environment(\.dismiss) private var dismiss
     @Environment(\.scenePhase) private var scenePhase
@@ -122,7 +123,7 @@ struct PlayerScreen: View {
     private var backdrop: Color { Self.portraitBackdrop }
     private let mint = Color(red: 0.02, green: 0.75, blue: 0.64)
     private var episodeTitle: String { episode.index > 0 ? "第\(episode.index)集" : episode.title }
-    private let speeds: [Float] = [3, 2, 1.5, 1.25, 1, 0.75]
+    private let speeds: [Float] = [3, 2.5, 2, 1.75, 1.5, 1.25, 1, 0.75]
     private let heldSpeed: Float = 2
     private let qualities = ["auto", "360p", "480p", "540p", "720p", "1080p"]
 
@@ -168,7 +169,8 @@ struct PlayerScreen: View {
          onOpenFullStory: ((PlayerSelection) -> Void)? = nil,
          onOpenSeries: ((Series) -> Void)? = nil,
          neighboringSelection: ((Int) -> PlayerSelection?)? = nil,
-         onSpeedHoldChange: ((Bool) -> Void)? = nil) {
+         onSpeedHoldChange: ((Bool) -> Void)? = nil,
+         feedSwipeEpisodes: Bool = false) {
         self.incomingSelection = selection
         _selection = State(initialValue: selection)
         self.onFeedSwipe = onFeedSwipe
@@ -178,6 +180,7 @@ struct PlayerScreen: View {
         self.onOpenSeries = onOpenSeries
         self.neighboringSelection = neighboringSelection
         self.onSpeedHoldChange = onSpeedHoldChange
+        self.feedSwipeEpisodes = feedSwipeEpisodes
         _episode = State(initialValue: selection.initial)
     }
 
@@ -237,8 +240,8 @@ struct PlayerScreen: View {
             let quality = quality
             await firstFrames.warm(current, quality: quality, lease: lease)
         }
-        .task(id: ready && !suspended && !isFeed ? previousEpisode?.id : nil) {
-            if ready, !suspended, !isFeed, let previousEpisode {
+        .task(id: ready && !suspended && (!isFeed || feedSwipeEpisodes) ? previousEpisode?.id : nil) {
+            if ready, !suspended, (!isFeed || feedSwipeEpisodes), let previousEpisode {
                 await firstFrames.warm(previousEpisode, quality: quality)
             }
         }
@@ -272,7 +275,7 @@ struct PlayerScreen: View {
             .receive(on: DispatchQueue.main)) { note in
                 guard !suspended, pagingTo == nil, feedTurnID == nil, note.object as? AVPlayerItem === player.currentItem else { return }
                 if let activeEpisode {
-                    library.record(selection.series, activeEpisode, seconds: 0)
+                    library.record(selection.series, activeEpisode, seconds: 0, duration: duration, force: true)
                 }
                 ready = false
                 if (isFeed || autoplay), let nextEpisode {
@@ -286,6 +289,8 @@ struct PlayerScreen: View {
                     lastSaved = 0
                     ready = true
                     portraitPause = true
+                    danmakuStart = 0
+                    if showDanmaku { refreshDanmaku(at: 0) }
                 }
         }
         .onReceive(NotificationCenter.default.publisher(for: AVPlayerItem.failedToPlayToEndTimeNotification)
@@ -434,8 +439,9 @@ struct PlayerScreen: View {
         return ZStack {
             landscape ? Color.black : backdrop
             if previewDirection != 0 {
-                let upcoming = isFeed ? (feedTurnTarget ?? neighboringSelection?(previewDirection)) : nil
-                let target = isFeed ? upcoming?.initial : (pagingTo ?? neighbor(previewDirection))
+                let episodeTarget = (!isFeed || feedSwipeEpisodes) ? (pagingTo ?? neighbor(previewDirection)) : nil
+                let upcoming = (isFeed && episodeTarget == nil) ? (feedTurnTarget ?? neighboringSelection?(previewDirection)) : nil
+                let target = episodeTarget ?? upcoming?.initial
                 if let target {
                     let labels = pageLabels(upcoming, episode: target)
                     let travel = pageOffset + CGFloat(previewDirection) * size.height
@@ -1800,8 +1806,16 @@ struct PlayerScreen: View {
             let commit = abs(travel) >= threshold ||
                 (abs(travel) >= 30 && abs(projected) >= threshold && travel.sign == projected.sign)
             if isFeed {
-                if commit { turnFeed(travel < 0 ? 1 : -1, height: size.height) }
-                else { settlePage() }
+                if commit {
+                    let dir = travel < 0 ? 1 : -1
+                    if feedSwipeEpisodes, let target = neighbor(dir) {
+                        completePageTurn(to: target, offset: travel < 0 ? -size.height : size.height)
+                    } else {
+                        turnFeed(dir, height: size.height)
+                    }
+                } else {
+                    settlePage()
+                }
             } else if commit, let target = travel < 0 ? nextEpisode : previousEpisode {
                 completePageTurn(to: target, offset: travel < 0 ? -size.height : size.height)
             } else {
@@ -1935,7 +1949,7 @@ struct PlayerScreen: View {
     private func togglePlayback(landscape: Bool) {
         guard failure == nil, pagingTo == nil, speedHold == nil else { return }
         wantsPlayback.toggle()
-        if wantsPlayback { playIfNeeded() } else { player.pause() }
+        if wantsPlayback { playIfNeeded() } else { player.pause(); save() }
 
         if landscape {
             feedbackTask?.cancel()
@@ -2087,7 +2101,7 @@ struct PlayerScreen: View {
         let actual = player.currentItem?.duration.seconds ?? 0
         if actual.isFinite && actual > 0 { duration = actual }
         if abs(seconds - lastSaved) >= 5 {
-            save()
+            save(force: false)
             lastSaved = seconds
         }
         if showDanmaku && !bullets.loading && bullets.error == nil && bullets.hasNext &&
@@ -2102,6 +2116,9 @@ struct PlayerScreen: View {
         // the labels belonging to the selected work change.
         save()
         discardItem()
+        danmakuTask?.cancel()
+        danmakuEpisode = nil
+        bullets.clear()
         clearFeedTurn()
         prefetched = nil
         unlockSpeed()
@@ -2313,11 +2330,17 @@ struct PlayerScreen: View {
         }
     }
 
-    private func save(useLastPosition: Bool = false) {
+    private func save(useLastPosition: Bool = false, force: Bool = true) {
         guard ready, let activeEpisode, activeEpisode.id == episode.id else { return }
         let seconds = useLastPosition ? position : player.currentTime().seconds
         guard seconds.isFinite && seconds >= 0 else { return }
-        library.record(selection.series, activeEpisode, seconds: duration > 0 && seconds >= duration - 1 ? 0 : seconds)
+        library.record(
+            selection.series,
+            activeEpisode,
+            seconds: duration > 0 && seconds >= duration - 1 ? 0 : seconds,
+            duration: duration,
+            force: force
+        )
     }
 
     private func tearDown() {
@@ -2332,6 +2355,8 @@ struct PlayerScreen: View {
         discardItem()
         prefetched = nil
         danmakuTask?.cancel()
+        danmakuEpisode = nil
+        bullets.clear()
         feedbackTask?.cancel()
         landscapePlaybackTask?.cancel()
         fullscreenControlsTask?.cancel()

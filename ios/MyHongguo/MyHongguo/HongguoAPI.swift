@@ -14,6 +14,7 @@ struct Request: Encodable {
     let action: String
     var query: String? = nil
     var channel: String? = nil
+    var scope: String? = nil
     var filter: String? = nil
     var cursor: String? = nil
     var seriesID: String? = nil
@@ -26,6 +27,17 @@ struct Request: Encodable {
     var date: String? = nil
     var quality: String? = nil
     var startMS: Int64? = nil
+    var attemptID: String? = nil
+    var cookies: [String: String]? = nil
+    var add: Bool? = nil
+    var title: String? = nil
+    var coverURL: String? = nil
+    var episodeIndex: Int? = nil
+    var episodeCount: Int? = nil
+    var positionMS: Int64? = nil
+    var durationMS: Int64? = nil
+    var bookType: Int? = nil
+    var contentType: Int? = nil
 }
 
 struct HongguoAPI {

@@ -65,7 +65,7 @@ private struct CategoryFeed: View {
                     Text(row.name).font(.caption.weight(.semibold)).foregroundStyle(.secondary)
                     ChipRow(items: row.options ?? []) { option in
                         Button { selected[row.id] = option.value } label: {
-                            Pill(title: option.name, selected: selected[row.id] == option.value)
+                            Pill(title: option.name, selected: (selected[row.id] ?? "") == option.value)
                         }
                         .buttonStyle(.plain)
                     }
@@ -230,7 +230,13 @@ struct SearchScreen: View {
         _query = State(initialValue: initial)
     }
 
-    private let filters = [Choice("全部", id: "")] + ["真人剧", "漫剧", "AI剧", "影视剧"].map { Choice($0) }
+    private let filters = [
+        Choice("全部", id: ""),
+        Choice("真人剧", id: "content_type_short_play"),
+        Choice("漫剧", id: "content_type_dynamic_comic"),
+        Choice("AI剧", id: "content_type_ai_dynamic_comic"),
+        Choice("影视剧", id: "content_type_long_video")
+    ]
 
     var body: some View {
         ScrollView {
@@ -394,35 +400,87 @@ struct PersonView: View {
 struct LibraryView: View {
     @EnvironmentObject private var library: WatchLibrary
     @State private var mode: String?
+    @State private var showingLogin = false
+    @State private var showingAccount = false
 
-    private var current: String { mode ?? (library.favorites.isEmpty ? "最近观看" : "我的追剧") }
+    private var tabs: [Choice] {
+        var names = ["我的追剧", "最近观看"]
+        if library.signedIn || !library.reservations.isEmpty {
+            names.append("我的预约")
+        }
+        return names.map { Choice($0) }
+    }
+
+    private var current: String {
+        if let mode, tabs.contains(where: { $0.id == mode }) { return mode }
+        return library.favorites.isEmpty ? "最近观看" : "我的追剧"
+    }
 
     var body: some View {
         ScrollView {
             LazyVStack(alignment: .leading, spacing: 12) {
                 libraryHeader
-                Choices(items: ["我的追剧", "最近观看"].map { Choice($0) },
-                        selection: Binding(get: { current }, set: { mode = $0 }))
-                let entries = current == "我的追剧" ? library.favorites : library.recent
-                if entries.isEmpty {
-                    EmptyState(title: current == "我的追剧" ? "还没有追剧" : "暂无观看记录",
-                               icon: current == "我的追剧" ? "heart" : "clock")
+                if let err = library.cloudError, library.signedIn {
+                    HStack(spacing: 8) {
+                        Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange)
+                        Text(err).font(.caption).foregroundStyle(.secondary).lineLimit(2)
+                        Spacer()
+                        Button("重试") { Task { await library.refreshCloud() } }
+                            .font(.caption.weight(.semibold))
+                    }
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 8)
+                    .background(Color.orange.opacity(0.10), in: RoundedRectangle(cornerRadius: 12))
                 }
-                ForEach(entries) { entry in
-                    SeriesRow(series: entry.series, subtitle: entry.episodeIndex.map { "看到第 \($0) 集" } ?? entry.series.status)
-                    .contextMenu {
-                        if current == "我的追剧" {
-                            Button("取消追剧", systemImage: "heart.slash", role: .destructive) { library.toggle(entry.series) }
-                        } else {
-                            Button("移除观看记录", systemImage: "trash", role: .destructive) { library.removeHistory(entry.series) }
-                        }
+                Choices(items: tabs, selection: Binding(get: { current }, set: { mode = $0 }))
+                if current == "我的预约" {
+                    let items = library.reservations
+                    if items.isEmpty {
+                        EmptyState(title: "还没有预约剧集", icon: "bell")
+                    }
+                    ForEach(items) { item in
+                        SeriesRow(
+                            series: item.series,
+                            subtitle: [item.releaseSummary, item.series.status].filter { !$0.isEmpty }.joined(separator: " · "),
+                            opensSeries: item.playable
+                        )
+                    }
+                } else {
+                    let entries = current == "我的追剧" ? library.favorites : library.recent
+                    if entries.isEmpty {
+                        EmptyState(title: current == "我的追剧" ? "还没有追剧" : "暂无观看记录",
+                                   icon: current == "我的追剧" ? "heart" : "clock")
+                    }
+                    ForEach(entries) { entry in
+                        let progress = entry.episodeIndex.map { "看到第 \($0) 集" } ?? entry.series.status
+                        let subtitle = entry.inCloud && library.signedIn
+                            ? [progress, "云端"].filter { !$0.isEmpty }.joined(separator: " · ")
+                            : progress
+                        SeriesRow(series: entry.series, subtitle: subtitle)
+                            .contextMenu {
+                                if current == "我的追剧" {
+                                    Button("取消追剧", systemImage: "heart.slash", role: .destructive) { library.toggle(entry.series) }
+                                } else {
+                                    Button("移除本地记录", systemImage: "trash", role: .destructive) { library.removeHistory(entry.series) }
+                                }
+                            }
                     }
                 }
             }.padding(18)
         }
         .modifier(PageSurface())
         .toolbar(.hidden, for: .navigationBar)
+        .refreshable {
+            if library.signedIn { await library.refreshCloud() }
+        }
+        .sheet(isPresented: $showingLogin) {
+            HongguoLoginSheet().environmentObject(library)
+        }
+        .sheet(isPresented: $showingAccount) {
+            AccountDetailSheet().environmentObject(library)
+        }
     }
+
     private var libraryHeader: some View {
         VStack(alignment: .leading, spacing: 11) {
             HStack(spacing: 8) {
@@ -430,6 +488,7 @@ struct LibraryView: View {
                     .accessibilityHidden(true)
                 Text("MyHongguo").font(.system(.subheadline, design: .rounded, weight: .heavy))
                 Spacer()
+                accountButton
                 NavigationLink(value: Route.settings) {
                     Image(systemName: "gearshape").font(.title3)
                         .frame(width: 44, height: 44).contentShape(Rectangle())
@@ -466,18 +525,97 @@ struct LibraryView: View {
         }
         .buttonStyle(.plain)
     }
+
+    private var accountButton: some View {
+        Button {
+            if library.signedIn {
+                showingAccount = true
+            } else {
+                showingLogin = true
+            }
+        } label: {
+            HStack(spacing: 6) {
+                if library.signedIn, let avatar = library.account?.avatarURL, !avatar.isEmpty {
+                    PosterImage(url: avatar, ratio: 1, radius: 11).frame(width: 22, height: 22)
+                } else {
+                    Image(systemName: library.signedIn ? "person.crop.circle.fill" : "person.crop.circle")
+                        .font(.subheadline)
+                        .foregroundStyle(library.signedIn ? HongguoStyle.coral : .primary)
+                }
+                Text(library.signedIn ? (library.account?.displayName ?? "红果账号") : "登录")
+                    .font(.caption.weight(.semibold))
+                    .lineLimit(1)
+                    .frame(maxWidth: 96, alignment: .leading)
+                if library.cloudSyncing {
+                    ProgressView().controlSize(.mini)
+                }
+            }
+            .padding(.horizontal, 10)
+            .frame(minHeight: 34)
+            .background(Color.primary.opacity(0.065), in: Capsule())
+            .frame(minHeight: 44)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(library.signedIn ? "红果账号：\(library.account?.displayName ?? "已登录")" : "登录红果账号")
+    }
 }
 
 struct SettingsView: View {
+    @EnvironmentObject private var library: WatchLibrary
     @AppStorage("appearance") private var appearance = "system"
     @AppStorage("quality") private var quality = "auto"
     @AppStorage("autoplay") private var autoplay = true
     @AppStorage("danmaku") private var danmaku = true
+    @State private var showingLogin = false
+    @State private var confirmLogout = false
+    @State private var accountMessage: String?
     @State private var resetting = false
     @State private var resetResult: String?
 
     var body: some View {
         Form {
+            Section {
+                if library.signedIn {
+                    HStack(spacing: 12) {
+                        if let avatar = library.account?.avatarURL, !avatar.isEmpty {
+                            PosterImage(url: avatar, ratio: 1, radius: 20).frame(width: 40, height: 40)
+                        } else {
+                            Image(systemName: "person.crop.circle.fill")
+                                .font(.title)
+                                .foregroundStyle(HongguoStyle.coral)
+                        }
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text(library.account?.displayName ?? "红果账号").font(.subheadline.weight(.semibold))
+                            Text(library.cloudSummary).font(.caption).foregroundStyle(.secondary)
+                        }
+                    }
+                    Button {
+                        Task { await library.refreshCloud() }
+                    } label: {
+                        HStack {
+                            Text("刷新云端数据")
+                            Spacer()
+                            if library.cloudSyncing { ProgressView().controlSize(.small) }
+                        }
+                    }
+                    .disabled(library.cloudSyncing)
+                    Button("退出红果账号", role: .destructive) { confirmLogout = true }
+                } else {
+                    Button {
+                        showingLogin = true
+                    } label: {
+                        Label("登录红果账号", systemImage: "person.crop.circle.badge.plus")
+                    }
+                }
+                if let msg = accountMessage ?? library.cloudError {
+                    Text(msg).font(.footnote).foregroundStyle(.secondary)
+                }
+            } header: {
+                Text("红果账号")
+            } footer: {
+                Text("支持手机号短信网页登录与扫码登录，同步云端追剧、观看进度与预约。")
+            }
             Section("显示") {
                 Picker("外观", selection: $appearance) {
                     Text("跟随系统").tag("system")
@@ -501,6 +639,20 @@ struct SettingsView: View {
             }
         }
         .navigationTitle("设置")
+        .sheet(isPresented: $showingLogin) {
+            HongguoLoginSheet().environmentObject(library)
+        }
+        .confirmationDialog("退出红果账号", isPresented: $confirmLogout, titleVisibility: .visible) {
+            Button("退出登录", role: .destructive) {
+                Task {
+                    if let err = await library.logout() {
+                        accountMessage = "退出失败：\(err)"
+                    } else {
+                        accountMessage = "已退出红果账号"
+                    }
+                }
+            }
+        }
         .confirmationDialog("重置匿名设备", isPresented: $resetting, titleVisibility: .visible) {
             Button("重置", role: .destructive) {
                 Task {

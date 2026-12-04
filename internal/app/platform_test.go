@@ -2,10 +2,12 @@ package app
 
 import (
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -88,7 +90,7 @@ func TestSettingsPersistPlatformProxyAndRegion(t *testing.T) {
 		t.Fatalf("applyProxySetting: %v", err)
 	}
 	a.applyTikTokRegion("JP")
-	a.saveSettings()
+	flushTestSettings(t, a)
 
 	b := &app{}
 	b.loadSettings(file)
@@ -158,6 +160,61 @@ func TestTikTokPhase2CapabilitiesAndUI(t *testing.T) {
 	a.switchMode(modeDouyin)
 	if a.mine == nil || a.mine["观看历史"] == nil || a.mineTab != "作品" {
 		t.Fatalf("Douyin mine snapshot not restored: mine=%+v tab=%q", a.mine, a.mineTab)
+	}
+}
+
+// A foreign TikTok comment has 翻译 under it, which shows the translation in
+// its place, and 原文 brings the text back; a Chinese one has none (#51).
+func TestTikTokCommentTranslation(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	v := dy.Video{ID: "741", Desc: "你好", Author: "Alice"}
+	p := &page{title: "For You", list: []*slot{{v: v}}, done: true}
+	a := withRoots(&app{pages: []*page{p}, posted: make(chan func(), 8)})
+	a.switchMode(modeTikTok)
+	a.pages = []*page{p}
+	asked := 0
+	a.translateText = func(text, target string) (string, error) {
+		asked++
+		return "太好看了", nil
+	}
+	a.sheet = &sheet{v: v, total: 2, done: true, items: []dy.Comment{
+		{ID: "c1", Author: "Bob", Text: "so beautiful"},
+		{ID: "c2", Author: "小明", Text: "中文评论不用翻译"},
+	}}
+	tt := newTester(a)
+	tt.Frame()
+	if n := len(slices.DeleteFunc(tt.Texts(), func(s string) bool { return s != "翻译" })); n != 2 { // one button: its label and its text
+		t.Fatalf("want one 翻译, under the English comment only, got: %q", tt.Texts())
+	}
+	if err := tt.Click("翻译"); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.After(time.Second)
+	for a.sheet.trans["c1"].busy {
+		select {
+		case fn := <-a.posted:
+			fn()
+		case <-deadline:
+			t.Fatal("comment translation did not settle")
+		}
+	}
+	tt.Frame()
+	if !tt.HasText("太好看了") || tt.HasText("so beautiful") || !tt.HasText("原文") {
+		t.Fatalf("after 翻译: %q", tt.Texts())
+	}
+	if err := tt.Click("原文"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Frame()
+	if !tt.HasText("so beautiful") || tt.HasText("太好看了") {
+		t.Fatalf("after 原文: %q", tt.Texts())
+	}
+	if err := tt.Click("翻译"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Frame()
+	if !tt.HasText("太好看了") || asked != 1 {
+		t.Fatalf("second 翻译 should reuse the translation, asked %d times: %q", asked, tt.Texts())
 	}
 }
 
@@ -440,5 +497,94 @@ func TestTikTokAccountRefreshes(t *testing.T) {
 	drain(t, a, func() bool { return lists.Load() > n && len(a.posted) == 0 })
 	if a.mine["作品"] != works {
 		t.Fatal("signing in again rebuilt 我的's tabs")
+	}
+}
+
+// A TikTok author's videos TikTok answers empty, as it does a device it has
+// flagged, say so rather than TikTok's raw reply, on the author's page and
+// in TA的作品 beside a video (#60, #51's screenshot).
+func TestTikTokAuthorVideosHeldBack(t *testing.T) {
+	t.Setenv("HOME", t.TempDir()) // tiktok.New reads TikTok/cookies.json under it
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !strings.HasPrefix(r.URL.Path, "/api/post/item_list/") {
+			w.WriteHeader(http.StatusNotFound)
+		} // an empty reply: held back
+	}))
+	defer srv.Close()
+	c, err := tiktok.New()
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.SetBaseURLForTest(srv.URL)
+	feed := &page{title: "For You", done: true}
+	a := withRoots(&app{pages: []*page{feed}, posted: make(chan func(), 16)})
+	a.tt, a.mode, a.ttFeed = c, modeTikTok, feed
+	a.openAuthor(feed, "Bob", "MS4w_bob")
+	p := a.cur()
+	drain(t, a, func() bool { return p.msg != "" })
+	if p.msg != ttPostsHeldBack {
+		t.Fatalf("author's page: %q", p.msg)
+	}
+	sh := &sheet{v: dy.Video{ID: "v", AuthorID: "MS4w_bob"}}
+	a.showSheetTab(sh, sheetTabAuthor)
+	drain(t, a, func() bool { return sh.author.msg != "" })
+	if sh.author.msg != ttPostsHeldBack {
+		t.Fatalf("TA的作品: %q", sh.author.msg)
+	}
+}
+
+// In MyTikTok (#42): 收藏 sends the author's secUid as TikTok's web app does;
+// the LIVE list, whose API TikTok took away, says so and stops asking; what
+// is watched or put in 稍后再看 is not written to Douyin.
+func TestTikTokWritesAndGoneAPI(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	var collect string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/item/collect/":
+			collect = r.URL.RawQuery
+			io.WriteString(w, `{"status_code":0}`)
+		default: // as TikTok answers a path it has no API at
+			io.WriteString(w, `{"status_code":0,"status_msg":"url doesn't match"}`)
+		}
+	}))
+	defer srv.Close()
+	c, err := tiktok.New()
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.SetBaseURLForTest(srv.URL)
+	feed := &page{title: "For You", done: true}
+	a := withRoots(&app{pages: []*page{feed}, posted: make(chan func(), 16)})
+	a.tt = c
+	a.swapVideoState(true)
+	a.mode, a.signedIn = modeTikTok, true
+	var douyin []string
+	a.sendWatched = func(id, _ string, _ int) error { douyin = append(douyin, "watched "+id); return nil }
+	a.setLater = func(id string, _ bool) error { douyin = append(douyin, "later "+id); return nil }
+
+	s := &slot{v: dy.Video{ID: "71", AuthorID: "MS4w_bob"}}
+	a.collect(s)
+	drain(t, a, func() bool { return !s.saving })
+	if !strings.Contains(collect, "itemId=71") || !strings.Contains(collect, "secUid=MS4w_bob") || !s.v.Saved {
+		t.Fatalf("collect sent %q, saved %v, toast %q", collect, s.v.Saved, a.toast)
+	}
+
+	// No WebView to go to the LIVE page with: the list stops on the reason,
+	// and asking again keeps it up rather than a blank "no more".
+	live := &page{title: "直播", next: c.LiveRooms()}
+	for range 2 {
+		live.done = false
+		a.more(live)
+		drain(t, a, func() bool { return !live.fetching })
+		if !live.done || !strings.Contains(live.msg, "直播列表没拿到") {
+			t.Fatalf("live page: done %v, msg %q", live.done, live.msg)
+		}
+	}
+
+	a.markWatched(s.v)
+	a.toggleLater(s.v)
+	if len(douyin) != 0 || len(a.watched) != 0 {
+		t.Fatalf("written to Douyin from MyTikTok: %v, queued %d", douyin, len(a.watched))
 	}
 }

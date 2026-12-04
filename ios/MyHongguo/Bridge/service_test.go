@@ -159,3 +159,228 @@ func TestReleaseBeforeServiceInitializationIsSafe(t *testing.T) {
 	}
 	HGReleaseMedia(nil)
 }
+
+type fakeCatalogService struct {
+	hg.Service
+	searchFilter  hg.SearchFilter
+	discoverItems []hg.Series
+	batchDetails  []hg.Series
+	batchErr      error
+}
+
+func (f *fakeCatalogService) Search(_ context.Context, _, _ string, filter hg.SearchFilter) (hg.Page[hg.Series], error) {
+	f.searchFilter = filter
+	return hg.Page[hg.Series]{}, nil
+}
+
+func (f *fakeCatalogService) Discover(context.Context, string, string) (hg.Page[hg.Series], error) {
+	return hg.Page[hg.Series]{Items: f.discoverItems, Cursor: "next", HasMore: true}, nil
+}
+
+func (f *fakeCatalogService) GetSeriesBatch(context.Context, []string) ([]hg.Series, error) {
+	if f.batchErr != nil {
+		return nil, f.batchErr
+	}
+	return f.batchDetails, nil
+}
+
+func TestSearchFilterMapping(t *testing.T) {
+	fake := &fakeCatalogService{}
+	s := service{client: fake}
+	cases := []struct {
+		in   string
+		want hg.SearchFilter
+	}{
+		{"", hg.SearchAll},
+		{"全部", hg.SearchAll},
+		{"真人剧", hg.SearchShortPlay},
+		{string(hg.SearchShortPlay), hg.SearchShortPlay},
+		{"漫剧", hg.SearchComic},
+		{string(hg.SearchComic), hg.SearchComic},
+		{"AI剧", hg.SearchAIComic},
+		{string(hg.SearchAIComic), hg.SearchAIComic},
+		{"影视剧", hg.SearchFilm},
+		{string(hg.SearchFilm), hg.SearchFilm},
+	}
+	for _, tc := range cases {
+		if _, err := s.call(context.Background(), request{Action: "search", Query: "修仙", Filter: tc.in}); err != nil {
+			t.Fatalf("search(%q): %v", tc.in, err)
+		}
+		if fake.searchFilter != tc.want {
+			t.Fatalf("search(%q) filter = %q, want %q", tc.in, fake.searchFilter, tc.want)
+		}
+	}
+}
+
+func TestFeedDiscoverStrictlySeparatesLiveActionAndComic(t *testing.T) {
+	fake := &fakeCatalogService{
+		discoverItems: []hg.Series{
+			{ID: "1", Title: "真人一"},
+			{ID: "2", Title: "漫剧一"},
+			{ID: "3", Title: "解说一"},
+			{ID: "4", Title: "待上线"},
+		},
+		batchDetails: []hg.Series{
+			{ID: "1", Title: "真人一", ContentType: 1, ReleaseStatus: hg.ReleaseFinished},
+			{ID: "2", Title: "漫剧一", ContentType: hg.ContentTypeMotionComic, ReleaseStatus: hg.ReleaseOngoing},
+			{ID: "3", Title: "解说一", ContentType: hg.ContentTypePUGC, ReleaseStatus: hg.ReleaseFinished},
+			{ID: "4", Title: "待上线", ContentType: hg.ContentTypeMotionComic, ReleaseStatus: hg.ReleaseUpcoming},
+		},
+	}
+	s := service{client: fake}
+
+	gotComic, err := s.call(context.Background(), request{Action: "feed_discover", Channel: "漫剧", Scope: "漫剧"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	comicPage := gotComic.(hg.Page[hg.Series])
+	if len(comicPage.Items) != 1 || comicPage.Items[0].ID != "2" {
+		t.Fatalf("comic scope items = %+v, want only id 2", comicPage.Items)
+	}
+
+	gotLive, err := s.call(context.Background(), request{Action: "feed_discover", Channel: "真人剧", Scope: "真人剧"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	livePage := gotLive.(hg.Page[hg.Series])
+	if len(livePage.Items) != 1 || livePage.Items[0].ID != "1" {
+		t.Fatalf("live scope items = %+v, want only id 1", livePage.Items)
+	}
+
+	gotAll, err := s.call(context.Background(), request{Action: "feed_discover", Channel: "推荐", Scope: ""})
+	if err != nil {
+		t.Fatal(err)
+	}
+	allPage := gotAll.(hg.Page[hg.Series])
+	if len(allPage.Items) != 3 {
+		t.Fatalf("all scope items = %d, want 3 (skipping upcoming)", len(allPage.Items))
+	}
+}
+
+type fakeAccountClient struct {
+	loggedIn     bool
+	account      hg.Account
+	uploaded     hg.CloudProgress
+	cookies      map[string]string
+	historyPages map[int]hg.CloudHistoryPage
+	favs         []hg.CloudFavorite
+}
+
+func (f *fakeAccountClient) LoggedIn() bool             { return f.loggedIn }
+func (f *fakeAccountClient) CurrentAccount() hg.Account { return f.account }
+func (f *fakeAccountClient) Logout() error {
+	f.loggedIn = false
+	f.account = hg.Account{}
+	return nil
+}
+func (f *fakeAccountClient) QRGenerate(context.Context) (hg.QRCode, error) {
+	return hg.QRCode{AttemptID: "a1", ImageBytes: []byte("png"), ExpiresAt: time.Unix(2000, 0)}, nil
+}
+func (f *fakeAccountClient) QRPoll(context.Context, string) (hg.QRPollResult, error) {
+	return hg.QRPollResult{Status: hg.QRScanned}, nil
+}
+func (f *fakeAccountClient) QRComplete(context.Context, string) (hg.Account, error) {
+	f.loggedIn = true
+	f.account = hg.Account{UserID: "u1", Name: "扫码用户"}
+	return f.account, nil
+}
+func (f *fakeAccountClient) QRCancel(string) {}
+func (f *fakeAccountClient) CompleteCookieLogin(_ context.Context, cookies map[string]string) (hg.Account, error) {
+	f.cookies = cookies
+	f.loggedIn = true
+	f.account = hg.Account{UserID: "u2", Name: "网页用户"}
+	return f.account, nil
+}
+func (f *fakeAccountClient) AccountProfile(context.Context) (hg.Account, error) { return f.account, nil }
+func (f *fakeAccountClient) CloudHistory(_ context.Context, bookType, offset, _ int) (hg.CloudHistoryPage, error) {
+	if offset > 0 {
+		return hg.CloudHistoryPage{}, nil
+	}
+	return f.historyPages[bookType], nil
+}
+func (f *fakeAccountClient) UploadCloudProgress(_ context.Context, p hg.CloudProgress) error {
+	f.uploaded = p
+	return nil
+}
+func (f *fakeAccountClient) CloudFavorites(context.Context) ([]hg.CloudFavorite, error) {
+	return f.favs, nil
+}
+func (f *fakeAccountClient) SetCloudFavorite(_ context.Context, seriesID string, add bool) ([]hg.CloudFavorite, error) {
+	if add {
+		f.favs = append(f.favs, hg.CloudFavorite{Series: hg.Series{ID: seriesID}, CollectedAt: time.Unix(300, 0)})
+	} else {
+		f.favs = slices.DeleteFunc(f.favs, func(x hg.CloudFavorite) bool { return x.Series.ID == seriesID })
+	}
+	return f.favs, nil
+}
+func (f *fakeAccountClient) CloudReservations(_ context.Context, online bool) ([]hg.CloudReservation, error) {
+	if online {
+		return []hg.CloudReservation{{Series: hg.Series{ID: "on1"}, Online: true, Playable: true}}, nil
+	}
+	return []hg.CloudReservation{{Series: hg.Series{ID: "up1"}, Online: false, Playable: true}}, nil
+}
+func (f *fakeAccountClient) CloudReserve(context.Context, string) error { return nil }
+
+func TestAccountAndCloudBridgeActions(t *testing.T) {
+	acct := &fakeAccountClient{
+		historyPages: map[int]hg.CloudHistoryPage{
+			hg.BookTypeSeries: {
+				Items: []hg.CloudProgress{
+					{Series: hg.Series{ID: "s1", Title: "旧"}, EpisodeIndex: 2, UpdatedAt: time.Unix(100, 0)},
+					{Series: hg.Series{ID: "s2", Title: "新"}, EpisodeIndex: 5, UpdatedAt: time.Unix(500, 0)},
+				},
+			},
+			hg.BookTypeSingle: {
+				Items: []hg.CloudProgress{
+					{Series: hg.Series{ID: "s1", Title: "更新"}, EpisodeIndex: 3, UpdatedAt: time.Unix(600, 0)},
+				},
+			},
+		},
+	}
+	s := service{account: acct}
+	ctx := context.Background()
+
+	acc, err := s.call(ctx, request{Action: "web_login_complete", Cookies: map[string]string{"sessionid": "abc"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if acc.(hg.Account).Name != "网页用户" || acct.cookies["sessionid"] != "abc" {
+		t.Fatalf("unexpected web login result: %+v", acc)
+	}
+
+	histRaw, err := s.call(ctx, request{Action: "cloud_history"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	hist := histRaw.([]cloudProgressDTO)
+	if len(hist) != 2 || hist[0].Series.ID != "s1" || hist[0].EpisodeIndex != 3 || hist[1].Series.ID != "s2" {
+		t.Fatalf("unexpected merged cloud history: %+v", hist)
+	}
+
+	if _, err := s.call(ctx, request{
+		Action: "cloud_upload_progress", SeriesID: "s1", EpisodeID: "e3",
+		EpisodeIndex: 3, PositionMS: 12500, DurationMS: 60000, ContentType: hg.ContentTypePUGC,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if acct.uploaded.Position != 12500*time.Millisecond || acct.uploaded.BookType != hg.BookTypeSingle {
+		t.Fatalf("unexpected uploaded progress: %+v", acct.uploaded)
+	}
+
+	favsRaw, err := s.call(ctx, request{Action: "cloud_set_favorite", SeriesID: "s9", Add: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(favsRaw.([]cloudFavoriteDTO)) != 1 {
+		t.Fatalf("unexpected favorites: %+v", favsRaw)
+	}
+
+	resvRaw, err := s.call(ctx, request{Action: "cloud_reservations"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	resv := resvRaw.(cloudReservationsDTO)
+	if len(resv.Upcoming) != 1 || len(resv.Online) != 1 {
+		t.Fatalf("unexpected reservations: %+v", resv)
+	}
+}

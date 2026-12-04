@@ -12,6 +12,7 @@ struct DetailView: View {
     @State private var problem: String?
     @State private var loading = true
     @State private var reviews = false
+    @State private var reserveMessage: String?
 
     private var series: Series { detail ?? seed }
     private var saved: WatchLibrary.Entry? { library.entry(for: series) }
@@ -92,15 +93,38 @@ struct DetailView: View {
                     .fixedSize(horizontal: false, vertical: true)
             }
             HStack(spacing: 10) {
-                Button {
-                    if let episode = resume ?? episodes.first { play(episode) }
-                } label: {
-                    Label(playTitle, systemImage: "play.fill")
-                        .font(.subheadline.bold())
-                        .frame(maxWidth: .infinity, minHeight: 34)
+                if series.releaseStatus == 1 && episodes.isEmpty && library.signedIn {
+                    let reserved = library.isReserved(series.id)
+                    let busy = library.reservingIDs.contains(series.id)
+                    Button {
+                        Task {
+                            reserveMessage = nil
+                            do {
+                                try await library.reserve(series)
+                                reserveMessage = "已提交云端预约"
+                            } catch {
+                                reserveMessage = error.localizedDescription
+                            }
+                        }
+                    } label: {
+                        Label(reserved ? "已预约" : (busy ? "预约中…" : "预约上线"),
+                              systemImage: reserved ? "bell.fill" : "bell")
+                            .font(.subheadline.bold())
+                            .frame(maxWidth: .infinity, minHeight: 34)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(reserved || busy)
+                } else {
+                    Button {
+                        if let episode = resume ?? episodes.first { play(episode) }
+                    } label: {
+                        Label(playTitle, systemImage: "play.fill")
+                            .font(.subheadline.bold())
+                            .frame(maxWidth: .infinity, minHeight: 34)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(episodes.isEmpty)
                 }
-                .buttonStyle(.borderedProminent)
-                .disabled(episodes.isEmpty)
                 Button {
                     library.toggle(series)
                 } label: {
@@ -110,6 +134,9 @@ struct DetailView: View {
                         .frame(minHeight: 34)
                 }
                 .buttonStyle(.bordered)
+            }
+            if let reserveMessage {
+                Text(reserveMessage).font(.caption).foregroundStyle(.secondary)
             }
         }
         .padding(14)

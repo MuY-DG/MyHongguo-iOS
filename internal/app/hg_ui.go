@@ -15,9 +15,6 @@ import (
 // controls, and the active root or pushed sub-page.
 func (a *app) hgView(c *ui.Context) {
 	h := a.ensureHG()
-	if h.img != nil {
-		defer h.img.sweep()
-	}
 	a.hgEnsureActiveLoaded()
 
 	_, winH := c.Size()
@@ -67,6 +64,8 @@ func (a *app) hgView(c *ui.Context) {
 						a.hgNewView(c, h)
 					case hgRootTrack:
 						a.hgTrackView(c, h)
+					case hgRootFeed:
+						a.hgFeedView(c, h)
 					}
 				})
 			})
@@ -98,6 +97,7 @@ func (a *app) hgDock(c *ui.Context, h *hgApp, winH float32) {
 	}
 	items := []hgDockItem{
 		{key: "orbit", icon: iconOrbit, label: "引力场", root: hgRootOrbit},
+		{key: "feed", icon: iconShuffle, label: "刷剧", root: hgRootFeed},
 		{key: "discover", icon: iconCompass, label: "发现", root: hgRootDiscover},
 		{key: "rank", icon: iconTrend, label: "榜单", root: hgRootRank},
 		{key: "filter", icon: iconGrid, label: "分类", root: hgRootFilter},
@@ -421,7 +421,7 @@ func (a *app) hgErrorBanner(c *ui.Context, key string, info hg.ErrorInfo, onRetr
 	}
 	msg := info.Message
 	if info.CanInstallCodec {
-		msg = a.hevcFixMessage(info.Message)
+		msg = a.hevcFixMessage(info.Message, info.Code)
 	}
 	ui.Row(c.Key("hg-err:"+key)).Padding(14, 16).Gap(12).Radius(12).AlignItems(ui.Center).
 		Background(pal.raised).Border(1, pal.accent.Alpha(0.32)).Children(func() {
@@ -430,7 +430,7 @@ func (a *app) hgErrorBanner(c *ui.Context, key string, info hg.ErrorInfo, onRetr
 		})
 		ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
 			if info.CanInstallCodec {
-				a.hevcFixButtons(c, key, onRetry)
+				a.hevcFixButtons(c, key, info, onRetry)
 			}
 			if ui.Button(c.Key("retry:"+key), "重试").Clicked() && onRetry != nil {
 				onRetry()
@@ -623,9 +623,7 @@ func (a *app) hgFilterView(c *ui.Context, h *hgApp) {
 				}
 				selectedVal := h.filterSelected[row.Key]
 				ui.Row(c.Key("frow:" + row.Key)).Gap(10).AlignItems(ui.Center).Children(func() {
-					if row.Name != "" {
-						ui.Text(c, row.Name).FontSize(12.5).FontWeight(600).TextColor(pal.faint).Width(46).SingleLine()
-					}
+					// No name before the row: its first pill, 全部主题, names it (#55).
 					ui.ScrollHorizontal(c.Key("fopts:"+row.Key)).Grow(1).Height(30+barGutter).Padding(0, 0, barGutter, 0).Gap(6).AlignItems(ui.Center).Children(func() {
 						for _, opt := range row.Options {
 							on := opt.Value == selectedVal
@@ -666,8 +664,38 @@ func (a *app) hgNewView(c *ui.Context, h *hgApp) {
 	})
 }
 
+type hgTrackVersion struct {
+	local, cloud uint64
+	account      int
+	signedIn     bool
+}
+
+type hgTrackCache struct {
+	initialized         bool
+	watch, reservations hgTrackVersion
+	favs, recent        []hgTrackEntry
+	resv                []hgReservation
+	unread              int
+}
+
 func (a *app) hgTrackView(c *ui.Context, h *hgApp) {
-	favs, recent, resv := hgMergedFavorites(h), hgMergedHistory(h), hgMergedReservations(h)
+	cache, auth := &h.trackCache, &h.auth
+	watch := hgTrackVersion{h.trackRev, auth.trackRev, auth.gen, auth.signedIn}
+	if !cache.initialized || cache.watch != watch {
+		cache.favs, cache.recent = hgMergedFavorites(h), hgMergedHistory(h)
+		cache.watch = watch
+	}
+	reservations := hgTrackVersion{h.resRev, auth.resRev, auth.gen, auth.signedIn}
+	if !cache.initialized || cache.reservations != reservations {
+		cache.resv = hgMergedReservations(h)
+		cache.unread = 0
+		if h.res != nil {
+			cache.unread = h.res.UnreadOnlineCount()
+		}
+		cache.reservations = reservations
+	}
+	cache.initialized = true
+	favs, recent, resv := cache.favs, cache.recent, cache.resv
 	label := func(name string, n int) string {
 		if n > 0 {
 			return fmt.Sprintf("%s (%d)", name, n)
@@ -675,10 +703,8 @@ func (a *app) hgTrackView(c *ui.Context, h *hgApp) {
 		return name
 	}
 	resLabel := label("我的预约", len(resv))
-	if h.res != nil {
-		if n := h.res.UnreadOnlineCount(); n > 0 {
-			resLabel = fmt.Sprintf("我的预约 · %d 部上线", n)
-		}
+	if cache.unread > 0 {
+		resLabel = fmt.Sprintf("我的预约 · %d 部上线", cache.unread)
 	}
 
 	tab := h.trackTab
@@ -830,18 +856,16 @@ func hgTag(c *ui.Context, text string, tone ui.Color) {
 }
 
 func (a *app) hgSearchView(c *ui.Context, h *hgApp, p *hgPage) {
+	s := p.search
 	ui.Row(c.Key("hg-search-filters")).Height(40).PaddingX(24).Gap(8).AlignItems(ui.Center).Children(func() {
 		for _, f := range hgSearchFilters {
-			if a.hgPill(c, "sf:"+f.label, f.label, p.searchFilter == f.value) {
+			if a.hgPill(c, "sf:"+f.label, f.label, s.filter == f.value) {
 				a.hgSetSearchFilter(p, f.value)
 			}
 		}
 	})
-	a.hgSeriesGrid(c, h, "search:"+p.query+":"+p.searchFilter, p.results, "没有找到相关短剧或漫剧", func() {
-		a.hgLoadSearch(p, false)
-	}, func() {
-		a.hgLoadSearch(p, len(p.results.items) == 0)
-	})
+	load := func() { a.hgLoadSearch(p) }
+	a.hgSeriesGrid(c, h, "search:"+s.query+":"+string(s.filter), s.active(), "没有找到相关短剧或漫剧", load, load)
 }
 
 func (a *app) hgDetailView(c *ui.Context, h *hgApp, p *hgPage) {

@@ -286,6 +286,15 @@ final class Feed<P: CursorPage>: ObservableObject {
 
     var hasNext: Bool { next != nil }
 
+    func clear() {
+        generation += 1
+        items = []
+        page = nil
+        next = nil
+        loading = false
+        error = nil
+    }
+
     func load(reset: Bool, _ request: (String) -> Request) async {
         if !reset && (loading || next == nil) { return }
         if reset {

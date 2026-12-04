@@ -229,6 +229,7 @@ type tvApp struct {
 	liveGen      int
 	liveGroupIdx int
 	liveFilter   string
+	liveFiltered tvLiveFilterCache
 	liveFilterBx ui.Handle
 	liveList     ui.ListState
 
@@ -879,6 +880,7 @@ func (t *tvApp) resetSite() {
 func (t *tvApp) resetLive() {
 	t.liveGen++
 	t.liveGroups = nil
+	t.liveFiltered = tvLiveFilterCache{}
 	t.liveLoading, t.liveLoaded, t.liveErr = false, false, ""
 	t.liveGroupIdx = 0
 	t.liveFilter = ""
@@ -2393,13 +2395,22 @@ func (a *app) tvLoadLive(idx int) {
 			}
 			t.liveLoaded = true
 			t.liveGroups = groups
+			t.liveFiltered = tvLiveFilterCache{}
 		})
 	}()
+}
+
+type tvLiveFilterCache struct {
+	filter   string
+	channels []tvbox.LiveChannel
 }
 
 // liveChannels are the active group's channels matching the filter, or every
 // group's when a filter is typed.
 func (t *tvApp) liveChannels() []tvbox.LiveChannel {
+	if t.liveFilter != "" && t.liveFiltered.filter == t.liveFilter {
+		return t.liveFiltered.channels
+	}
 	q := strings.ToLower(strings.TrimSpace(t.liveFilter))
 	if q == "" {
 		if t.liveGroupIdx >= 0 && t.liveGroupIdx < len(t.liveGroups) {
@@ -2415,6 +2426,7 @@ func (t *tvApp) liveChannels() []tvbox.LiveChannel {
 			}
 		}
 	}
+	t.liveFiltered = tvLiveFilterCache{filter: t.liveFilter, channels: out}
 	return out
 }
 
@@ -2511,12 +2523,14 @@ func tvErrorText(err error) string {
 	var dns *net.DNSError
 	var cert *tls.CertificateVerificationError
 	switch code := tvbox.HTTPStatus(err); {
-	case errors.As(err, &timeout) && timeout.Timeout():
+	case (errors.As(err, &timeout) && timeout.Timeout()) || isWinsockErrno(err, 10060):
 		return "请求超时，请稍后重试"
 	case errors.As(err, &dns):
 		return "找不到这个网址的服务器，检查一下地址有没有写错"
-	case errors.Is(err, syscall.ECONNREFUSED):
+	case isConnRefused(err):
 		return "服务器拒绝连接，检查地址和端口，确认服务已经启动"
+	case isWinsockErrno(err, 10065) || isWinsockErrno(err, 10051):
+		return "网络不可达，检查网络和地址"
 	case errors.As(err, &cert):
 		return "服务器的 HTTPS 证书无效，可以试试把 https:// 换成 http://"
 	case errors.Is(err, fs.ErrNotExist):
@@ -2533,6 +2547,15 @@ func tvErrorText(err error) string {
 		return "连不上服务器，检查网络和地址"
 	}
 	return strings.TrimPrefix(err.Error(), "tvbox: ")
+}
+
+func isConnRefused(err error) bool {
+	return errors.Is(err, syscall.ECONNREFUSED) || isWinsockErrno(err, 10061) // WSAECONNREFUSED on Windows
+}
+
+func isWinsockErrno(err error, code uintptr) bool {
+	var errno syscall.Errno
+	return errors.As(err, &errno) && uintptr(errno) == code
 }
 
 // --- Hub ---

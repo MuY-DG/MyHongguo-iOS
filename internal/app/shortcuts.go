@@ -26,12 +26,17 @@ type keyCombo struct {
 type keyScope uint8
 
 const (
-	scopePlayer keyScope = iota // every player
-	scopeDouyin                 // 抖音 and TikTok's short videos
-	scopeHG                     // 红果短剧's episodes
+	scopePlayer     keyScope = iota // every player
+	scopeDouyin                     // 抖音 and TikTok's short videos
+	scopeDouyinOnly                 // 抖音 only
+	scopeHG                         // 红果短剧's episodes
+	scopeGlobal                     // system wide, the app focused or not: 老板键
 )
 
-func (s keyScope) overlaps(o keyScope) bool { return s == o || s == scopePlayer || o == scopePlayer }
+func (s keyScope) overlaps(o keyScope) bool {
+	return s == o || s == scopePlayer || o == scopePlayer || s == scopeGlobal || o == scopeGlobal ||
+		s == scopeDouyin && o == scopeDouyinOnly || s == scopeDouyinOnly && o == scopeDouyin
+}
 
 type keyActionID int
 
@@ -56,13 +61,16 @@ const (
 	actAutoNext
 	actDanmaku
 	actHGComments
+	actBoss
+	actNotInterested
+	actRecommend
 	actCount
 	actNone keyActionID = -1
 )
 
 // keyAction is what a key does, and the keys that do it by default. run is
 // nil for the keys playerKeys and view handle themselves: play/pause and the
-// seeks.
+// seeks; and for 老板键, which the system takes (applyBossKey).
 type keyAction struct {
 	id    string // as settings.KeyBindings saves it
 	scope keyScope
@@ -91,21 +99,31 @@ var keyActions = [actCount]keyAction{
 			a.like(s)
 		}
 	}},
+	actNotInterested: {"notInterested", scopeDouyinOnly, "不感兴趣（抖音推荐）", key1(ui.KeyR), func(a *app, s *slot) {
+		a.sendVideoFeedback(s, feedbackNotInterested)
+	}},
+	actRecommend: {"recommend", scopeDouyinOnly, "推荐给朋友 / 取消推荐（抖音）", key1(ui.KeyP), func(a *app, s *slot) {
+		a.sendVideoFeedback(s, feedbackRecommend)
+	}},
 	actComments: {"comments", scopeDouyin, "打开/关闭评论", key1(ui.KeyX), func(a *app, s *slot) {
-		switch {
-		case s.v.Live != nil:
-		case a.sheet != nil:
+		if a.isTikTok() && s.v.Live == nil && a.sheet != nil {
 			a.sheet = nil
-		default:
-			a.comments(s)
+			return
 		}
+		a.toggleVideoSheet(s, sheetTabComments)
 	}},
 	actCollect: {"collect", scopeDouyin, "收藏", key1(ui.KeyC), func(a *app, s *slot) {
 		if s.v.Live == nil && !s.saving {
 			a.collect(s)
 		}
 	}},
-	actAuthor: {"author", scopeDouyin, "进入作者主页", key1(ui.KeyF), func(a *app, s *slot) { a.openAuthor(a.cur(), s.v.Author, s.v.AuthorID) }},
+	actAuthor: {"author", scopeDouyin, "打开/关闭 TA的作品（TikTok：进入作者主页）", key1(ui.KeyF), func(a *app, s *slot) {
+		if a.isTikTok() || s.v.Live != nil {
+			a.openAuthorHandle(a.cur(), s.v.Author, s.v.AuthorID, s.v.AuthorHandle)
+			return
+		}
+		a.toggleVideoSheet(s, sheetTabAuthor)
+	}},
 	actFollow: {"follow", scopeDouyin, "关注/取消关注", key1(ui.KeyG), func(a *app, s *slot) {
 		a.toggleFollow(s.v.AuthorID, s.v.AuthorUID, s.v.Author, s.v.AuthorFollow)
 	}},
@@ -127,17 +145,39 @@ var keyActions = [actCount]keyAction{
 	}},
 
 	actHGComments: {"hgComments", scopeHG, "打开/关闭评论", key1(ui.KeyX), func(a *app, _ *slot) { a.hgToggleComments(a.hg.player) }},
+
+	// None by default: a key taken system wide is taken from every app.
+	actBoss: {"boss", scopeGlobal, "老板键", nil, nil},
 }
 
 // fixedKey is a key 快捷键 lists that cannot be bound elsewhere: one view
 // takes itself, or the window's.
 type fixedKey struct{ name, what string }
 
-// reservedKey names what keeps k, which no action can be bound to.
+// windowKeys are the keys view registers on the window, with ⌘ (Ctrl off
+// macOS): 切换模式, 置顶, 透明度 and 缩放.
+var windowKeys = []keyCombo{
+	{ui.Cmd, ui.Key1}, {ui.Cmd, ui.Key2}, {ui.Cmd, ui.Key3}, {ui.Cmd, ui.Key4}, {ui.Cmd, ui.Key5}, {ui.Cmd, ui.Key6}, {ui.Cmd, ui.Key7},
+	{ui.Cmd | ui.Shift, ui.KeyT}, {ui.Cmd | ui.Shift, ui.KeyBracketLeft}, {ui.Cmd | ui.Shift, ui.KeyBracketRight},
+	{ui.Cmd, ui.KeyEqual}, {ui.Cmd | ui.Shift, ui.KeyEqual}, {ui.Cmd, ui.KeyMinus}, {ui.Cmd, ui.Key0},
+}
+
+// systemKeys are the keys the system and text editing keep: quit, close,
+// hide and minimize the window; select all, copy, cut, paste and undo.
+var systemKeys = []keyCombo{
+	{ui.Cmd, ui.KeyQ}, {ui.Cmd, ui.KeyW}, {ui.Cmd, ui.KeyH}, {ui.Cmd, ui.KeyM},
+	{ui.Cmd, ui.KeyA}, {ui.Cmd, ui.KeyC}, {ui.Cmd, ui.KeyX}, {ui.Cmd, ui.KeyV}, {ui.Cmd, ui.KeyZ}, {ui.Cmd | ui.Shift, ui.KeyZ},
+	{ui.Alt, ui.KeyF4},
+}
+
+// reservedKey names what keeps k, which no action can be bound to. Other
+// keys with ⌘ or Ctrl can be bound (#48).
 func reservedKey(k keyCombo) (string, bool) {
 	switch {
-	case k.mods&ui.Cmd != 0:
+	case slices.Contains(windowKeys, k):
 		return "窗口快捷键", true
+	case slices.Contains(systemKeys, k):
+		return "系统快捷键", true
 	case k.mods == 0 && (k.key == ui.KeyUp || k.key == ui.KeyDown || k.key == ui.KeyW || k.key == ui.KeyS):
 		return "上一个/下一个", true
 	case k.mods == ui.Shift && k.key == ui.KeySlash:
@@ -161,17 +201,39 @@ var keyGroups = []struct {
 	acts  []keyActionID
 }{
 	{"播放", []fixedKey{
-		{"↑ / ↓  或  W / S", "上一个/下一个（红果：上一集/下一集）"},
+		{"↑ / ↓  或  W / S", "上一个/下一个（红果：上一集/下一集，刷剧里换一部或换一集）"},
 		{"?", "快捷键列表"},
 	}, []keyActionID{actPlayPause, actSeekBack, actSeekForward, actClear, actFullscreen, actTheater, actVolumeUp, actVolumeDown, actSpeedUp, actSpeedDown, actSpeedReset}},
-	{"抖音 / TikTok", nil, []keyActionID{actLike, actComments, actCollect, actAuthor, actFollow, actLater, actAutoNext, actDanmaku}},
+	{"抖音 / TikTok", nil, []keyActionID{actLike, actComments, actCollect, actAuthor, actFollow, actLater, actAutoNext, actDanmaku, actNotInterested, actRecommend}},
 	{"红果短剧", nil, []keyActionID{actHGComments}},
 	{"窗口", []fixedKey{
 		{onOff(runtime.GOOS == "darwin", "⌘1 / ⌘2 / ⌘3 / ⌘4 / ⌘5 / ⌘6 / ⌘7", "Ctrl + 1 / 2 / 3 / 4 / 5 / 6 / 7"), "切换抖音 / 红果短剧 / TikTok / 哔哩哔哩 / YouTube / 人人视频 / MyTV"},
 		{pinKeyName, "窗口置顶"},
 		{seeThroughKeyName, "置顶窗口和小窗更不透明 / 更透明（会先置顶）"},
 		{zoomKeyName, "放大 / 缩小 / 还原界面"},
-	}, nil},
+	}, []keyActionID{actBoss}},
+}
+
+// globalKeyOK reports whether k can be taken system wide: with Ctrl, Alt
+// (Option) or ⌘ (Win) held, or an F key, so that typing in other apps keeps
+// its letters.
+func globalKeyOK(k keyCombo) bool {
+	return k.mods&(ui.Ctrl|ui.Alt|ui.Super) != 0 || k.key >= ui.KeyF1 && k.key <= ui.KeyF12
+}
+
+// accelerator is k as mygo.GlobalShortcut takes it, as "Ctrl+Alt+B".
+func (k keyCombo) accelerator() string {
+	var b strings.Builder
+	for _, m := range modNames {
+		if k.mods&m.mod != 0 {
+			b.WriteString(m.id + "+")
+		}
+	}
+	n, _ := lookupKey(k.key)
+	if len(n.label) == 1 { // a letter, a digit or a sign, as "="
+		return b.String() + n.label
+	}
+	return b.String() + n.id // a named key, as "Space" or "F2"
 }
 
 // keyName is a key a shortcut can be bound to: id as settings save it,
@@ -316,6 +378,13 @@ func resolveKeys(overrides map[string]string) (b keyBindings) {
 		}
 		b[id] = bind(combos)
 	}
+	// Existing custom bindings keep R or P when a new default overlaps them.
+	for _, id := range []keyActionID{actNotInterested, actRecommend} {
+		act := keyActions[id]
+		if _, configured := overrides[act.id]; !configured && len(keyOwners(&b, id, actNone, act.keys[0])) > 0 {
+			b[id] = bind([]keyCombo{})
+		}
+	}
 	return b
 }
 
@@ -342,6 +411,7 @@ func (a *app) setKeyBindings(b keyBindings) {
 		overrides = nil
 	}
 	a.keys, a.keyOverrides = b, overrides
+	a.applyBossKey()
 }
 
 // keyOwners returns every action other than id (and skip) that k triggers
@@ -372,6 +442,9 @@ func (a *app) bindKey(id keyActionID, k keyCombo) {
 	for _, other := range keyOwners(&b, id, actNone, k) {
 		rest := slices.DeleteFunc(slices.Clone(b[other].combos), func(c keyCombo) bool { return c == k })
 		for _, old := range oldKeys {
+			if other == actBoss && !globalKeyOK(old) {
+				continue
+			}
 			if len(keyOwners(&b, other, id, old)) == 0 && !slices.Contains(rest, old) {
 				rest = append(rest, old)
 			}
@@ -393,19 +466,31 @@ type keyRecording struct {
 }
 
 // recordKey takes the key pressed while 快捷键 records: a key no other action
-// has binds; one another has asks to 交换. A modifier alone, Escape and the
-// keys the app keeps do not.
+// has binds; one another has asks to 交换; Backspace leaves the action
+// without a key. A modifier alone, Escape and the keys the app keeps do not.
 func (a *app) recordKey(ev ui.InputEvent) {
 	r := a.keyRec
 	if r == nil || ev.Kind != ui.InputKeyDown || ev.Repeat || r.other != actNone {
 		return
 	}
 	k := keyCombo{ev.Mods, ev.Key}
+	if k == (keyCombo{0, ui.KeyBackspace}) {
+		b := a.snapshotBindings()
+		b[r.id] = bind([]keyCombo{})
+		a.setKeyBindings(b)
+		a.toast = "「" + keyActions[r.id].what + "」不再有快捷键"
+		a.keyRec = nil
+		return
+	}
 	if _, ok := lookupKey(k.key); !ok {
 		return
 	}
 	if what, ok := reservedKey(k); ok {
 		r.note = k.label() + " 留给了「" + what + "」，换一个键"
+		return
+	}
+	if r.id == actBoss && !globalKeyOK(k) {
+		r.note = "老板键在别的程序里也生效，要带 " + modNames[0].label + "、" + modNames[1].label + " 或 " + modNames[3].label + "，或者用 F1～F12"
 		return
 	}
 	b := a.snapshotBindings()
@@ -529,6 +614,7 @@ func (a *app) playerKeys(c *ui.Context, blocked bool) {
 			a.applyRate()
 		case seek != nil:
 			seek(5 * time.Second)
+			a.indicate("快进", "+5秒")
 		}
 		a.fwd.held = false
 	}
@@ -559,7 +645,14 @@ func (a *app) playerKeys(c *ui.Context, blocked bool) {
 	}
 	for id := range actCount {
 		run, in := keyActions[id].run, keyActions[id].scope
-		if run == nil || in != scopePlayer && in != scope {
+		active := in == scopePlayer || in == scope
+		switch id {
+		case actNotInterested:
+			active = a.canMarkNotInterested(s)
+		case actRecommend:
+			active = a.canRecommend(s)
+		}
+		if run == nil || !active {
 			continue
 		}
 		for _, k := range a.bound(id).combos {
@@ -577,6 +670,7 @@ func (a *app) playerKeys(c *ui.Context, blocked bool) {
 		if now := time.Now(); !c.ShortcutRepeated() || now.Sub(a.fwd.backAt) >= backEvery {
 			a.fwd.backAt = now
 			seek(-5 * time.Second)
+			a.indicate("快退", "-5秒")
 		}
 	}
 	for _, k := range a.bound(actSeekBack).combos {

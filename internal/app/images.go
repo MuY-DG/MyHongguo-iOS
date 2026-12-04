@@ -2,6 +2,7 @@ package app
 
 import (
 	"bytes"
+	"encoding/binary"
 	"fmt"
 	"image"
 	_ "image/gif"
@@ -94,7 +95,7 @@ func (im *images) getKeyed(key, url string, maxEdge int) *ui.Bitmap {
 		}
 		p = &picture{loading: true, used: im.frame}
 		im.m[key] = p
-		go im.load(url, p, maxEdge)
+		go im.load(key, url, p, maxEdge)
 		return nil
 	}
 	p.used = im.frame
@@ -105,7 +106,7 @@ func (im *images) getKeyed(key, url string, maxEdge int) *ui.Bitmap {
 			return nil
 		}
 		p.loading = true
-		go im.load(url, p, maxEdge)
+		go im.load(key, url, p, maxEdge)
 		return nil
 	}
 	if p.bmp != nil && p.drawn == 0 {
@@ -123,8 +124,9 @@ func (im *images) failedAt(key string) bool {
 	return p != nil && p.failed
 }
 
-func (im *images) load(url string, p *picture, maxEdge int) {
+func (im *images) load(key, url string, p *picture, maxEdge int) {
 	var bmp *ui.Bitmap
+	var encoded []byte
 	var err error
 	cacheDir := im.cacheDir
 	if cached := readCoverCache(cacheDir, url, maxEdge); len(cached) > 0 {
@@ -136,17 +138,16 @@ func (im *images) load(url string, p *picture, maxEdge int) {
 		var raw []byte
 		raw, err = im.fetch(url)
 		if err == nil {
-			var encoded []byte
 			im.decoding <- struct{}{}
 			bmp, encoded, err = decodePictureEdgeBytes(raw, maxEdge)
 			<-im.decoding
-			if err == nil && cacheDir != "" && len(encoded) > 0 && maxEdge <= coverEdge {
-				writeCoverCache(cacheDir, url, maxEdge, encoded)
-			}
 		}
 	}
 	<-im.slots
 	im.post(func() {
+		if im.m[key] != p {
+			return
+		}
 		p.loading, p.bmp, p.failed = false, bmp, err != nil
 		if err != nil && im.failed != nil {
 			im.failed(err)
@@ -157,6 +158,19 @@ func (im *images) load(url string, p *picture, maxEdge int) {
 			im.bytes += p.bytes
 		}
 	})
+	if err == nil {
+		queueCoverWrite(cacheDir, url, maxEdge, encoded)
+	}
+}
+
+// clear drops all cached pictures and resets accounted bytes so inactive modes
+// or left photo albums release decoded bitmaps back to GC.
+func (im *images) clear() {
+	if im == nil {
+		return
+	}
+	clear(im.m)
+	im.bytes = 0
 }
 
 // sweep ends a frame: releases CPU pixels of bitmaps already uploaded to the
@@ -198,6 +212,7 @@ func decodePictureEdge(data []byte, maxEdge int) (*ui.Bitmap, error) {
 }
 
 func decodePictureEdgeBytes(data []byte, maxEdge int) (*ui.Bitmap, []byte, error) {
+	data = webPPreview(data)
 	cfg, format, err := image.DecodeConfig(bytes.NewReader(data))
 	if err != nil {
 		rgba, nerr := decodeNativeImage(data, maxEdge)
@@ -255,6 +270,39 @@ func decodePictureEdgeBytes(data []byte, maxEdge int) (*ui.Bitmap, []byte, error
 		}
 	}
 	return ui.NewBitmap(small), nil, nil
+}
+
+// webPPreview rewrites the first frame of an animated WebP as a still WebP.
+// The shared image cache keeps a single preview, as it does for a GIF.
+func webPPreview(data []byte) []byte {
+	const headerSize, frameHeaderSize = 30, 16
+	if len(data) < headerSize || string(data[:4]) != "RIFF" || string(data[8:16]) != "WEBPVP8X" ||
+		binary.LittleEndian.Uint32(data[16:20]) != 10 || data[20]&0x02 == 0 {
+		return data
+	}
+	for chunks := data[headerSize:]; len(chunks) >= 8; {
+		size := uint64(binary.LittleEndian.Uint32(chunks[4:8]))
+		padded := size + size%2
+		if padded > uint64(len(chunks)-8) {
+			break
+		}
+		if string(chunks[:4]) == "ANMF" && size >= frameHeaderSize+8 {
+			frame := chunks[8 : 8+size]
+			imageData := frame[frameHeaderSize:]
+			still := make([]byte, headerSize, headerSize+len(imageData))
+			copy(still, data[:headerSize])
+			still[20] = 0
+			if string(imageData[:4]) == "ALPH" {
+				still[20] = 0x10
+			}
+			copy(still[24:30], frame[6:12]) // the frame's dimensions, without its canvas offset
+			still = append(still, imageData...)
+			binary.LittleEndian.PutUint32(still[4:8], uint32(len(still)-8))
+			return still
+		}
+		chunks = chunks[8+padded:]
+	}
+	return data
 }
 
 func isOpaqueRGBA(img *image.RGBA) bool {

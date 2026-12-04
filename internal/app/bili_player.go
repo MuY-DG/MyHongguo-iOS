@@ -247,6 +247,11 @@ type biliPlayer struct {
 	relatedGen     int
 	relatedList    ui.ListState
 
+	// Local hub timeline reporting (throttled independently of cloud sign-in)
+	lastHubWall time.Time
+	lastHubKey  string
+	lastHubSec  int64
+
 	// Cloud watch history reporting
 	lastReportWall time.Time
 	lastReportSec  int64
@@ -661,6 +666,9 @@ func (a *app) biliPlayPart(idx int) {
 	bp.dragging = false
 	bp.resume = 0
 	bp.lastAt = 0
+	bp.lastHubWall = time.Time{}
+	bp.lastHubKey = ""
+	bp.lastHubSec = 0
 	bp.lastReportSec = 0
 	bp.danmaku = nil
 	bp.dm = dmField{}
@@ -954,6 +962,7 @@ func (a *app) biliStopPlayer() {
 		bp.relatedGen++
 		a.bili.player = nil
 	}
+	a.clearDanmakuCanvases()
 	a.mainVideo.hide()
 	a.mainVideo.player = nil
 	if a.theater || a.fullScreen() {
@@ -971,7 +980,7 @@ func (a *app) biliTogglePlay() {
 	}
 	if bp.finished {
 		bp.finished = false
-		bp.jump(0)
+		a.biliSeek(bp, 0)
 		bp.paused = false
 		bp.playMedia(a.loudness(), a.muted)
 		return
@@ -1188,6 +1197,13 @@ func (a *app) biliTick(bp *biliPlayer, at, dur time.Duration) {
 	}
 	if bp.ended(at, dur) {
 		bp.finished = true
+		donePos := dur
+		if donePos <= 0 {
+			donePos = at
+		}
+		bp.lastAt = donePos
+		bp.resume = donePos
+		a.biliReportProgress(bp, donePos, true)
 		if bp.pgc != nil && bp.pgcEpIdx+1 < len(bp.pgc.Episodes) {
 			nextIdx := bp.pgcEpIdx + 1
 			a.post(func() {
@@ -1220,7 +1236,7 @@ func (a *app) biliTryFallbackDASH(bp *biliPlayer) {
 	}
 	nextPB := bp.pb
 	var (
-		cand *bili.DASHStream
+		cand    *bili.DASHStream
 		useDurl bool
 	)
 	if len(nextPB.FallbackDASH) > 0 {
@@ -1583,6 +1599,9 @@ func (a *app) biliStage(c *ui.Context, b *biliApp, bp *biliPlayer, attachFooter 
 			top, height := biliPictureBand(bp.pl.vp, bounds)
 			ui.Box(c.Key("bili-danmaku-band")).Absolute().Top(top).Left(0).Right(0).Height(height).PassThrough().Children(func() {
 				a.danmakuLayer(c, "bili-danmaku-layer", !bp.paused, func(w, h float32, late time.Duration, pt dmPointer) ([]dmFlying, time.Duration) {
+					if bp.seeking && bp.isSeeking() {
+						return nil, seekPollEvery
+					}
 					if overBar || bp.hud.overlayHovered {
 						pt = dmPointer{}
 					}
@@ -1689,6 +1708,7 @@ func (a *app) biliStageStatusOverlay(c *ui.Context, bp *biliPlayer) {
 	if errMsg == "" && bp.detailErr != "" && bp.pl.vp == nil && !bp.loading {
 		errMsg = bp.detailErr
 	}
+	bp.pl.logShown("bilibili", bp.video.BVID, errMsg)
 	if errMsg != "" {
 		ui.Column(c.Key("bili-player-err")).Absolute().Top(0).Left(0).Right(0).Bottom(0).Center().Padding(24).Children(func() {
 			a.biliErrorBanner(c, "player", errMsg, func() {

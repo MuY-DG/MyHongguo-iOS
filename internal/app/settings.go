@@ -10,6 +10,8 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
+	"time"
 
 	"douyin/internal/dy"
 	"github.com/egoist/mygo"
@@ -19,7 +21,7 @@ import (
 // settings are what the app keeps between launches: the choices of the
 // settings dialog, and of the bar under the video that are the same ones
 // (连播, the bullet comments, the definition, the volume). They live beside
-// the login's cookies, and are saved as soon as one changes.
+// the login's cookies.
 type settings struct {
 	AutoNext       bool     `json:"autoNext"`
 	SkipLive       bool     `json:"skipLive,omitempty"`
@@ -45,14 +47,17 @@ type settings struct {
 	HGDirect       *bool    `json:"hgDirect,omitempty"`
 	HGSignerURL    string   `json:"hgSignerURL,omitempty"`
 	HGSignerToken  string   `json:"hgSignerToken,omitempty"`
-	ProxyURL       string   `json:"proxyUrl,omitempty"`     // TikTok's proxy, http(s):// or socks5://; "" finds the system's
-	TikTokRegion   string   `json:"tiktokRegion,omitempty"` // e.g. "US", "JP", "GB"
-	Subtitles      *bool    `json:"subtitles,omitempty"`    // nil or true shows WebVTT subtitles on TikTok
-	SubTranslate   *bool    `json:"subTranslate,omitempty"` // nil or true translates non-Chinese subtitles to Chinese
-	SubtitleSize   float32  `json:"subtitleSize,omitempty"` // 字幕大小, a scale of subSizes; 0 for 标准
-	SeeThrough     float64  `json:"seeThrough,omitempty"`   // the pinned window's and 小窗's 透明度, 0 to maxSeeThrough
-	CloseToTray    bool     `json:"closeToTray,omitempty"`  // 关闭窗口时缩到托盘 rather than quit
-	UIScale        float32  `json:"uiScale,omitempty"`      // 界面大小, one of uiScales; 0 for 100%
+	HGFeedScope    string   `json:"hgFeedScope,omitempty"`    // what 红果刷剧 plays: "" for all, 真人剧 or 漫剧
+	HGFeedEpisodes bool     `json:"hgFeedEpisodes,omitempty"` // 刷剧's wheel and ↑/↓ go to the next episode, not drama
+	ProxyURL       string   `json:"proxyUrl,omitempty"`       // TikTok's proxy, http(s):// or socks5://; "" finds the system's
+	TikTokRegion   string   `json:"tiktokRegion,omitempty"`   // e.g. "US", "JP", "GB"
+	Subtitles      *bool    `json:"subtitles,omitempty"`      // nil or true shows WebVTT subtitles on TikTok
+	SubTranslate   *bool    `json:"subTranslate,omitempty"`   // nil or true translates non-Chinese subtitles to Chinese
+	SubtitleSize   float32  `json:"subtitleSize,omitempty"`   // 字幕大小, a scale of subSizes; 0 for 标准
+	SeeThrough     float64  `json:"seeThrough,omitempty"`     // the pinned window's and 小窗's 透明度, 0 to maxSeeThrough
+	CloseToTray    bool     `json:"closeToTray,omitempty"`    // 关闭窗口时缩到托盘 rather than quit
+	Companion      bool     `json:"companion,omitempty"`      // 客厅伴侣服务: serve paired MyDouyin TVs on the LAN
+	UIScale        float32  `json:"uiScale,omitempty"`        // 界面大小, one of uiScales; 0 for 100%
 
 	// KeyBindings are the shortcuts bound to other keys than their defaults,
 	// by keyAction id, as "speedUp": "Shift+Period"; "" for none.
@@ -101,6 +106,8 @@ func (s settings) equal(other settings) bool {
 		d1 == d2 &&
 		s.HGSignerURL == other.HGSignerURL &&
 		s.HGSignerToken == other.HGSignerToken &&
+		s.HGFeedScope == other.HGFeedScope &&
+		s.HGFeedEpisodes == other.HGFeedEpisodes &&
 		s.ProxyURL == other.ProxyURL &&
 		s.TikTokRegion == other.TikTokRegion &&
 		eqBoolPtr(s.Subtitles, other.Subtitles, true) &&
@@ -108,6 +115,7 @@ func (s settings) equal(other settings) bool {
 		s.SubtitleSize == other.SubtitleSize &&
 		s.SeeThrough == other.SeeThrough &&
 		s.CloseToTray == other.CloseToTray &&
+		s.Companion == other.Companion &&
 		s.UIScale == other.UIScale &&
 		maps.Equal(s.KeyBindings, other.KeyBindings)
 }
@@ -156,6 +164,10 @@ func (a *app) loadSettings(file string) {
 	a.hgDirect = hgDirect
 	a.hgSignerURL = strings.TrimSpace(s.HGSignerURL)
 	a.hgSignerToken = strings.TrimSpace(s.HGSignerToken)
+	if slices.ContainsFunc(hgFeedScopes, func(sc struct{ label, value string }) bool { return sc.value == s.HGFeedScope }) {
+		a.hgFeedScope = s.HGFeedScope
+	}
+	a.hgFeedEpisodes = s.HGFeedEpisodes
 	a.applyThemeSource()
 	a.loudnessNorm = s.LoudnessNorm
 	loudnessNormNow.Store(a.loudnessNorm)
@@ -168,6 +180,7 @@ func (a *app) loadSettings(file string) {
 	a.subSize = s.SubtitleSize
 	a.seeThrough = min(maxSeeThrough, max(0, s.SeeThrough))
 	a.closeToTray = s.CloseToTray
+	a.comp.on = s.Companion // started once the hub's log is open (Run)
 	if slices.Contains(uiScales, s.UIScale) {
 		a.uiScale = s.UIScale
 	}
@@ -226,6 +239,8 @@ func (a *app) current() settings {
 		HGDirect:       &hgDirect,
 		HGSignerURL:    strings.TrimSpace(a.hgSignerURL),
 		HGSignerToken:  strings.TrimSpace(a.hgSignerToken),
+		HGFeedScope:    a.hgFeedScope,
+		HGFeedEpisodes: a.hgFeedEpisodes,
 		ProxyURL:       a.proxyURL,
 		TikTokRegion:   region,
 		Subtitles:      subs,
@@ -233,30 +248,92 @@ func (a *app) current() settings {
 		SubtitleSize:   a.subSize,
 		SeeThrough:     a.seeThrough,
 		CloseToTray:    a.closeToTray,
+		Companion:      a.comp.on,
 		UIScale:        onOff(a.uiScale == 1, 0, a.uiScale),
 		KeyBindings:    a.keyOverrides,
 	}
 }
 
-// saveSettings writes the settings once they changed, as each frame ends.
+type settingsWriter struct {
+	mu      sync.Mutex
+	writeMu sync.Mutex
+	pending *settings
+	timer   *time.Timer
+}
+
+// saveSettings queues the latest changed settings at the end of a frame.
 func (a *app) saveSettings() {
-	s := a.current()
-	if a.settingsFile == "" || s.equal(a.saved) {
+	if a.settingsFile == "" {
 		return
 	}
+	s := a.current()
+	if s.equal(a.saved) {
+		return
+	}
+	s.DanmakuBlock = slices.Clone(s.DanmakuBlock)
+	s.KeyBindings = maps.Clone(s.KeyBindings)
 	a.saved = s
-	b, _ := json.MarshalIndent(s, "", "  ")
-	tmp := a.settingsFile + ".tmp"
-	err := os.MkdirAll(filepath.Dir(a.settingsFile), 0o755)
-	if err == nil {
-		err = os.WriteFile(tmp, b, 0o644)
+	w := &a.settingsSave
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.pending = &s
+	if w.timer == nil {
+		path, win := a.settingsFile, a.win
+		var timer *time.Timer
+		timer = time.AfterFunc(1500*time.Millisecond, func() {
+			if err := w.write(path, timer); err != nil && win != nil {
+				win.Update(func() { a.toast = "设置没存上：" + err.Error() })
+			}
+		})
+		w.timer = timer
 	}
-	if err == nil {
-		err = os.Rename(tmp, a.settingsFile)
+}
+
+func (a *app) flushSettings() error {
+	a.saveSettings()
+	return a.settingsSave.write(a.settingsFile, nil)
+}
+
+func (w *settingsWriter) write(path string, timer *time.Timer) error {
+	w.writeMu.Lock()
+	defer w.writeMu.Unlock()
+	w.mu.Lock()
+	if timer != nil && w.timer != timer || w.pending == nil {
+		w.mu.Unlock()
+		return nil
 	}
+	if w.timer != nil {
+		w.timer.Stop()
+		w.timer = nil
+	}
+	s := w.pending
+	w.pending = nil
+	w.mu.Unlock()
+
+	err := writeSettings(path, s)
 	if err != nil {
-		a.toast = "设置没存上：" + err.Error()
+		w.mu.Lock()
+		if w.pending == nil {
+			w.pending = s
+		}
+		w.mu.Unlock()
 	}
+	return err
+}
+
+func writeSettings(path string, s *settings) error {
+	b, err := json.MarshalIndent(s, "", "  ")
+	if err != nil {
+		return err
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return err
+	}
+	tmp := path + ".tmp"
+	if err := os.WriteFile(tmp, b, 0o644); err != nil {
+		return err
+	}
+	return os.Rename(tmp, path)
 }
 
 // qualityChoices are the settings dialog's definitions, Douyin's pick first.
@@ -501,6 +578,7 @@ func (a *app) settingsBody(c *ui.Context) {
 				ui.Switch(c.Key("closeToTray"), &a.closeToTray).Label("关闭窗口时缩到托盘")
 			})
 		})
+		group("客厅电视", func() { a.companionRows(c, row) })
 		if a.isTikTok() || a.mode == modeYouTube {
 			subOn := !a.subtitlesOff
 			trOn := !a.subTranslateOff
@@ -632,7 +710,11 @@ func (a *app) settingsBody(c *ui.Context) {
 					act := keyActions[id]
 					r := a.keyRec
 					if r == nil || r.id != id {
-						row(act.what, "", func() {
+						desc := ""
+						if id == actBoss {
+							desc = onOff(a.bossErr != "", a.bossErr, "暂停并藏起窗口，再按一次回来；在别的程序里也能按")
+						}
+						row(act.what, desc, func() {
 							b := ui.ButtonBase(c.Key("key-" + act.id)).FocusRing(false).Label("修改" + act.what + "的快捷键")
 							pill(b, a.bound(id).name, onOff(b.Hovered(), pal.accent, pal.hairline))
 							if b.Clicked() {
@@ -653,7 +735,7 @@ func (a *app) settingsBody(c *ui.Context) {
 							a.keyRec = nil
 						}
 						if r.other == actNone {
-							pill(rec, "按下新的快捷键，Esc 取消", pal.accent)
+							pill(rec, "按下新的快捷键，Esc 取消，⌫ 清除", pal.accent)
 							return
 						}
 						rec.Children(func() {
@@ -821,9 +903,25 @@ func (a *app) settingsBody(c *ui.Context) {
 		if v := mygo.App.Version(); v != "" {
 			version = "版本 " + v
 		}
+		// 诊断信息 is what a report needs, beside the version it starts with.
+		diag := func() {
+			row("诊断信息", "反馈问题时附上：版本、系统、显卡、最近的日志和闪退记录", func() {
+				if ui.Button(c.Key("diag-folder"), "打开文件夹").Clicked() {
+					if err := mygo.Shell.OpenPath(logDir()); err != nil {
+						a.toast = "打不开日志文件夹：" + err.Error()
+					}
+				}
+				if ui.Button(c.Key("diag-copy"), "复制").Clicked() {
+					a.copyDiagnostics()
+				}
+			})
+		}
 		u := &a.upd
 		if u.check == nil {
-			group("", func() { row(version, "这个版本不是正式打包的，不能自动更新", nil) })
+			group("", func() {
+				row(version, "这个版本不是正式打包的，不能自动更新", nil)
+				diag()
+			})
 			return
 		}
 		status := ""
@@ -860,6 +958,7 @@ func (a *app) settingsBody(c *ui.Context) {
 				}
 			})
 			row("自动检查更新", "启动时及每 6 小时", func() { ui.Switch(c.Key("autoUpdate"), &u.auto).Label("自动检查更新") })
+			diag()
 		})
 	}
 }

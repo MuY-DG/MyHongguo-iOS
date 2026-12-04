@@ -9,6 +9,8 @@ import (
 	"math"
 	"net/http"
 	"net/url"
+	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -28,6 +30,7 @@ const (
 	ytHoverPrefetchDelay = 180 * time.Millisecond
 	ytPrefetchTTL        = 60 * time.Second
 	ytPrefetchMaxEntries = 4
+	ytCheckpointInterval = 15 * time.Second
 )
 
 type ytPrefetchEntry struct {
@@ -280,6 +283,7 @@ type ytPlayer struct {
 	detail  yt.VideoDetail
 
 	wantHeight int // 0 = auto
+	streamItag int // eligible for an SDR retry if nonzero
 	curHeight  int
 	curFPS     int
 	heights    []int
@@ -330,6 +334,16 @@ type ytPlayer struct {
 	comments    *ytCommentFeed
 	relatedList ui.ListState
 	chapList    ui.ListState
+
+	// Local hub timeline reporting (throttled on per-frame ticks)
+	lastHubWall time.Time
+}
+
+func (yp *ytPlayer) isLive() bool {
+	if yp == nil {
+		return false
+	}
+	return yp.video.IsLive || yp.detail.IsLive || (yp.session != nil && yp.session.IsLive)
 }
 
 func (yp *ytPlayer) stageKey() string {
@@ -360,6 +374,20 @@ func (yp *ytPlayer) duration() time.Duration {
 	return 0
 }
 
+func (yp *ytPlayer) resolveLivePos(pos time.Duration, liveSeeking bool) time.Duration {
+	if yp.seeking {
+		if !liveSeeking {
+			yp.seeking = false
+		} else {
+			return yp.seekTo
+		}
+	}
+	if pos > 0 {
+		return pos
+	}
+	return yp.resume
+}
+
 func (yp *ytPlayer) at() time.Duration {
 	if yp == nil {
 		return 0
@@ -369,17 +397,7 @@ func (yp *ytPlayer) at() time.Duration {
 			if sp, ok := yp.pl.vp.(*streamPlayer); ok {
 				sp.update()
 			}
-			pos := yp.pl.live.Position()
-			if yp.seeking {
-				if !yp.pl.live.Seeking() && (pos-yp.seekTo).Abs() < 2*time.Second {
-					yp.seeking = false
-				} else {
-					return yp.seekTo
-				}
-			}
-			if pos > 0 {
-				return pos
-			}
+			return yp.resolveLivePos(yp.pl.live.Position(), yp.pl.live.Seeking())
 		} else if cp, ok := yp.pl.vp.(hgClockPlayer); ok {
 			if pos := cp.Position(); pos > 0 {
 				return pos
@@ -399,6 +417,7 @@ func (yp *ytPlayer) releasePlayer() {
 	}
 	yp.pl.close()
 	yp.pl = players{}
+	yp.streamItag = 0
 	yp.loading = false
 	yp.seeking = false
 }
@@ -505,8 +524,23 @@ func (a *app) ytStopPlayer() {
 }
 
 // ytCheckpoint puts the video playing, at where it is, on the cross-mode
-// timeline. The stop paths and a pause call it.
+// timeline. The stop paths, pause, seek, and completion call it.
 func (a *app) ytCheckpoint() {
+	y := a.yt
+	if y == nil || y.player == nil {
+		return
+	}
+	yp := y.player
+	pos := yp.at()
+	if yp.finished {
+		if dur := yp.duration(); dur > 0 {
+			pos = dur
+		}
+	}
+	a.ytCheckpointAt(pos, true)
+}
+
+func (a *app) ytCheckpointAt(pos time.Duration, force bool) {
 	y := a.yt
 	if y == nil || y.player == nil {
 		return
@@ -515,15 +549,46 @@ func (a *app) ytCheckpoint() {
 	if yp.video.ID == "" || yp.pl.vp == nil {
 		return
 	}
-	pos := yp.at()
+	now := time.Now()
+	if !force && !yp.lastHubWall.IsZero() && now.Sub(yp.lastHubWall) < ytCheckpointInterval {
+		return
+	}
+	if yp.isLive() {
+		yp.lastHubWall = now
+		a.recordItem(hub.Item{
+			Source: hub.YouTube, ID: yp.video.ID, Title: yp.video.Title,
+			Author: yp.video.Author, Cover: yp.video.Cover,
+			Live: true,
+		})
+		return
+	}
 	if pos <= 0 {
 		return
 	}
+	yp.lastHubWall = now
 	a.recordItem(hub.Item{
 		Source: hub.YouTube, ID: yp.video.ID, Title: yp.video.Title,
 		Author: yp.video.Author, Cover: yp.video.Cover,
 		Duration: yp.duration(), Progress: pos,
 	})
+}
+
+func (a *app) ytUpdatePlayback(yp *ytPlayer, at, dur time.Duration) {
+	if yp == nil || yp.pl.vp == nil || yp.paused {
+		return
+	}
+	yp.lastAt = at
+	yp.resume = at
+	if !yp.isLive() && dur > 0 && !yp.seeking && (at >= dur-500*time.Millisecond || errors.Is(yp.pl.vp.Err(), io.EOF)) {
+		yp.finished = true
+		yp.paused = true
+		yp.lastAt = dur
+		yp.resume = dur
+		yp.pauseMedia()
+		a.ytCheckpointAt(dur, true)
+		return
+	}
+	a.ytCheckpointAt(at, false)
 }
 
 func (a *app) ytTogglePlay() {
@@ -555,6 +620,7 @@ func (a *app) ytSeekRelative(delta time.Duration) {
 		target = dur
 	}
 	yp.jump(target)
+	a.ytCheckpoint()
 }
 
 func (a *app) ytOpenVideo(v yt.Video) {
@@ -595,15 +661,33 @@ func (a *app) ytOpenVideoAt(v yt.Video, resume time.Duration) {
 }
 
 func (a *app) ytLoadWatchAndPlay(yp *ytPlayer, resume time.Duration) {
+	a.ytLoadPlayback(yp, resume, 0)
+}
+
+func (a *app) ytRetrySDR(yp *ytPlayer, rejectedItag int, resume time.Duration, err error) bool {
+	if rejectedItag == 0 || yp.session == nil || !errors.Is(err, media.ErrNoCompatibleDisplayVideo) {
+		return false
+	}
+	a.ytLoadPlayback(yp, resume, rejectedItag)
+	return true
+}
+
+func (a *app) ytLoadPlayback(yp *ytPlayer, resume time.Duration, rejectedItag int) {
 	y := a.yt
 	if y == nil || y.svc == nil || yp == nil || yp.video.ID == "" {
 		return
 	}
+	keepPaused := rejectedItag != 0 && yp.pl.vp != nil && yp.paused
 	yp.releasePlayer()
 	ctx, cancel := context.WithCancel(context.Background())
 	yp.cancel = cancel
 	yp.loading = true
 	yp.status = "正在获取视频信息…"
+	var retrySession *yt.WatchSession
+	if rejectedItag != 0 {
+		retrySession = yp.session
+		yp.status = "当前显示输出不支持此视频轨，正在切换到 SDR…"
+	}
 	yp.loadGen++
 	yp.errMsg = ""
 	yp.signIn = false
@@ -636,14 +720,16 @@ func (a *app) ytLoadWatchAndPlay(yp *ytPlayer, resume time.Duration) {
 	go func() {
 		start := time.Now()
 		var watched, signed time.Duration
-		var ws *yt.WatchSession
+		ws := retrySession
 		var err error
-		if cached, ok := y.prefetch.take(ctx, videoID); ok {
-			ws = cached
-		} else {
-			wctx, wcancel := context.WithTimeout(ctx, ytRequestTimeout)
-			ws, err = svc.Watch(wctx, videoID)
-			wcancel()
+		if ws == nil {
+			if cached, ok := y.prefetch.take(ctx, videoID); ok {
+				ws = cached
+			} else {
+				wctx, wcancel := context.WithTimeout(ctx, ytRequestTimeout)
+				ws, err = svc.Watch(wctx, videoID)
+				wcancel()
+			}
 		}
 		watched = time.Since(start)
 		if err != nil {
@@ -659,7 +745,7 @@ func (a *app) ytLoadWatchAndPlay(yp *ytPlayer, resume time.Duration) {
 
 		// Publish detail, chapters, related videos, and subtitle list immediately while stream prepares.
 		a.post(func() {
-			if a.yt != y || y.player != yp || yp.loadGen != gen {
+			if retrySession != nil || a.yt != y || y.player != yp || yp.loadGen != gen {
 				return
 			}
 			yp.session = ws
@@ -694,7 +780,7 @@ func (a *app) ytLoadWatchAndPlay(yp *ytPlayer, resume time.Duration) {
 			}
 		})
 
-		if ws.DetailPending || ws.AccountPending {
+		if retrySession == nil && (ws.DetailPending || ws.AccountPending) {
 			needPage := ws.DetailPending
 			needAccount := ws.AccountPending
 			chID := ws.Detail.ChannelID
@@ -731,9 +817,10 @@ func (a *app) ytLoadWatchAndPlay(yp *ytPlayer, resume time.Duration) {
 		}
 
 		var (
-			pl     players
-			selH   int
-			selFPS int
+			pl      players
+			selH    int
+			selFPS  int
+			selItag int
 		)
 		if ws.IsLive && ws.HLSManifestURL != "" {
 			opts := media.StreamOptions{
@@ -746,11 +833,24 @@ func (a *app) ytLoadWatchAndPlay(yp *ytPlayer, resume time.Duration) {
 			if ws.ServerABRURL == "" || len(ws.UstreamerConfig) == 0 {
 				err = fmt.Errorf("未获取到 SABR 播放流（可能是受 DRM 保护或受限视频，可点击「浏览器打开」）")
 			} else {
-				vFmt, aFmt := yt.PickFormats(ws.Formats, wantH, preferH264, allowAV1)
+				formats := ws.Formats
+				if rejectedItag != 0 {
+					formats = slices.DeleteFunc(slices.Clone(formats), func(f yt.Format) bool {
+						return f.IsVideo && (f.IsHDR || f.Itag == rejectedItag)
+					})
+				}
+				vFmt, aFmt := yt.PickFormats(formats, wantH, preferH264, ytPickAV1(allowAV1, wantH))
 				if vFmt == nil {
-					err = fmt.Errorf("未找到可硬件解码的视频轨")
+					if rejectedItag != 0 {
+						err = errors.New("当前显示输出没有兼容的 SDR 视频轨")
+					} else {
+						err = errors.New("未找到可硬件解码的视频轨")
+					}
 				} else {
 					selH, selFPS = vFmt.Res(), vFmt.FPS
+					if rejectedItag == 0 {
+						selItag = vFmt.Itag
+					}
 					if a.prepareYTSABR == nil && !a.ytWeb.isWarm(ws.PlayerJSURL) {
 						go ytPreconnectMedia(ctx, svc, ws.ServerABRURL)
 					}
@@ -759,66 +859,15 @@ func (a *app) ytLoadWatchAndPlay(yp *ytPlayer, resume time.Duration) {
 					solvedURL, poToken, err = prepFn(ctx, svc, ws)
 					signed = time.Since(start) - watched
 					if err == nil {
-						var jsMu sync.Mutex
-						curJSURL := ws.PlayerJSURL
-						sabrSrc := &media.SABRSource{
-							VideoID:         ws.VideoID,
-							StreamingURL:    solvedURL,
-							UstreamerConfig: ws.UstreamerConfig,
-							PoToken:         poToken,
-							ClientNameID:    1,
-							ClientVersion:   ws.ClientVersion,
-							Video:           ytFormatToSABR(*vFmt),
-							Duration:        time.Duration(ws.Detail.DurationSec) * time.Second,
-							Live:            ws.IsLive,
-							OnMintPo: func(mctx context.Context) ([]byte, error) {
-								a.ytWeb.a = a
-								return a.ytWeb.MintPoToken(mctx, svc, ws.VideoID)
-							},
-							OnBackoff: func(wait time.Duration) {
-								secs := max(1, int(math.Ceil(wait.Seconds())))
-								a.post(func() {
-									if a.yt != y || y.player != yp || yp.loadGen != gen {
-										return
-									}
-									yp.status = fmt.Sprintf("YouTube 前贴片等待（约 %d 秒）…", secs)
-								})
-							},
-							OnSolveN: func(sctx context.Context, origN string) (string, error) {
-								jsMu.Lock()
-								jsURL := curJSURL
-								jsMu.Unlock()
-								if jsURL == "" {
-									return origN, nil
+						sabrSrc := a.ytSABRSource(svc, ws, vFmt, aFmt, solvedURL, poToken, prepFn, func(wait time.Duration) {
+							secs := max(1, int(math.Ceil(wait.Seconds())))
+							a.post(func() {
+								if a.yt != y || y.player != yp || yp.loadGen != gen {
+									return
 								}
-								a.ytWeb.a = a
-								return a.ytWeb.SolveN(sctx, svc, jsURL, origN)
-							},
-							OnReload: func(rctx context.Context, _ string) (media.SABRReloadResult, error) {
-								nws, rerr := svc.Watch(rctx, ws.VideoID)
-								if rerr != nil {
-									return media.SABRReloadResult{}, rerr
-								}
-								nu, np, perr := prepFn(rctx, svc, nws)
-								if perr != nil {
-									return media.SABRReloadResult{}, perr
-								}
-								if nws.PlayerJSURL != "" {
-									jsMu.Lock()
-									curJSURL = nws.PlayerJSURL
-									jsMu.Unlock()
-								}
-								return media.SABRReloadResult{
-									StreamingURL:    nu,
-									UstreamerConfig: nws.UstreamerConfig,
-									PoToken:         np,
-								}, nil
-							},
-						}
-						if aFmt != nil {
-							at := ytFormatToSABR(*aFmt)
-							sabrSrc.Audio = &at
-						}
+								yp.status = fmt.Sprintf("YouTube 前贴片等待（约 %d 秒）…", secs)
+							})
+						})
 						opts := media.StreamOptions{
 							Headers:  svc.MediaHeaders(),
 							Client:   svc.MediaClient(),
@@ -848,10 +897,13 @@ func (a *app) ytLoadWatchAndPlay(yp *ytPlayer, resume time.Duration) {
 			cancel()
 			if err != nil {
 				pl.close()
-				yp.errMsg = err.Error()
+				if !a.ytRetrySDR(yp, selItag, resume, err) {
+					yp.errMsg = err.Error()
+				}
 				return
 			}
 			yp.pl = pl
+			yp.streamItag = selItag
 			yp.curHeight = selH
 			yp.curFPS = selFPS
 			yp.errMsg = ""
@@ -865,10 +917,76 @@ func (a *app) ytLoadWatchAndPlay(yp *ytPlayer, resume time.Duration) {
 				yp.seekMedia(resume)
 			}
 			volumeNow.Store(a.loudness())
-			yp.paused = false
-			yp.playMedia(a.loudness(), a.muted)
+			yp.paused = keepPaused
+			if keepPaused {
+				yp.applyVolume(a.loudness(), a.muted)
+				yp.pauseMedia()
+			} else {
+				yp.playMedia(a.loudness(), a.muted)
+			}
 		})
 	}()
+}
+
+// ytSABRSource is the SABR stream of ws in the formats picked, solved and
+// with its PO token as prep gives them: what plays it and what saves it
+// (ytDownload) sign, mint and reload alike. onBackoff hears YouTube hold it
+// back for the ad it would have shown.
+func (a *app) ytSABRSource(svc yt.Service, ws *yt.WatchSession, vFmt, aFmt *yt.Format, solvedURL string, poToken []byte,
+	prep func(context.Context, yt.Service, *yt.WatchSession) (string, []byte, error), onBackoff func(time.Duration)) *media.SABRSource {
+	var jsMu sync.Mutex
+	curJSURL := ws.PlayerJSURL
+	src := &media.SABRSource{
+		VideoID:         ws.VideoID,
+		StreamingURL:    solvedURL,
+		UstreamerConfig: ws.UstreamerConfig,
+		PoToken:         poToken,
+		ClientNameID:    1,
+		ClientVersion:   ws.ClientVersion,
+		Video:           ytFormatToSABR(*vFmt),
+		Duration:        time.Duration(ws.Detail.DurationSec) * time.Second,
+		Live:            ws.IsLive,
+		OnMintPo: func(mctx context.Context) ([]byte, error) {
+			a.ytWeb.a = a
+			return a.ytWeb.MintPoToken(mctx, svc, ws.VideoID)
+		},
+		OnBackoff: onBackoff,
+		OnSolveN: func(sctx context.Context, origN string) (string, error) {
+			jsMu.Lock()
+			jsURL := curJSURL
+			jsMu.Unlock()
+			if jsURL == "" {
+				return origN, nil
+			}
+			a.ytWeb.a = a
+			return a.ytWeb.SolveN(sctx, svc, jsURL, origN)
+		},
+		OnReload: func(rctx context.Context, _ string) (media.SABRReloadResult, error) {
+			nws, rerr := svc.Watch(rctx, ws.VideoID)
+			if rerr != nil {
+				return media.SABRReloadResult{}, rerr
+			}
+			nu, np, perr := prep(rctx, svc, nws)
+			if perr != nil {
+				return media.SABRReloadResult{}, perr
+			}
+			if nws.PlayerJSURL != "" {
+				jsMu.Lock()
+				curJSURL = nws.PlayerJSURL
+				jsMu.Unlock()
+			}
+			return media.SABRReloadResult{
+				StreamingURL:    nu,
+				UstreamerConfig: nws.UstreamerConfig,
+				PoToken:         np,
+			}, nil
+		},
+	}
+	if aFmt != nil {
+		at := ytFormatToSABR(*aFmt)
+		src.Audio = &at
+	}
+	return src
 }
 
 func (a *app) openYTStreamNativeImmediate(ctx context.Context, rawURL string, opts media.StreamOptions, _ bool) (players, error) {
@@ -1340,19 +1458,13 @@ func (a *app) ytStage(c *ui.Context, y *ytApp, yp *ytPlayer) {
 		dur := yp.duration()
 		if yp.pl.vp != nil && yp.errMsg == "" {
 			if err := yp.pl.vp.Err(); err != nil && !errors.Is(err, io.EOF) {
-				yp.errMsg = err.Error()
-				yp.releasePlayer()
+				if !a.ytRetrySDR(yp, yp.streamItag, at, err) {
+					yp.errMsg = err.Error()
+					yp.releasePlayer()
+				}
 			}
 		}
-		if yp.pl.vp != nil && !yp.paused {
-			yp.lastAt = at
-			yp.resume = at
-			if dur > 0 && at >= dur-500*time.Millisecond && !yp.seeking {
-				yp.finished = true
-				yp.paused = true
-				yp.pauseMedia()
-			}
-		}
+		a.ytUpdatePlayback(yp, at, dur)
 
 		// Native bilingual / Chinese subtitle overlay above HUD.
 		if !a.clear && !a.subtitlesOff && yp.activeSubIdx >= 0 && len(yp.subCues) > 0 {
@@ -1383,6 +1495,7 @@ func (a *app) ytStage(c *ui.Context, y *ytApp, yp *ytPlayer) {
 		if yp.seekWait.spinning(c, yp.pl.vp != nil && !yp.paused && !yp.finished, at) {
 			seekSpinner(c, "yt-seek-wait")
 		}
+		yp.pl.logShown("youtube", yp.video.ID, yp.errMsg)
 		if yp.loading {
 			ui.Column(c.Key("yt-loading")).Absolute().Top(0).Left(0).Right(0).Bottom(0).Center().Gap(8).
 				Background(ui.RGBA(0, 0, 0, 0.45)).ZIndex(14).Children(func() {
@@ -1471,6 +1584,7 @@ func (a *app) ytControlsBar(c *ui.Context, yp *ytPlayer, at, dur time.Duration, 
 					yp.dragging = false
 					if !ev.Canceled {
 						yp.jump(time.Duration(float64(dur) * float64(f)))
+						a.ytCheckpoint()
 					}
 					return true
 				}
@@ -1534,7 +1648,7 @@ func (a *app) ytControlsBar(c *ui.Context, yp *ytPlayer, at, dur time.Duration, 
 			sp := a.playSpeed()
 			sLbl := "倍速"
 			if math.Abs(sp-1) > 0.01 {
-				sLbl = fmt.Sprintf("%.2gx", sp)
+				sLbl = fmt.Sprintf("%gx", sp)
 			}
 			if ytHudPill(c, "yt-sp-btn", sLbl, yp.speedOpen) {
 				yp.speedOpen = !yp.speedOpen
@@ -1629,7 +1743,7 @@ func (a *app) ytStagePopovers(c *ui.Context, yp *ytPlayer) bool {
 		pop.Children(func() {
 			for _, sp := range speeds {
 				on := math.Abs(a.playSpeed()-sp) < 0.01
-				lbl := fmt.Sprintf("%.2gx", sp)
+				lbl := fmt.Sprintf("%gx", sp)
 				btn := ui.ButtonBase(c.Key("ytsp:" + lbl)).Height(28).PaddingX(10).Radius(6).Center().FocusRing(false).Label(lbl)
 				if on {
 					btn.Background(pal.accent.Alpha(0.25))
@@ -1808,6 +1922,9 @@ func (a *app) ytWatchFoot(c *ui.Context, yp *ytPlayer, winH float32) {
 			if watchQuiet(c, "yt-act-later", iconLater, "稍后观看").Clicked() {
 				a.ytAddToWatchLater(yp)
 			}
+			if watchQuiet(c, "yt-act-download", iconDownload, onOff(a.ytSaving[yp.video.ID], "下载中…", "下载")).Clicked() {
+				a.ytDownload(yp)
+			}
 			if watchQuiet(c, "yt-act-browser", iconGlobe, "浏览器打开").Clicked() {
 				u := "https://www.youtube.com/watch?v=" + yp.video.ID
 				go func() { _ = openExternalBrowser(u) }()
@@ -1954,6 +2071,7 @@ func (a *app) ytDrawerChapters(c *ui.Context, yp *ytPlayer, width float32) {
 				TextColor(onOff(active, pal.accent, pal.faint)).SingleLine()
 		}).Clicked() {
 			yp.jump(time.Duration(ch.StartSec) * time.Second)
+			a.ytCheckpoint()
 		}
 	}).Grow(1).Padding(4, 8, 12, 8)
 }
@@ -2099,6 +2217,13 @@ func formatClock(d time.Duration) string {
 }
 
 // ytSupportsAV1Hardware lets SABR pick AV1, and above 1080p, where the system
-// decodes AV1 in hardware and its player pipeline carries it: M3 and later
-// Macs; never Windows, whose MPEG-TS bridge cannot.
-func ytSupportsAV1Hardware() bool { return media.SupportsAV1Hardware() }
+// decodes AV1 in hardware: M3 and later Macs, and Windows with the AV1 Video
+// Extension and a GPU that decodes it, through the muxed fMP4 bridge.
+func ytSupportsAV1Hardware() bool { return media.SABRSupportsAV1() }
+
+// ytPickAV1 is whether a video picks among AV1 formats too: on Windows only
+// for 2K and 4K, which need it, so that 自动 and 1080p and below stay on the
+// H.264 path Windows has played YouTube on all along.
+func ytPickAV1(allowAV1 bool, wantH int) bool {
+	return allowAV1 && (runtime.GOOS != "windows" || wantH > 1080)
+}

@@ -15,6 +15,7 @@ import (
 
 	"github.com/egoist/mygo/ui"
 
+	"douyin/internal/hg"
 	"douyin/internal/hub"
 	"douyin/internal/media"
 	"douyin/internal/tvbox"
@@ -120,6 +121,7 @@ type tvPlayer struct {
 	liveList     ui.ListState
 
 	cues       []tvbox.SubtitleCue
+	cueIndex   tvbox.SubtitleIndex
 	subIdx     int // -1 off
 	subLoading bool
 	subGen     int
@@ -870,6 +872,7 @@ func (a *app) tvPlayEpisodeCore(tp *tvPlayer, routeIdx, epIdx int, resume time.D
 	tp.wantRoute, tp.wantEp = tp.detail.Routes[routeIdx].Flag, epIdx
 	tp.res, tp.streamIdx = nil, 0
 	tp.cues, tp.subIdx, tp.subLoading = nil, -1, false
+	tp.cueIndex = tvbox.SubtitleIndex{}
 	tp.subGen++
 	tp.errMsg, tp.finished, tp.paused, tp.dragging = "", false, false, false
 	tp.hintDismissed = false
@@ -1000,7 +1003,9 @@ func (a *app) tvOpenStream(tp *tvPlayer, resume time.Duration) {
 		openFn = openStreamPlayers
 	}
 	native := a.win != nil && media.NativeAvailable
-	opts := media.StreamOptions{Headers: tp.headers(), Client: t.svc.MediaClient(), FilterAds: !tp.live && t.state.AdsFiltered()}
+	// SplitAudio: a change of speed would stall a video Media Foundation
+	// plays with its sound (#26).
+	opts := media.StreamOptions{Headers: tp.headers(), Client: t.svc.MediaClient(), FilterAds: !tp.live && t.state.AdsFiltered(), SplitAudio: !tp.live}
 	vod := !tp.live
 	go func() {
 		pl, err := openFn(ctx, url, opts, native, vod)
@@ -1365,6 +1370,7 @@ func (a *app) tvLoadSubtitle(tp *tvPlayer, idx int) {
 	t := a.tv
 	tp.subGen++
 	tp.cues, tp.subLoading = nil, false
+	tp.cueIndex = tvbox.SubtitleIndex{}
 	if t == nil || t.svc == nil || tp.res == nil || idx < 0 || idx >= len(tp.res.Subs) {
 		tp.subIdx = -1
 		return
@@ -1377,6 +1383,7 @@ func (a *app) tvLoadSubtitle(tp *tvPlayer, idx int) {
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), tvRequestTimeout)
 		cues, err := svc.FetchSubtitle(ctx, track, hdrs)
+		index := tvbox.IndexSubtitles(cues)
 		cancel()
 		a.post(func() {
 			if a.tv != t || tp.subGen != gen {
@@ -1387,7 +1394,7 @@ func (a *app) tvLoadSubtitle(tp *tvPlayer, idx int) {
 				a.toast = "字幕加载失败：" + err.Error()
 				return
 			}
-			tp.cues = cues
+			tp.cues, tp.cueIndex = cues, index
 		})
 	}()
 }
@@ -1728,7 +1735,7 @@ func (a *app) tvSubtitleOverlay(c *ui.Context, tp *tvPlayer, at time.Duration, b
 	if tp.subIdx < 0 || len(tp.cues) == 0 || a.clear {
 		return
 	}
-	text := tvbox.ActiveSubtitle(tp.cues, at)
+	text := tp.cueIndex.Active(at)
 	if text == "" {
 		return
 	}
@@ -1806,16 +1813,25 @@ func (a *app) tvStageTop(c *ui.Context, tp *tvPlayer, alpha float32, active bool
 
 func (a *app) tvStageStatus(c *ui.Context, tp *tvPlayer) {
 	errMsg := tp.errMsg
-	needsCodec := false
+	var codecInfo hg.ErrorInfo
 	if errMsg == "" && tp.pl.vp != nil && tp.pl.vp.Err() != nil && !errors.Is(tp.pl.vp.Err(), io.EOF) {
 		errMsg = "播放失败：" + tp.pl.vp.Err().Error()
-		if needsCodec = codecMissing(tp.pl.vp.Err()); needsCodec {
-			errMsg = a.hevcFixMessage("Windows 缺少这个视频的解码器，多半是 HEVC(H.265)。点「一键安装」装上微软官方免费的 HEVC 视频扩展，装好会自动重新播放")
+		if codecInfo = hg.ClassifyError(tp.pl.vp.Err()); codecInfo.CanInstallCodec {
+			msg := "Windows 缺少这个视频的解码器，多半是 HEVC(H.265)。点「一键安装」装上微软官方免费的 HEVC 视频扩展，装好会自动重新播放"
+			if codecInfo.CodecUnlicensed {
+				msg = codecInfo.Message
+			}
+			errMsg = a.hevcFixMessage(msg, codecInfo.Code)
 		}
 	}
 	if errMsg == "" && tp.detailErr != "" {
 		errMsg = tp.detailErr
 	}
+	shown := errMsg
+	if shown != "" && tp.pl.vp != nil && tp.pl.vp.Err() != nil { // the cause, which the HEVC offer's words replace
+		shown = tp.pl.vp.Err().Error()
+	}
+	tp.pl.logShown("tvbox", tp.vod.Title, shown)
 	if errMsg != "" {
 		ui.Column(c.Key("tv-player-err")).Absolute().Top(0).Left(0).Right(0).Bottom(0).Center().Padding(24).Gap(14).
 			Background(ui.RGBA(0, 0, 0, 0.7)).ZIndex(14).Children(func() {
@@ -1860,8 +1876,8 @@ func (a *app) tvStageStatus(c *ui.Context, tp *tvPlayer) {
 						}
 					}
 				}
-				if needsCodec {
-					a.hevcFixButtons(c, "tv", func() { a.tvRetry(tp) })
+				if codecInfo.CanInstallCodec {
+					a.hevcFixButtons(c, "tv", codecInfo, func() { a.tvRetry(tp) })
 				}
 				if tp.streamURL() != "" && tvPrimaryButton(c, "tv-err-ext", a.tvHandoffLabel(), 32) {
 					a.tvHandoff(tp, false)
@@ -2364,6 +2380,10 @@ func (a *app) tvCastMenu(c *ui.Context, tp *tvPlayer) {
 			ui.Text(c, "正在搜索局域网里的电视…").FontSize(12).TextColor(vid.faint).Padding(6, 8)
 		case len(devs) == 0:
 			ui.Text(c, "没有发现可投屏的设备，确认电视和电脑在同一局域网").FontSize(12).TextColor(vid.faint).MaxLines(3).Padding(6, 8)
+		}
+		if srv := a.comp.srv; srv != nil && srv.Online() > 0 && choice(c.Key("tv-handoff"), "发送到客厅 MyDouyin TV", false).Clicked() {
+			tp.castOpen = false
+			a.tvSendToLivingRoom(tp, srv.Handoff)
 		}
 		if tp.cast != nil && choice(c, "断开投屏", false).Clicked() {
 			tp.castOpen = false

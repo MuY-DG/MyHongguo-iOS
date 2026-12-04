@@ -72,6 +72,7 @@ func NewTransport(proxyFn func(*http.Request) (*url.URL, error)) *http.Transport
 			Timeout:   15 * time.Second,
 			KeepAlive: 30 * time.Second,
 		}).DialContext,
+		ForceAttemptHTTP2:     true,
 		ResponseHeaderTimeout: 20 * time.Second,
 		MaxIdleConns:          32,
 		MaxIdleConnsPerHost:   16,
@@ -101,9 +102,28 @@ var sysProxy struct {
 	s  systemProxies
 }
 
+// runtimeSystem is the system proxy a host process reports at run time
+// (Android's ConnectivityManager), which no OS command here can read.
+var runtimeSystem atomic.Pointer[url.URL]
+
+// SetRuntimeSystemProxy sets the system proxy the host reports; "" clears
+// it, falling back to the OS settings. It wins over the OS settings but not
+// over a Resolver's explicit override.
+func SetRuntimeSystemProxy(raw string) error {
+	u, err := Parse(raw)
+	if err != nil {
+		return err
+	}
+	runtimeSystem.Store(u)
+	return nil
+}
+
 // System returns the OS-configured proxy for scheme ("http" or "https"), cached
 // for 5 seconds so system proxy toggles take effect promptly.
 func System(scheme string) *url.URL {
+	if u := runtimeSystem.Load(); u != nil {
+		return u
+	}
 	sysProxy.Lock()
 	defer sysProxy.Unlock()
 	if time.Since(sysProxy.at) > systemProxyTTL {

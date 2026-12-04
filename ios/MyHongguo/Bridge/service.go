@@ -1,7 +1,9 @@
 package main
 
 import (
+	"cmp"
 	"context"
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"os"
@@ -15,29 +17,65 @@ import (
 	"douyin/internal/media"
 )
 
+const (
+	cloudHistoryPageSize = 100
+	cloudHistoryCap      = 2000
+)
+
 type request struct {
-	Action    string
-	Query     string
-	Channel   string
-	Filter    string
-	Cursor    string
-	SeriesID  string
-	EpisodeID string
-	CommentID string
-	UserID    string
-	Content   string
-	Board     string
-	Selected  map[string]string
-	Date      string
-	Quality   string
-	StartMS   int64
+	Action       string
+	Query        string
+	Channel      string
+	Scope        string
+	Filter       string
+	Cursor       string
+	SeriesID     string
+	EpisodeID    string
+	CommentID    string
+	UserID       string
+	Content      string
+	Board        string
+	Selected     map[string]string
+	Date         string
+	Quality      string
+	StartMS      int64
+	AttemptID    string
+	Cookies      map[string]string
+	Add          bool
+	Title        string
+	CoverURL     string
+	EpisodeIndex int
+	EpisodeCount int
+	PositionMS   int64
+	DurationMS   int64
+	BookType     int
+	ContentType  int
+}
+
+type accountClient interface {
+	LoggedIn() bool
+	CurrentAccount() hg.Account
+	Logout() error
+	QRGenerate(ctx context.Context) (hg.QRCode, error)
+	QRPoll(ctx context.Context, attemptID string) (hg.QRPollResult, error)
+	QRComplete(ctx context.Context, attemptID string) (hg.Account, error)
+	QRCancel(attemptID string)
+	CompleteCookieLogin(ctx context.Context, cookies map[string]string) (hg.Account, error)
+	AccountProfile(ctx context.Context) (hg.Account, error)
+	CloudHistory(ctx context.Context, bookType, offset, limit int) (hg.CloudHistoryPage, error)
+	UploadCloudProgress(ctx context.Context, p hg.CloudProgress) error
+	CloudFavorites(ctx context.Context) ([]hg.CloudFavorite, error)
+	SetCloudFavorite(ctx context.Context, seriesID string, add bool) ([]hg.CloudFavorite, error)
+	CloudReservations(ctx context.Context, online bool) ([]hg.CloudReservation, error)
+	CloudReserve(ctx context.Context, seriesID string) error
 }
 
 type service struct {
-	client hg.Service
-	proxy  media.LoopbackProxy
-	nextID atomic.Uint64
-	routes sync.Map
+	client  hg.Service
+	account accountClient
+	proxy   media.LoopbackProxy
+	nextID  atomic.Uint64
+	routes  sync.Map
 }
 
 func newService(directory string) (*service, error) {
@@ -48,7 +86,10 @@ func newService(directory string) (*service, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &service{client: client}, nil
+	return &service{
+		client:  client,
+		account: hg.NewAccountService(client),
+	}, nil
 }
 
 func (s *service) call(ctx context.Context, r request) (any, error) {
@@ -58,12 +99,10 @@ func (s *service) call(ctx context.Context, r request) (any, error) {
 	switch r.Action {
 	case "discover":
 		return s.client.Discover(ctx, r.Channel, r.Cursor)
+	case "feed_discover":
+		return s.feedDiscover(ctx, r.Channel, r.Scope, r.Cursor)
 	case "search":
-		var filters []string
-		if r.Filter != "" {
-			filters = []string{r.Filter}
-		}
-		return s.client.Search(ctx, r.Query, r.Cursor, filters)
+		return s.client.Search(ctx, r.Query, r.Cursor, parseSearchFilter(r.Filter))
 	case "suggest":
 		return s.client.Suggest(ctx, r.Query)
 	case "hot":
@@ -105,9 +144,413 @@ func (s *service) call(ctx context.Context, r request) (any, error) {
 		return s.client.Image(ctx, r.Query)
 	case "reset":
 		return true, s.client.ResetDevice(ctx)
+	case "account_state":
+		acct, err := s.requireAccount()
+		if err != nil {
+			return nil, err
+		}
+		return accountStateDTO{
+			SignedIn: acct.LoggedIn(),
+			Account:  acct.CurrentAccount(),
+		}, nil
+	case "account_profile":
+		acct, err := s.requireAccount()
+		if err != nil {
+			return nil, err
+		}
+		return acct.AccountProfile(ctx)
+	case "account_logout":
+		acct, err := s.requireAccount()
+		if err != nil {
+			return nil, err
+		}
+		return true, acct.Logout()
+	case "qr_generate":
+		acct, err := s.requireAccount()
+		if err != nil {
+			return nil, err
+		}
+		qr, err := acct.QRGenerate(ctx)
+		if err != nil {
+			return nil, err
+		}
+		return qrCodeDTO{
+			AttemptID:   qr.AttemptID,
+			ImageBase64: base64.StdEncoding.EncodeToString(qr.ImageBytes),
+			ExpiresAt:   qr.ExpiresAt.Unix(),
+		}, nil
+	case "qr_poll":
+		acct, err := s.requireAccount()
+		if err != nil {
+			return nil, err
+		}
+		res, err := acct.QRPoll(ctx, r.AttemptID)
+		if err != nil {
+			return nil, err
+		}
+		out := qrPollDTO{Status: qrStatusName(res.Status)}
+		if len(res.ImageBytes) > 0 {
+			out.ImageBase64 = base64.StdEncoding.EncodeToString(res.ImageBytes)
+		}
+		return out, nil
+	case "qr_complete":
+		acct, err := s.requireAccount()
+		if err != nil {
+			return nil, err
+		}
+		return acct.QRComplete(ctx, r.AttemptID)
+	case "qr_cancel":
+		acct, err := s.requireAccount()
+		if err != nil {
+			return nil, err
+		}
+		acct.QRCancel(r.AttemptID)
+		return true, nil
+	case "web_login_complete":
+		acct, err := s.requireAccount()
+		if err != nil {
+			return nil, err
+		}
+		return acct.CompleteCookieLogin(ctx, r.Cookies)
+	case "cloud_history":
+		acct, err := s.requireAccount()
+		if err != nil {
+			return nil, err
+		}
+		items, err := readCloudHistory(ctx, acct)
+		if err != nil {
+			return nil, err
+		}
+		out := make([]cloudProgressDTO, 0, len(items))
+		for _, item := range items {
+			out = append(out, mapCloudProgressDTO(item))
+		}
+		return out, nil
+	case "cloud_upload_progress":
+		acct, err := s.requireAccount()
+		if err != nil {
+			return nil, err
+		}
+		p := hg.CloudProgress{
+			Series: hg.Series{
+				ID:           r.SeriesID,
+				Title:        r.Title,
+				CoverURL:     r.CoverURL,
+				EpisodeCount: r.EpisodeCount,
+				ContentType:  r.ContentType,
+			},
+			EpisodeID:    r.EpisodeID,
+			EpisodeIndex: r.EpisodeIndex,
+			Position:     time.Duration(r.PositionMS) * time.Millisecond,
+			Duration:     time.Duration(r.DurationMS) * time.Millisecond,
+			UpdatedAt:    time.Now(),
+			EpisodeCount: r.EpisodeCount,
+			BookType:     cmp.Or(r.BookType, hg.BookTypeForContent(r.ContentType)),
+		}
+		return true, acct.UploadCloudProgress(ctx, p)
+	case "cloud_favorites":
+		acct, err := s.requireAccount()
+		if err != nil {
+			return nil, err
+		}
+		favs, err := acct.CloudFavorites(ctx)
+		if err != nil {
+			return nil, err
+		}
+		return mapCloudFavoriteDTOs(favs), nil
+	case "cloud_set_favorite":
+		acct, err := s.requireAccount()
+		if err != nil {
+			return nil, err
+		}
+		favs, err := acct.SetCloudFavorite(ctx, r.SeriesID, r.Add)
+		if err != nil {
+			return nil, err
+		}
+		return mapCloudFavoriteDTOs(favs), nil
+	case "cloud_reservations":
+		acct, err := s.requireAccount()
+		if err != nil {
+			return nil, err
+		}
+		upcoming, err := acct.CloudReservations(ctx, false)
+		if err != nil {
+			return nil, err
+		}
+		online, err := acct.CloudReservations(ctx, true)
+		if err != nil {
+			return nil, err
+		}
+		return cloudReservationsDTO{
+			Upcoming: mapCloudReservationDTOs(upcoming),
+			Online:   mapCloudReservationDTOs(online),
+		}, nil
+	case "cloud_reserve":
+		acct, err := s.requireAccount()
+		if err != nil {
+			return nil, err
+		}
+		return true, acct.CloudReserve(ctx, r.SeriesID)
 	default:
 		return nil, errors.New("未知的 MyHongguo 操作")
 	}
+}
+
+func (s *service) requireAccount() (accountClient, error) {
+	if s.account == nil {
+		return nil, hg.ErrNoProfileDir
+	}
+	return s.account, nil
+}
+
+func parseSearchFilter(raw string) hg.SearchFilter {
+	switch strings.TrimSpace(raw) {
+	case "", "全部":
+		return hg.SearchAll
+	case string(hg.SearchShortPlay), "真人剧", "短剧":
+		return hg.SearchShortPlay
+	case string(hg.SearchComic), "漫剧":
+		return hg.SearchComic
+	case string(hg.SearchAIComic), "AI剧":
+		return hg.SearchAIComic
+	case string(hg.SearchFilm), "影视剧":
+		return hg.SearchFilm
+	default:
+		return hg.SearchFilter(strings.TrimSpace(raw))
+	}
+}
+
+func (s *service) feedDiscover(ctx context.Context, channel, scope, cursor string) (hg.Page[hg.Series], error) {
+	page, err := s.client.Discover(ctx, channel, cursor)
+	if err != nil {
+		return hg.Page[hg.Series]{}, err
+	}
+	if len(page.Items) == 0 {
+		return page, nil
+	}
+	ids := make([]string, 0, len(page.Items))
+	for _, item := range page.Items {
+		if item.ID != "" {
+			ids = append(ids, item.ID)
+		}
+	}
+	hydrated := map[string]hg.Series{}
+	if len(ids) > 0 {
+		batchCtx, cancel := context.WithTimeout(ctx, 6*time.Second)
+		details, batchErr := s.client.GetSeriesBatch(batchCtx, ids)
+		cancel()
+		if batchErr == nil {
+			for _, detail := range details {
+				if detail.ID != "" {
+					hydrated[detail.ID] = detail
+				}
+			}
+		}
+	}
+	out := make([]hg.Series, 0, len(page.Items))
+	for _, item := range page.Items {
+		if item.ID == "" {
+			continue
+		}
+		merged := item
+		if detail, ok := hydrated[item.ID]; ok {
+			merged = mergeFeedSeries(item, detail)
+		}
+		if merged.IsUpcoming() {
+			continue
+		}
+		if !matchesFeedScope(merged.ContentType, scope) {
+			continue
+		}
+		out = append(out, merged)
+	}
+	page.Items = out
+	return page, nil
+}
+
+func mergeFeedSeries(summary, detail hg.Series) hg.Series {
+	merged := detail
+	if merged.ID == "" {
+		merged.ID = summary.ID
+	}
+	if merged.Title == "" {
+		merged.Title = summary.Title
+	}
+	if merged.CoverURL == "" {
+		merged.CoverURL = summary.CoverURL
+	}
+	if merged.Abstract == "" {
+		merged.Abstract = summary.Abstract
+	}
+	if merged.Category == "" {
+		merged.Category = summary.Category
+	}
+	if merged.EpisodeCount == 0 {
+		merged.EpisodeCount = summary.EpisodeCount
+	}
+	return merged
+}
+
+func matchesFeedScope(contentType int, scope string) bool {
+	switch strings.TrimSpace(scope) {
+	case "漫剧":
+		return contentType == 0 || contentType == hg.ContentTypeMotionComic
+	case "真人剧", "短剧":
+		return contentType != hg.ContentTypeMotionComic && contentType != hg.ContentTypePUGC
+	default:
+		return true
+	}
+}
+
+type accountStateDTO struct {
+	SignedIn bool       `json:"SignedIn"`
+	Account  hg.Account `json:"Account"`
+}
+
+type qrCodeDTO struct {
+	AttemptID   string `json:"AttemptID"`
+	ImageBase64 string `json:"ImageBase64"`
+	ExpiresAt   int64  `json:"ExpiresAt"`
+}
+
+type qrPollDTO struct {
+	Status      string `json:"Status"`
+	ImageBase64 string `json:"ImageBase64,omitempty"`
+}
+
+func qrStatusName(status hg.QRStatus) string {
+	switch status {
+	case hg.QRWaiting:
+		return "waiting"
+	case hg.QRScanned:
+		return "scanned"
+	case hg.QRRefreshed:
+		return "refreshed"
+	case hg.QRExpired:
+		return "expired"
+	case hg.QRCancelled:
+		return "cancelled"
+	case hg.QRConfirmed:
+		return "confirmed"
+	default:
+		return "waiting"
+	}
+}
+
+type cloudProgressDTO struct {
+	Series       hg.Series `json:"Series"`
+	EpisodeID    string    `json:"EpisodeID"`
+	EpisodeIndex int       `json:"EpisodeIndex"`
+	PositionMS   int64     `json:"PositionMS"`
+	DurationMS   int64     `json:"DurationMS"`
+	UpdatedAt    int64     `json:"UpdatedAt"`
+	EpisodeCount int       `json:"EpisodeCount"`
+	BookType     int       `json:"BookType"`
+}
+
+type cloudFavoriteDTO struct {
+	Series      hg.Series `json:"Series"`
+	CollectedAt int64     `json:"CollectedAt"`
+}
+
+type cloudReservationDTO struct {
+	Series      hg.Series `json:"Series"`
+	Online      bool      `json:"Online"`
+	Playable    bool      `json:"Playable"`
+	PublishAt   int64     `json:"PublishAt"`
+	PublishText string    `json:"PublishText"`
+}
+
+type cloudReservationsDTO struct {
+	Upcoming []cloudReservationDTO `json:"Upcoming"`
+	Online   []cloudReservationDTO `json:"Online"`
+}
+
+func mapCloudProgressDTO(p hg.CloudProgress) cloudProgressDTO {
+	var updated int64
+	if !p.UpdatedAt.IsZero() {
+		updated = p.UpdatedAt.Unix()
+	}
+	return cloudProgressDTO{
+		Series:       p.Series,
+		EpisodeID:    p.EpisodeID,
+		EpisodeIndex: p.EpisodeIndex,
+		PositionMS:   p.Position.Milliseconds(),
+		DurationMS:   p.Duration.Milliseconds(),
+		UpdatedAt:    updated,
+		EpisodeCount: p.EpisodeCount,
+		BookType:     p.BookType,
+	}
+}
+
+func mapCloudFavoriteDTOs(items []hg.CloudFavorite) []cloudFavoriteDTO {
+	out := make([]cloudFavoriteDTO, 0, len(items))
+	for _, f := range items {
+		var collected int64
+		if !f.CollectedAt.IsZero() {
+			collected = f.CollectedAt.Unix()
+		}
+		out = append(out, cloudFavoriteDTO{
+			Series:      f.Series,
+			CollectedAt: collected,
+		})
+	}
+	return out
+}
+
+func mapCloudReservationDTOs(items []hg.CloudReservation) []cloudReservationDTO {
+	out := make([]cloudReservationDTO, 0, len(items))
+	for _, r := range items {
+		var publish int64
+		if !r.PublishAt.IsZero() {
+			publish = r.PublishAt.Unix()
+		}
+		out = append(out, cloudReservationDTO{
+			Series:      r.Series,
+			Online:      r.Online,
+			Playable:    r.Playable,
+			PublishAt:   publish,
+			PublishText: r.PublishText,
+		})
+	}
+	return out
+}
+
+// readCloudHistory mirrors upstream hgReadCloudHistory: pages through series
+// history then single videos, keeping the newest entry per series.
+func readCloudHistory(ctx context.Context, acct accountClient) ([]hg.CloudProgress, error) {
+	var out []hg.CloudProgress
+	at := map[string]int{}
+	for _, bookType := range []int{hg.BookTypeSeries, hg.BookTypeSingle} {
+		read := 0
+		for offset := 0; read < cloudHistoryCap; {
+			page, err := acct.CloudHistory(ctx, bookType, offset, cloudHistoryPageSize)
+			if err != nil {
+				if bookType == hg.BookTypeSeries && read == 0 {
+					return nil, err
+				}
+				break
+			}
+			read += len(page.Items)
+			for _, p := range page.Items {
+				if p.Series.ID == "" {
+					continue
+				}
+				if i, ok := at[p.Series.ID]; !ok {
+					at[p.Series.ID] = len(out)
+					out = append(out, p)
+				} else if p.UpdatedAt.After(out[i].UpdatedAt) {
+					out[i] = p
+				}
+			}
+			if !page.HasMore || page.NextOffset <= offset {
+				break
+			}
+			offset = page.NextOffset
+		}
+	}
+	slices.SortStableFunc(out, func(x, y hg.CloudProgress) int { return y.UpdatedAt.Compare(x.UpdatedAt) })
+	return out, nil
 }
 
 type mediaLease struct {

@@ -917,6 +917,44 @@ func TestDASHRejectsBadDecryptKey(t *testing.T) {
 	}
 }
 
+func TestDASHCENCLevelDiagnostic(t *testing.T) {
+	key := []byte("0123456789abcdef")
+	for _, tc := range []struct {
+		level byte
+		want  string
+	}{{120, "general_level_idc=120->120 rewrite=false"}, {186, "general_level_idc=186->153 rewrite=true"}} {
+		t.Run(tc.want, func(t *testing.T) {
+			diag := captureVideoDiag(t)
+			sps := append([]byte{0x42, 1}, bytes.Repeat([]byte{1}, 12)...)
+			sps = append(sps, tc.level)
+			entry := func(typ string, tail []byte) []byte {
+				b := synthHVC1Entry(typ, tail)
+				b[bytes.Index(b, []byte("hvcC"))+4+12] = tc.level
+				return b
+			}
+			video := buildCENCDASHFile(t, key, 1, 16000, entry, "hvc1", "encv", 0, 6, [][]synthSample{
+				{{dur: 16000, data: makeAVCCSample(sps)}},
+			})
+			cdn := newDASHTestCDN(t, map[string][]byte{"/v.m4s": video.enc})
+			src := &DASHSource{Video: DASHTrack{URLs: []string{cdn.URL + "/v.m4s"}, DecryptKey: key}, ForceMuxedFMP4: true}
+			u, release, err := localProxy.registerOptions(t.Context(), "", StreamOptions{Client: cdn.Client(), DASH: src}, true)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer release()
+			code, body := httpGetRange(t, strings.TrimSuffix(u, "stream.m3u8")+"seg_0.m4s", "")
+			sps[len(sps)-1] = min(tc.level, 153)
+			if code != http.StatusOK || !bytes.Contains(body, makeAVCCSample(sps)) {
+				t.Fatalf("muxed segment missing in-band SPS at level %d (HTTP %d)", sps[len(sps)-1], code)
+			}
+			localProxy.routeOf(u).logMFPlaybackFailure("fixture")
+			if !strings.Contains(diag.String(), tc.want) {
+				t.Fatalf("failure diagnostic = %q", diag.String())
+			}
+		})
+	}
+}
+
 func TestDASHDecryptsCENCTracks(t *testing.T) {
 	key := []byte("0123456789abcdef")
 	video, audio := buildHongguoLikeDASH(t, key)
@@ -1278,7 +1316,7 @@ func TestBuildDASHMuxedInitRenamesHEV1ToHVC1WithoutMutatingInput(t *testing.T) {
 		t.Fatalf("ParseInitTrack(audio): %v", err)
 	}
 
-	initMP4, err := buildDASHMuxedInit(vInit, vMeta, aInit, aMeta, 0, 0)
+	initMP4, err := buildDASHMuxedInit(vInit, vMeta, aInit, aMeta, 0, 0, 0)
 	if err != nil {
 		t.Fatalf("buildDASHMuxedInit: %v", err)
 	}

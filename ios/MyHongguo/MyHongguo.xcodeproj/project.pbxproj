@@ -6,6 +6,7 @@
 	objects = {
 
 /* Begin PBXBuildFile section */
+		40000000000000000000003F /* AccountViews.swift */ = {isa = PBXBuildFile; fileRef = 40000000000000000000001F /* AccountViews.swift */; };
 		400000000000000000000040 /* BrowseViews.swift */ = {isa = PBXBuildFile; fileRef = 400000000000000000000020 /* BrowseViews.swift */; };
 		400000000000000000000041 /* Components.swift */ = {isa = PBXBuildFile; fileRef = 400000000000000000000021 /* Components.swift */; };
 		400000000000000000000042 /* DetailViews.swift */ = {isa = PBXBuildFile; fileRef = 400000000000000000000022 /* DetailViews.swift */; };
@@ -18,6 +19,7 @@
 /* End PBXBuildFile section */
 
 /* Begin PBXFileReference section */
+		40000000000000000000001F /* AccountViews.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AccountViews.swift; sourceTree = "<group>"; };
 		400000000000000000000020 /* BrowseViews.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BrowseViews.swift; sourceTree = "<group>"; };
 		400000000000000000000021 /* Components.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Components.swift; sourceTree = "<group>"; };
 		400000000000000000000022 /* DetailViews.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DetailViews.swift; sourceTree = "<group>"; };
@@ -42,6 +44,7 @@
 		400000000000000000000002 /* MyHongguo */ = {
 			isa = PBXGroup;
 			children = (
+				40000000000000000000001F /* AccountViews.swift */,
 				400000000000000000000020 /* BrowseViews.swift */,
 				400000000000000000000021 /* Components.swift */,
 				400000000000000000000022 /* DetailViews.swift */,
@@ -101,6 +104,7 @@
 			isa = PBXSourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
+				40000000000000000000003F /* AccountViews.swift */,
 				400000000000000000000040 /* BrowseViews.swift */,
 				400000000000000000000041 /* Components.swift */,
 				400000000000000000000042 /* DetailViews.swift */,
@@ -178,12 +182,12 @@
 			buildSettings = {
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 13;
+				CURRENT_PROJECT_VERSION = 14;
 				ENABLE_USER_SCRIPT_SANDBOXING = NO;
 				GENERATE_INFOPLIST_FILE = NO;
 				INFOPLIST_FILE = MyHongguo/Info.plist;
 				LIBRARY_SEARCH_PATHS = ("$(inherited)", "$(DERIVED_FILE_DIR)/HongguoBridge");
-				MARKETING_VERSION = 0.2.67;
+				MARKETING_VERSION = 0.2.79;
 				OTHER_LDFLAGS = ("$(inherited)", "-lHongguoBridge", "-lresolv", "-framework", CoreFoundation, "-framework", Security);
 				PRODUCT_BUNDLE_IDENTIFIER = dev.margbug.myhongguo;
 				PRODUCT_NAME = "$(TARGET_NAME)";
@@ -201,12 +205,12 @@
 			buildSettings = {
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 13;
+				CURRENT_PROJECT_VERSION = 14;
 				ENABLE_USER_SCRIPT_SANDBOXING = NO;
 				GENERATE_INFOPLIST_FILE = NO;
 				INFOPLIST_FILE = MyHongguo/Info.plist;
 				LIBRARY_SEARCH_PATHS = ("$(inherited)", "$(DERIVED_FILE_DIR)/HongguoBridge");
-				MARKETING_VERSION = 0.2.67;
+				MARKETING_VERSION = 0.2.79;
 				OTHER_LDFLAGS = ("$(inherited)", "-lHongguoBridge", "-lresolv", "-framework", CoreFoundation, "-framework", Security);
 				PRODUCT_BUNDLE_IDENTIFIER = dev.margbug.myhongguo;
 				PRODUCT_NAME = "$(TARGET_NAME)";

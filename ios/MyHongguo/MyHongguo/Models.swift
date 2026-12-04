@@ -418,7 +418,13 @@ final class WatchLibrary: ObservableObject {
 
     private let defaults: UserDefaults
     private let key = "watchLibrary"
-    @Published private var entries: [String: Entry]
+    private let hiddenCloudHistoryKey = "watchLibrary.hiddenCloudHistory"
+    private var entries: [String: Entry]
+    private var hiddenCloudHistory: [String: Int64]
+
+    @Published private(set) var favorites: [Entry] = []
+    @Published private(set) var recent: [Entry] = []
+    @Published private(set) var reservations: [CloudReservationItem] = []
 
     @Published private(set) var signedIn = false
     @Published private(set) var account: HongguoAccount?
@@ -445,6 +451,9 @@ final class WatchLibrary: ObservableObject {
         self.defaults = defaults
         entries = defaults.data(forKey: key)
             .flatMap { try? JSONDecoder().decode([String: Entry].self, from: $0) } ?? [:]
+        hiddenCloudHistory = defaults.data(forKey: hiddenCloudHistoryKey)
+            .flatMap { try? JSONDecoder().decode([String: Int64].self, from: $0) } ?? [:]
+        rebuildMergedLists()
     }
 
     var cloudSummary: String {
@@ -455,29 +464,23 @@ final class WatchLibrary: ObservableObject {
         return "云端追剧 \(cloudFavorites.count) · 观看记录 \(cloudHistory.count) · 预约 \(resvCount)"
     }
 
-    var reservations: [CloudReservationItem] {
-        let upcoming = cloudUpcomingReservations.sorted {
-            ($0.publishDate ?? .distantFuture) < ($1.publishDate ?? .distantFuture)
-        }
-        return upcoming + cloudOnlineReservations
-    }
-
-    var favorites: [Entry] {
-        var merged: [Entry] = []
-        var indexByID: [String: Int] = [:]
+    private func rebuildMergedLists() {
+        // Favorites
+        var mergedFavs: [Entry] = []
+        var favIdx: [String: Int] = [:]
         for local in entries.values where local.favorite {
             var item = mergedProgress(for: local.series) ?? local
             item.favorite = true
-            indexByID[local.series.id] = merged.count
-            merged.append(item)
+            favIdx[local.series.id] = mergedFavs.count
+            mergedFavs.append(item)
         }
         if signedIn {
             for fav in cloudFavorites {
-                if let idx = indexByID[fav.series.id] {
-                    merged[idx].inCloud = true
-                    merged[idx].series = fillSeries(merged[idx].series, from: fav.series)
-                    if fav.collectedDate > (merged[idx].watchedAt ?? .distantPast) {
-                        merged[idx].watchedAt = fav.collectedDate
+                if let idx = favIdx[fav.series.id] {
+                    mergedFavs[idx].inCloud = true
+                    mergedFavs[idx].series = fillSeries(mergedFavs[idx].series, from: fav.series)
+                    if fav.collectedDate > (mergedFavs[idx].watchedAt ?? .distantPast) {
+                        mergedFavs[idx].watchedAt = fav.collectedDate
                     }
                 } else {
                     var item = mergedProgress(for: fav.series) ?? Entry(series: fav.series)
@@ -487,33 +490,35 @@ final class WatchLibrary: ObservableObject {
                     if fav.collectedDate > (item.watchedAt ?? .distantPast) {
                         item.watchedAt = fav.collectedDate
                     }
-                    indexByID[fav.series.id] = merged.count
-                    merged.append(item)
+                    favIdx[fav.series.id] = mergedFavs.count
+                    mergedFavs.append(item)
                 }
             }
         }
-        return merged.sorted {
+        favorites = mergedFavs.sorted {
             let lhs = $0.watchedAt ?? .distantPast
             let rhs = $1.watchedAt ?? .distantPast
             if lhs != rhs { return lhs > rhs }
             return $0.series.title < $1.series.title
         }
-    }
 
-    var recent: [Entry] {
-        var merged: [Entry] = []
-        var indexByID: [String: Int] = [:]
+        // Recent history
+        var mergedRecent: [Entry] = []
+        var recentIdx: [String: Int] = [:]
         for local in entries.values where local.watchedAt != nil {
             var item = mergedProgress(for: local.series) ?? local
             item.favorite = local.favorite || (signedIn && cloudFavoriteIDs.contains(local.series.id))
-            indexByID[local.series.id] = merged.count
-            merged.append(item)
+            recentIdx[local.series.id] = mergedRecent.count
+            mergedRecent.append(item)
         }
         if signedIn {
             for item in cloudHistory {
-                if let idx = indexByID[item.series.id] {
-                    merged[idx].inCloud = true
-                    merged[idx].series = fillSeries(merged[idx].series, from: item.series)
+                if let hiddenAt = hiddenCloudHistory[item.series.id], item.updatedAt <= hiddenAt {
+                    continue
+                }
+                if let idx = recentIdx[item.series.id] {
+                    mergedRecent[idx].inCloud = true
+                    mergedRecent[idx].series = fillSeries(mergedRecent[idx].series, from: item.series)
                 } else {
                     var entry = Entry(
                         series: item.series,
@@ -527,12 +532,18 @@ final class WatchLibrary: ObservableObject {
                     if entry.series.episodeCount == 0 && item.episodeCount > 0 {
                         entry.series.episodeCount = item.episodeCount
                     }
-                    indexByID[item.series.id] = merged.count
-                    merged.append(entry)
+                    recentIdx[item.series.id] = mergedRecent.count
+                    mergedRecent.append(entry)
                 }
             }
         }
-        return merged.sorted { ($0.watchedAt ?? .distantPast) > ($1.watchedAt ?? .distantPast) }
+        recent = mergedRecent.sorted { ($0.watchedAt ?? .distantPast) > ($1.watchedAt ?? .distantPast) }
+
+        // Reservations
+        let upcoming = cloudUpcomingReservations.sorted {
+            ($0.publishDate ?? .distantFuture) < ($1.publishDate ?? .distantFuture)
+        }
+        reservations = upcoming + cloudOnlineReservations
     }
 
     func hasWatched(_ seriesID: String) -> Bool {
@@ -639,6 +650,7 @@ final class WatchLibrary: ObservableObject {
             errors.append(err.localizedDescription)
         }
         self.cloudError = errors.first
+        rebuildMergedLists()
     }
 
     func logout() async -> String? {
@@ -662,6 +674,7 @@ final class WatchLibrary: ObservableObject {
         cloudSyncing = false
         cloudError = nil
         reservingIDs = []
+        rebuildMergedLists()
 
         do {
             let _: Bool = try await HongguoAPI.call(Request(action: "account_logout"))
@@ -684,7 +697,10 @@ final class WatchLibrary: ObservableObject {
         }
         save()
 
-        guard signedIn, !series.id.isEmpty else { return }
+        guard signedIn, !series.id.isEmpty else {
+            rebuildMergedLists()
+            return
+        }
         let gen = sessionGeneration
         let previousFavs = cloudFavorites
         if !nextFavorite {
@@ -693,6 +709,7 @@ final class WatchLibrary: ObservableObject {
         } else {
             cloudFavoriteIDs.insert(series.id)
         }
+        rebuildMergedLists()
         Task {
             do {
                 let updated: [CloudFavoriteItem] = try await HongguoAPI.items(
@@ -702,11 +719,13 @@ final class WatchLibrary: ObservableObject {
                 cloudFavorites = updated
                 cloudFavoriteIDs = Set(updated.map(\.series.id))
                 cloudError = nil
+                rebuildMergedLists()
             } catch {
                 guard sessionGeneration == gen else { return }
                 cloudFavorites = previousFavs
                 cloudFavoriteIDs = Set(previousFavs.map(\.series.id))
                 cloudError = error.localizedDescription
+                rebuildMergedLists()
             }
         }
     }
@@ -714,6 +733,8 @@ final class WatchLibrary: ObservableObject {
     func record(_ series: Series, _ episode: Episode, seconds: Double, duration: Double = 0, force: Bool = false) {
         guard seconds.isFinite && seconds >= 0 else { return }
         let now = Date()
+        let previousHead = recent.first
+        let sameHeadAndEpisode = previousHead?.series.id == series.id && previousHead?.episodeIndex == episode.index
         var entry = entries[series.id] ?? Entry(series: series)
         entry.series = series
         entry.episodeID = episode.id
@@ -721,6 +742,9 @@ final class WatchLibrary: ObservableObject {
         entry.positions[episode.id] = seconds
         entry.watchedAt = now
         entries[series.id] = entry
+        if hiddenCloudHistory.removeValue(forKey: series.id) != nil {
+            saveHiddenCloudHistory()
+        }
         for old in entries.values
             .compactMap({ e in e.watchedAt.map { (e, $0) } })
             .sorted(by: { $0.1 > $1.1 })
@@ -730,6 +754,9 @@ final class WatchLibrary: ObservableObject {
             entries.removeValue(forKey: old.id)
         }
         save()
+        if !sameHeadAndEpisode || force {
+            rebuildMergedLists()
+        }
 
         guard signedIn, !series.id.isEmpty, episode.index > 0 else { return }
         let moved = lastUploadEp != episode.id || abs(seconds - lastUploadPos) >= Self.cloudUploadMinDelta
@@ -768,17 +795,78 @@ final class WatchLibrary: ObservableObject {
     }
 
     func removeHistory(_ series: Series) {
-        guard var entry = entries[series.id] else { return }
-        if entry.favorite {
-            entry.watchedAt = nil
-            entry.episodeID = nil
-            entry.episodeIndex = nil
-            entry.positions = [:]
-            entries[series.id] = entry
-        } else {
-            entries.removeValue(forKey: series.id)
+        removeHistories([series.id])
+    }
+
+    func removeHistories(_ seriesIDs: Set<String>) {
+        guard !seriesIDs.isEmpty else { return }
+        var changedHidden = false
+        for id in seriesIDs {
+            if var entry = entries[id] {
+                if entry.favorite {
+                    entry.watchedAt = nil
+                    entry.episodeID = nil
+                    entry.episodeIndex = nil
+                    entry.positions = [:]
+                    entries[id] = entry
+                } else {
+                    entries.removeValue(forKey: id)
+                }
+            }
+            if let cloud = cloudHistoryBySeries[id] {
+                hiddenCloudHistory[id] = max(cloud.updatedAt, Int64(Date().timeIntervalSince1970))
+                changedHidden = true
+            }
         }
         save()
+        if changedHidden { saveHiddenCloudHistory() }
+        rebuildMergedLists()
+    }
+
+    func removeFavorites(_ seriesIDs: Set<String>) {
+        guard !seriesIDs.isEmpty else { return }
+        for id in seriesIDs {
+            if var entry = entries[id] {
+                entry.favorite = false
+                if entry.watchedAt == nil {
+                    entries.removeValue(forKey: id)
+                } else {
+                    entries[id] = entry
+                }
+            }
+        }
+        save()
+        guard signedIn else {
+            rebuildMergedLists()
+            return
+        }
+        let gen = sessionGeneration
+        let idsToSync = seriesIDs.filter { cloudFavoriteIDs.contains($0) }
+        cloudFavorites.removeAll { seriesIDs.contains($0.series.id) }
+        cloudFavoriteIDs.subtract(seriesIDs)
+        rebuildMergedLists()
+        guard !idsToSync.isEmpty else { return }
+        Task {
+            var latest: [CloudFavoriteItem]?
+            for id in idsToSync {
+                guard sessionGeneration == gen else { return }
+                if let updated: [CloudFavoriteItem] = try? await HongguoAPI.items(
+                    Request(action: "cloud_set_favorite", seriesID: id, add: false)
+                ) {
+                    latest = updated
+                }
+            }
+            guard sessionGeneration == gen, let latest else { return }
+            cloudFavorites = latest
+            cloudFavoriteIDs = Set(latest.map(\.series.id))
+            rebuildMergedLists()
+        }
+    }
+
+    private func saveHiddenCloudHistory() {
+        if let data = try? JSONEncoder().encode(hiddenCloudHistory) {
+            defaults.set(data, forKey: hiddenCloudHistoryKey)
+        }
     }
 
     private func mergedProgress(for series: Series) -> Entry? {
@@ -869,6 +957,7 @@ final class WatchLibrary: ObservableObject {
                 cloudHistoryBySeries[item.series.id] = updated
                 cloudHistory.removeAll { $0.series.id == item.series.id }
                 cloudHistory.insert(updated, at: 0)
+                rebuildMergedLists()
             }
             if !pendingUploads.isEmpty {
                 let next = pendingUploads.removeFirst()

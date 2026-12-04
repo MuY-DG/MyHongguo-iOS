@@ -67,7 +67,7 @@ struct MyHongguoApp: App {
                     .tabItem { Label("剧场", systemImage: "safari") }.tag(Tab.browse)
                 NavigationStack { RankingsView().modifier(Destinations(openPlayer: play)) }
                     .tabItem { Label("榜单", systemImage: "chart.line.uptrend.xyaxis") }.tag(Tab.rank)
-                NavigationStack { LibraryView().modifier(Destinations(openPlayer: play)) }
+                NavigationStack { LibraryView(onOpenBrowse: { tab = .browse }).modifier(Destinations(openPlayer: play)) }
                     .tabItem { Label("我的", systemImage: "person") }.tag(Tab.mine)
             }
             .onChange(of: tab) {

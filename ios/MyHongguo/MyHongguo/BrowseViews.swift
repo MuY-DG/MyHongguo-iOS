@@ -399,6 +399,8 @@ struct PersonView: View {
 }
 
 struct LibraryView: View {
+    var onOpenBrowse: () -> Void = {}
+
     @EnvironmentObject private var library: WatchLibrary
     @Environment(\.colorScheme) private var scheme
     @Environment(\.playSeries) private var playSeries
@@ -406,10 +408,9 @@ struct LibraryView: View {
 
     @State private var tab: MineTab = .history
     @State private var historyFilter: HistoryFilter = .all
-    @State private var historyContentFilter: ContentFilter = .all
     @State private var favoriteContentFilter: ContentFilter = .all
     @State private var reservationFilter: ReservationFilter = .all
-    @State private var editing = false
+    @State private var editTarget: BatchEditTarget?
     @State private var showingLogin = false
     @State private var showingAccount = false
     @State private var copiedID = false
@@ -446,34 +447,54 @@ struct LibraryView: View {
         case online = "已上线"
     }
 
+    enum BatchEditTarget: String, Identifiable {
+        case history
+        case favorites
+        var id: String { rawValue }
+        var title: String { self == .history ? "全部历史" : "全部收藏" }
+    }
+
     private var accountNumber: String? {
         guard let account = library.account else { return nil }
         return account.bizUserID.nonempty ?? account.userID.nonempty
     }
 
     private var filteredHistory: [WatchLibrary.Entry] {
-        library.recent.filter { entry in
-            guard historyContentFilter.matches(entry.series) else { return false }
-            let finished = isEntryFinished(entry)
-            switch historyFilter {
-            case .all: return true
-            case .finished: return finished
-            case .unfinished: return !finished
-            }
+        switch historyFilter {
+        case .all:
+            return library.recent
+        case .finished:
+            return library.recent.filter(Self.isEntryFinished)
+        case .unfinished:
+            return library.recent.filter { !Self.isEntryFinished($0) }
         }
     }
 
     private var filteredFavorites: [WatchLibrary.Entry] {
-        library.favorites.filter { favoriteContentFilter.matches($0.series) }
+        switch favoriteContentFilter {
+        case .all:
+            return library.favorites
+        default:
+            return library.favorites.filter { favoriteContentFilter.matches($0.series) }
+        }
     }
 
     private var filteredReservations: [CloudReservationItem] {
-        library.reservations.filter { item in
-            switch reservationFilter {
-            case .all: return true
-            case .upcoming: return !item.online
-            case .online: return item.online
-            }
+        switch reservationFilter {
+        case .all:
+            return library.reservations
+        case .upcoming:
+            return library.reservations.filter { !$0.online }
+        case .online:
+            return library.reservations.filter(\.online)
+        }
+    }
+
+    private var canEditCurrentTab: Bool {
+        switch tab {
+        case .history: return !library.recent.isEmpty
+        case .favorites: return !library.favorites.isEmpty
+        case .reservations: return false
         }
     }
 
@@ -499,7 +520,7 @@ struct LibraryView: View {
                 startPoint: .topTrailing,
                 endPoint: .bottomLeading
             )
-            .frame(height: 290)
+            .frame(height: 260)
             .frame(maxHeight: .infinity, alignment: .top)
         }
         .ignoresSafeArea()
@@ -511,7 +532,7 @@ struct LibraryView: View {
                 profileHeader
                     .padding(.horizontal, 18)
                     .padding(.top, 4)
-                    .padding(.bottom, 16)
+                    .padding(.bottom, 18)
 
                 contentSheet
             }
@@ -521,20 +542,19 @@ struct LibraryView: View {
         .refreshable {
             if library.signedIn { await library.refreshCloud() }
         }
-        .onChange(of: tab) {
-            editing = false
-        }
-        .sheet(isPresented: $showingLogin) {
+        .fullScreenCover(isPresented: $showingLogin) {
             HongguoLoginSheet().environmentObject(library)
         }
         .sheet(isPresented: $showingAccount) {
             AccountDetailSheet().environmentObject(library)
         }
+        .fullScreenCover(item: $editTarget) { target in
+            MineBatchEditView(target: target).environmentObject(library)
+        }
     }
 
     private var profileHeader: some View {
         VStack(alignment: .leading, spacing: 16) {
-            // Top utility icons: quick dark/light toggle + settings menu (matching reference)
             HStack(spacing: 6) {
                 Spacer()
                 Button {
@@ -557,136 +577,99 @@ struct LibraryView: View {
             }
             .foregroundStyle(.primary)
 
-            // Avatar + Nickname + 红果号
-            HStack(spacing: 14) {
-                Button {
-                    if library.signedIn { showingAccount = true } else { showingLogin = true }
-                } label: {
-                    avatarView
-                }
+            if library.signedIn {
+                HStack(spacing: 14) {
+                    Button { showingAccount = true } label: { avatarView }
 
-                VStack(alignment: .leading, spacing: 5) {
-                    Button {
-                        if library.signedIn { showingAccount = true } else { showingLogin = true }
-                    } label: {
-                        Text(library.signedIn ? (library.account?.displayName ?? "红果账号") : "点击登录红果账号")
-                            .font(.system(size: 22, weight: .bold))
-                            .lineLimit(1)
-                    }
-
-                    if library.signedIn, let number = accountNumber {
-                        Button {
-                            UIPasteboard.general.string = number
-                            copiedID = true
-                            Task {
-                                try? await Task.sleep(for: .seconds(1.6))
-                                copiedID = false
-                            }
-                        } label: {
-                            HStack(spacing: 4) {
-                                Text("红果号：\(number)")
-                                Image(systemName: copiedID ? "checkmark" : "doc.on.doc")
-                                    .font(.system(size: 11))
-                                if copiedID { Text("已复制") }
-                            }
-                            .font(.system(size: 13))
-                            .foregroundStyle(.secondary)
+                    VStack(alignment: .leading, spacing: 5) {
+                        Button { showingAccount = true } label: {
+                            Text(library.account?.displayName ?? "红果账号")
+                                .font(.system(size: 22, weight: .bold))
+                                .lineLimit(1)
                         }
-                    } else {
-                        Text(library.signedIn ? "已开启云端追剧与进度同步" : "登录后同步云端历史、收藏与预约")
-                            .font(.system(size: 13))
-                            .foregroundStyle(.secondary)
-                            .lineLimit(1)
-                    }
-                }
-                Spacer(minLength: 0)
-            }
 
-            // Stats row + right capsule action (matching reference layout)
-            HStack(alignment: .center) {
-                HStack(spacing: 24) {
-                    statItem(count: library.recent.count, title: "历史") { tab = .history }
-                    statItem(count: library.favorites.count, title: "收藏") { tab = .favorites }
-                    statItem(count: library.reservations.count, title: "预约") { tab = .reservations }
-                }
-                Spacer()
-                Button {
-                    if library.signedIn { showingAccount = true } else { showingLogin = true }
-                } label: {
-                    HStack(spacing: 5) {
-                        if library.cloudSyncing {
-                            ProgressView().controlSize(.mini)
-                        }
-                        Text(library.signedIn ? "账号管理" : "登录账号")
-                            .font(.system(size: 13, weight: .semibold))
-                    }
-                    .foregroundStyle(library.signedIn ? Color.primary : .white)
-                    .padding(.horizontal, 16)
-                    .frame(height: 32)
-                    .background(
-                        library.signedIn
-                            ? AnyShapeStyle(Color.primary.opacity(scheme == .dark ? 0.14 : 0.07))
-                            : AnyShapeStyle(HongguoStyle.coral),
-                        in: Capsule()
-                    )
-                }
-            }
-
-            // Quick feature cards strip (all backed by real app features)
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 10) {
-                    NavigationLink {
-                        DiscoveryArchiveView()
-                    } label: {
-                        HStack(spacing: 10) {
-                            VStack(alignment: .leading, spacing: 3) {
-                                Text("双星引力场")
-                                    .font(.system(size: 14, weight: .bold))
-                                    .foregroundStyle(.white)
-                                Text("真人 · 漫剧双线推荐 ›")
-                                    .font(.system(size: 11, weight: .medium))
-                                    .foregroundStyle(.white.opacity(0.86))
+                        if let number = accountNumber {
+                            Button {
+                                UIPasteboard.general.string = number
+                                copiedID = true
+                                Task {
+                                    try? await Task.sleep(for: .seconds(1.6))
+                                    copiedID = false
+                                }
+                            } label: {
+                                HStack(spacing: 4) {
+                                    Text("红果号：\(number)")
+                                    Image(systemName: copiedID ? "checkmark" : "doc.on.doc")
+                                        .font(.system(size: 11))
+                                    if copiedID { Text("已复制") }
+                                }
+                                .font(.system(size: 13))
+                                .foregroundStyle(.secondary)
                             }
-                            Spacer(minLength: 4)
-                            Image(systemName: "sparkles")
-                                .font(.system(size: 18, weight: .semibold))
-                                .foregroundStyle(.white.opacity(0.92))
-                        }
-                        .padding(.horizontal, 14)
-                        .frame(width: 174, height: 60)
-                        .background(
-                            LinearGradient(
-                                colors: [Color(red: 0.87, green: 0.29, blue: 0.22),
-                                         Color(red: 0.45, green: 0.31, blue: 0.72)],
-                                startPoint: .topLeading,
-                                endPoint: .bottomTrailing
-                            ),
-                            in: RoundedRectangle(cornerRadius: 14)
-                        )
-                    }
-
-                    Button {
-                        if library.signedIn {
-                            Task { await library.refreshCloud() }
                         } else {
-                            showingLogin = true
+                            Text("已开启云端追剧与进度同步")
+                                .font(.system(size: 13))
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
                         }
+                    }
+                    Spacer(minLength: 0)
+                }
+
+                HStack(alignment: .center) {
+                    HStack(spacing: 24) {
+                        statItem(count: library.recent.count, title: "历史") { tab = .history }
+                        statItem(count: library.favorites.count, title: "收藏") { tab = .favorites }
+                        statItem(count: library.reservations.count, title: "预约") { tab = .reservations }
+                    }
+                    Spacer()
+                    Button {
+                        Task { await library.refreshCloud() }
                     } label: {
-                        quickCard(
-                            title: "云端同步",
-                            subtitle: library.signedIn ? (library.cloudSyncing ? "同步中…" : "立即刷新") : "去登录",
-                            badge: library.cloudError != nil
+                        HStack(spacing: 5) {
+                            if library.cloudSyncing {
+                                ProgressView().controlSize(.mini)
+                            }
+                            Text(library.cloudSyncing ? "同步中…" : "云端同步")
+                                .font(.system(size: 13, weight: .semibold))
+                        }
+                        .foregroundStyle(Color.primary)
+                        .padding(.horizontal, 16)
+                        .frame(height: 32)
+                        .background(
+                            Color.primary.opacity(scheme == .dark ? 0.14 : 0.07),
+                            in: Capsule()
                         )
                     }
-
-                    NavigationLink(value: Route.search(query: "")) {
-                        quickCard(title: "全局搜索", subtitle: "短剧与漫剧")
+                    .disabled(library.cloudSyncing)
+                }
+            } else {
+                HStack(alignment: .center, spacing: 12) {
+                    VStack(alignment: .leading, spacing: 5) {
+                        Text("免费短剧 尽在红果")
+                            .font(.system(size: 22, weight: .bold))
+                            .foregroundStyle(.primary)
+                        Text("欢迎来到红果短剧")
+                            .font(.system(size: 14))
+                            .foregroundStyle(.secondary)
                     }
-
-                    NavigationLink(value: Route.settings) {
-                        quickCard(title: "播放设置", subtitle: "画质与弹幕")
+                    Spacer(minLength: 8)
+                    Button {
+                        showingLogin = true
+                    } label: {
+                        Text("立即登录")
+                            .font(.system(size: 15, weight: .semibold))
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 20)
+                            .frame(height: 40)
+                            .background(
+                                Color(red: 0.98, green: 0.50, blue: 0.15),
+                                in: RoundedRectangle(cornerRadius: 10)
+                            )
                     }
                 }
+                .padding(.top, 4)
+                .padding(.bottom, 6)
             }
         }
         .buttonStyle(.plain)
@@ -694,15 +677,15 @@ struct LibraryView: View {
 
     private var avatarView: some View {
         Group {
-            if library.signedIn, let avatar = library.account?.avatarURL, !avatar.isEmpty {
+            if let avatar = library.account?.avatarURL, !avatar.isEmpty {
                 PosterImage(url: avatar, ratio: 1, radius: 33)
                     .frame(width: 66, height: 66)
             } else {
                 ZStack {
                     Circle().fill(cardSurface)
-                    Image(systemName: library.signedIn ? "person.fill" : "person.crop.circle.badge.plus")
+                    Image(systemName: "person.fill")
                         .font(.system(size: 28, weight: .medium))
-                        .foregroundStyle(library.signedIn ? HongguoStyle.coral : .secondary)
+                        .foregroundStyle(HongguoStyle.coral)
                 }
                 .frame(width: 66, height: 66)
             }
@@ -725,27 +708,6 @@ struct LibraryView: View {
         }
     }
 
-    private func quickCard(title: String, subtitle: String, badge: Bool = false) -> some View {
-        VStack(alignment: .leading, spacing: 4) {
-            HStack(spacing: 4) {
-                Text(title)
-                    .font(.system(size: 14, weight: .semibold))
-                    .foregroundStyle(.primary)
-                if badge {
-                    Circle().fill(Color.orange).frame(width: 6, height: 6)
-                }
-            }
-            Text(subtitle)
-                .font(.system(size: 11))
-                .foregroundStyle(.secondary)
-                .lineLimit(1)
-        }
-        .padding(.horizontal, 13)
-        .frame(minWidth: 92, minHeight: 60, maxHeight: 60, alignment: .leading)
-        .background(cardSurface, in: RoundedRectangle(cornerRadius: 14))
-        .shadow(color: .black.opacity(scheme == .dark ? 0.18 : 0.04), radius: 5, y: 2)
-    }
-
     private var contentSheet: some View {
         VStack(alignment: .leading, spacing: 14) {
             if let err = library.cloudError, library.signedIn {
@@ -761,8 +723,7 @@ struct LibraryView: View {
                 .background(Color.orange.opacity(0.10), in: RoundedRectangle(cornerRadius: 12))
             }
 
-            // Tab header row + Search button (matching reference)
-            HStack(spacing: 22) {
+            HStack(spacing: 24) {
                 ForEach(MineTab.allCases, id: \.self) { item in
                     Button { tab = item } label: {
                         Text(item.rawValue)
@@ -774,21 +735,11 @@ struct LibraryView: View {
                     .accessibilityAddTraits(tab == item ? .isSelected : [])
                 }
                 Spacer()
-                NavigationLink(value: Route.search(query: "")) {
-                    Image(systemName: "magnifyingglass")
-                        .font(.system(size: 19, weight: .medium))
-                        .foregroundStyle(.secondary)
-                        .frame(width: 36, height: 36)
-                        .contentShape(Rectangle())
-                }
-                .accessibilityLabel("搜索")
             }
             .buttonStyle(.plain)
 
-            // Sub-filter pills + right 筛选 / 编辑 controls
             subFilterBar
 
-            // 3-Column Poster Grid
             switch tab {
             case .history:
                 historyGrid
@@ -801,7 +752,7 @@ struct LibraryView: View {
         .padding(.horizontal, 16)
         .padding(.top, 16)
         .padding(.bottom, 28)
-        .frame(maxWidth: .infinity, minHeight: 460, alignment: .topLeading)
+        .frame(maxWidth: .infinity, minHeight: 480, alignment: .topLeading)
         .background(
             sheetBackground,
             in: UnevenRoundedRectangle(topLeadingRadius: 22, topTrailingRadius: 22)
@@ -835,39 +786,19 @@ struct LibraryView: View {
                 }
             }
 
-            if tab == .history {
-                Menu {
-                    ForEach(ContentFilter.allCases, id: \.self) { item in
-                        Button {
-                            historyContentFilter = item
-                        } label: {
-                            if historyContentFilter == item {
-                                Label(item.rawValue, systemImage: "checkmark")
-                            } else {
-                                Text(item.rawValue)
-                            }
-                        }
-                    }
-                } label: {
-                    Text(historyContentFilter == .all ? "筛选" : historyContentFilter.rawValue)
-                        .font(.system(size: 13, weight: .medium))
-                        .foregroundStyle(historyContentFilter == .all ? Color.primary : HongguoStyle.coral)
-                        .padding(.horizontal, 4)
-                        .frame(minHeight: 32)
-                }
-            }
-
             if tab == .history || tab == .favorites {
                 Button {
-                    editing.toggle()
+                    editTarget = tab == .history ? .history : .favorites
                 } label: {
-                    Text(editing ? "完成" : "编辑")
-                        .font(.system(size: 13, weight: editing ? .semibold : .medium))
-                        .foregroundStyle(editing ? HongguoStyle.coral : Color.primary)
-                        .padding(.horizontal, 4)
+                    Text("编辑")
+                        .font(.system(size: 14, weight: .medium))
+                        .foregroundStyle(canEditCurrentTab ? Color.primary : Color.secondary.opacity(0.45))
+                        .padding(.horizontal, 6)
                         .frame(minHeight: 32)
+                        .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
+                .disabled(!canEditCurrentTab)
             }
         }
     }
@@ -900,18 +831,17 @@ struct LibraryView: View {
     private var historyGrid: some View {
         let items = filteredHistory
         if items.isEmpty {
-            EmptyState(title: "暂无观看记录", icon: "clock")
-                .padding(.top, 28)
+            mineEmptyState(message: "暂无浏览历史", buttonTitle: "找短剧", action: onOpenBrowse)
         } else {
             LazyVGrid(columns: gridColumns, spacing: 16) {
                 ForEach(items) { entry in
                     minePosterCard(
                         series: entry.series,
-                        subtitle: progressText(for: entry),
-                        badge: contentBadge(for: entry.series),
+                        subtitle: Self.progressText(for: entry),
+                        badge: Self.contentBadge(for: entry.series),
                         playable: true,
                         onRemove: { library.removeHistory(entry.series) },
-                        removeLabel: "移除本地记录"
+                        removeLabel: "移除记录"
                     )
                 }
             }
@@ -922,15 +852,14 @@ struct LibraryView: View {
     private var favoritesGrid: some View {
         let items = filteredFavorites
         if items.isEmpty {
-            EmptyState(title: "还没有收藏剧集", icon: "star")
-                .padding(.top, 28)
+            mineEmptyState(message: "暂无收藏剧集", buttonTitle: "找短剧", action: onOpenBrowse)
         } else {
             LazyVGrid(columns: gridColumns, spacing: 16) {
                 ForEach(items) { entry in
                     minePosterCard(
                         series: entry.series,
-                        subtitle: progressText(for: entry),
-                        badge: contentBadge(for: entry.series),
+                        subtitle: Self.progressText(for: entry),
+                        badge: Self.contentBadge(for: entry.series),
                         playable: true,
                         onRemove: { library.toggle(entry.series) },
                         removeLabel: "取消收藏"
@@ -943,17 +872,13 @@ struct LibraryView: View {
     @ViewBuilder
     private var reservationsGrid: some View {
         if !library.signedIn && library.reservations.isEmpty {
-            VStack(spacing: 14) {
-                EmptyState(title: "登录后查看云端预约", icon: "bell")
-                Button("登录红果账号") { showingLogin = true }
-                    .buttonStyle(.borderedProminent)
+            mineEmptyState(message: "登录后查看云端预约", buttonTitle: "立即登录") {
+                showingLogin = true
             }
-            .padding(.top, 20)
         } else {
             let items = filteredReservations
             if items.isEmpty {
-                EmptyState(title: "还没有预约剧集", icon: "bell")
-                    .padding(.top, 28)
+                mineEmptyState(message: "暂无预约剧集", buttonTitle: "找短剧", action: onOpenBrowse)
             } else {
                 LazyVGrid(columns: gridColumns, spacing: 16) {
                     ForEach(items) { item in
@@ -971,6 +896,26 @@ struct LibraryView: View {
         }
     }
 
+    private func mineEmptyState(message: String, buttonTitle: String, action: @escaping () -> Void) -> some View {
+        VStack(spacing: 16) {
+            Text(message)
+                .font(.system(size: 14))
+                .foregroundStyle(.secondary)
+            Button(action: action) {
+                Text(buttonTitle)
+                    .font(.system(size: 14, weight: .semibold))
+                    .foregroundStyle(.primary)
+                    .padding(.horizontal, 28)
+                    .frame(height: 38)
+                    .background(Color.primary.opacity(scheme == .dark ? 0.12 : 0.055), in: RoundedRectangle(cornerRadius: 10))
+            }
+            .buttonStyle(.plain)
+        }
+        .frame(maxWidth: .infinity)
+        .padding(.top, 90)
+        .padding(.bottom, 40)
+    }
+
     private func minePosterCard(
         series: Series,
         subtitle: String,
@@ -982,14 +927,14 @@ struct LibraryView: View {
         VStack(alignment: .leading, spacing: 6) {
             ZStack(alignment: .topTrailing) {
                 Group {
-                    if playable && !editing {
+                    if playable {
                         Button { playSeries(series) } label: {
                             PosterImage(url: series.coverURL, radius: 10)
                                 .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
                         .accessibilityLabel("播放 \(series.title)")
-                    } else if !editing && !series.id.hasPrefix("reservation:") {
+                    } else if !series.id.hasPrefix("reservation:") {
                         NavigationLink(value: Route.series(series)) {
                             PosterImage(url: series.coverURL, radius: 10)
                         }
@@ -1008,21 +953,6 @@ struct LibraryView: View {
                         .background(.black.opacity(0.54), in: RoundedRectangle(cornerRadius: 4))
                         .padding(6)
                         .allowsHitTesting(false)
-                }
-            }
-            .overlay(alignment: .bottomTrailing) {
-                if editing, let onRemove {
-                    Button(action: onRemove) {
-                        Image(systemName: "xmark")
-                            .font(.system(size: 10, weight: .bold))
-                            .foregroundStyle(.white)
-                            .frame(width: 22, height: 22)
-                            .background(.black.opacity(0.65), in: Circle())
-                            .padding(6)
-                            .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel(removeLabel ?? "移除")
                 }
             }
 
@@ -1056,17 +986,17 @@ struct LibraryView: View {
         }
     }
 
-    private func isEntryFinished(_ entry: WatchLibrary.Entry) -> Bool {
+    static func isEntryFinished(_ entry: WatchLibrary.Entry) -> Bool {
         guard let ep = entry.episodeIndex, entry.series.episodeCount > 0 else { return false }
         return ep >= entry.series.episodeCount
     }
 
-    private func contentBadge(for series: Series) -> String? {
+    static func contentBadge(for series: Series) -> String? {
         if series.resolvedContentType == Series.motionComicType { return "漫剧" }
         return nil
     }
 
-    private func progressText(for entry: WatchLibrary.Entry) -> String {
+    static func progressText(for entry: WatchLibrary.Entry) -> String {
         if let ep = entry.episodeIndex, ep > 0 {
             let total = entry.series.episodeCount
             if total > 0 {
@@ -1078,6 +1008,187 @@ struct LibraryView: View {
             return "看到第\(ep)集"
         }
         return entry.series.status
+    }
+}
+
+private struct MineBatchEditView: View {
+    let target: LibraryView.BatchEditTarget
+
+    @EnvironmentObject private var library: WatchLibrary
+    @Environment(\.dismiss) private var dismiss
+    @Environment(\.colorScheme) private var scheme
+    @State private var selectedIDs: Set<String> = []
+
+    private let accentOrange = Color(red: 0.96, green: 0.42, blue: 0.16)
+    private let columns = Array(repeating: GridItem(.flexible(), spacing: 10, alignment: .top), count: 3)
+
+    private var entries: [WatchLibrary.Entry] {
+        target == .history ? library.recent : library.favorites
+    }
+
+    private var allSelected: Bool {
+        !entries.isEmpty && selectedIDs.count == entries.count
+    }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            // Top bar: 全选 | 全部历史 + 已选择 N 个 | 完成
+            ZStack {
+                VStack(spacing: 2) {
+                    Text(target.title)
+                        .font(.system(size: 17, weight: .semibold))
+                    Text("已选择 \(selectedIDs.count) 个")
+                        .font(.system(size: 12).monospacedDigit())
+                        .foregroundStyle(.secondary)
+                }
+
+                HStack {
+                    Button {
+                        if allSelected {
+                            selectedIDs.removeAll()
+                        } else {
+                            selectedIDs = Set(entries.map(\.id))
+                        }
+                        UISelectionFeedbackGenerator().selectionChanged()
+                    } label: {
+                        Text(allSelected ? "取消全选" : "全选")
+                            .font(.system(size: 16))
+                            .foregroundStyle(entries.isEmpty ? Color.secondary.opacity(0.4) : Color.primary)
+                            .frame(minWidth: 44, minHeight: 44, alignment: .leading)
+                            .contentShape(Rectangle())
+                    }
+                    .disabled(entries.isEmpty)
+
+                    Spacer()
+
+                    Button {
+                        dismiss()
+                    } label: {
+                        Text("完成")
+                            .font(.system(size: 16))
+                            .foregroundStyle(.primary)
+                            .frame(minWidth: 44, minHeight: 44, alignment: .trailing)
+                            .contentShape(Rectangle())
+                    }
+                }
+            }
+            .buttonStyle(.plain)
+            .padding(.horizontal, 16)
+            .padding(.vertical, 8)
+
+            if entries.isEmpty {
+                Spacer()
+                Text(target == .history ? "暂无浏览历史" : "暂无收藏剧集")
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+                Spacer()
+            } else {
+                ScrollView {
+                    LazyVGrid(columns: columns, spacing: 16) {
+                        ForEach(entries) { entry in
+                            let selected = selectedIDs.contains(entry.id)
+                            Button {
+                                if selected {
+                                    selectedIDs.remove(entry.id)
+                                } else {
+                                    selectedIDs.insert(entry.id)
+                                }
+                                UISelectionFeedbackGenerator().selectionChanged()
+                            } label: {
+                                editPosterCard(entry: entry, selected: selected)
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                    .padding(.horizontal, 16)
+                    .padding(.top, 10)
+                    .padding(.bottom, 20)
+                }
+            }
+
+            // Bottom delete bar
+            VStack(spacing: 0) {
+                Divider()
+                Button {
+                    let ids = selectedIDs
+                    selectedIDs.removeAll()
+                    if target == .history {
+                        library.removeHistories(ids)
+                    } else {
+                        library.removeFavorites(ids)
+                    }
+                    if entries.isEmpty { dismiss() }
+                } label: {
+                    HStack(spacing: 6) {
+                        Image(systemName: "trash")
+                            .font(.system(size: 17, weight: .medium))
+                        Text("删除")
+                            .font(.system(size: 16, weight: .medium))
+                    }
+                    .foregroundStyle(selectedIDs.isEmpty ? accentOrange.opacity(0.28) : accentOrange)
+                    .frame(maxWidth: .infinity)
+                    .frame(height: 52)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .disabled(selectedIDs.isEmpty)
+            }
+            .background(scheme == .dark ? Color(white: 0.08) : .white)
+        }
+        .background((scheme == .dark ? Color(white: 0.06) : .white).ignoresSafeArea())
+    }
+
+    private func editPosterCard(entry: WatchLibrary.Entry, selected: Bool) -> some View {
+        let subtitle = LibraryView.progressText(for: entry)
+        let badge = LibraryView.contentBadge(for: entry.series)
+        return VStack(alignment: .leading, spacing: 6) {
+            ZStack(alignment: .topTrailing) {
+                PosterImage(url: entry.series.coverURL, radius: 10)
+                    .overlay(alignment: .bottomTrailing) {
+                        Group {
+                            if selected {
+                                ZStack {
+                                    Circle().fill(accentOrange)
+                                    Image(systemName: "checkmark")
+                                        .font(.system(size: 11, weight: .bold))
+                                        .foregroundStyle(.white)
+                                }
+                                .frame(width: 22, height: 22)
+                            } else {
+                                Image(systemName: "checkmark")
+                                    .font(.system(size: 13, weight: .semibold))
+                                    .foregroundStyle(.white.opacity(0.9))
+                                    .shadow(color: .black.opacity(0.65), radius: 2)
+                                    .frame(width: 22, height: 22)
+                            }
+                        }
+                        .padding(7)
+                    }
+
+                if let badge, !badge.isEmpty {
+                    Text(badge)
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(.black.opacity(0.54), in: RoundedRectangle(cornerRadius: 4))
+                        .padding(6)
+                }
+            }
+
+            Text(entry.series.title)
+                .font(.system(size: 14, weight: .semibold))
+                .foregroundStyle(.primary)
+                .lineLimit(1)
+
+            if !subtitle.isEmpty {
+                Text(subtitle)
+                    .font(.system(size: 12).monospacedDigit())
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 }
 
@@ -1159,7 +1270,7 @@ struct SettingsView: View {
             }
         }
         .navigationTitle("设置")
-        .sheet(isPresented: $showingLogin) {
+        .fullScreenCover(isPresented: $showingLogin) {
             HongguoLoginSheet().environmentObject(library)
         }
         .confirmationDialog("退出红果账号", isPresented: $confirmLogout, titleVisibility: .visible) {

@@ -1,3 +1,4 @@
+import CryptoKit
 import ImageIO
 import SwiftUI
 
@@ -123,11 +124,38 @@ struct EmptyState: View {
 enum PosterLoader {
     static let cache: NSCache<NSString, CGImage> = {
         let cache = NSCache<NSString, CGImage>()
-        cache.totalCostLimit = 42 * 1024 * 1024
+        cache.totalCostLimit = 64 * 1024 * 1024
         return cache
     }()
 
-    static func cached(_ url: String) -> CGImage? { cache.object(forKey: url as NSString) }
+    private actor FlightCoordinator {
+        private var tasks: [String: Task<CGImage?, Error>] = [:]
+
+        func run(_ key: String, operation: @escaping @Sendable () async throws -> CGImage?) async throws -> CGImage? {
+            if let existing = tasks[key] {
+                return try await existing.value
+            }
+            let task = Task<CGImage?, Error> {
+                try await operation()
+            }
+            tasks[key] = task
+            defer { tasks[key] = nil }
+            return try await task.value
+        }
+    }
+
+    private static let flights = FlightCoordinator()
+    private static let diskDirectory: URL? = {
+        guard let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first else { return nil }
+        let dir = caches.appending(path: "MyHongguoPosters", directoryHint: .isDirectory)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        return dir
+    }()
+
+    static func cached(_ url: String) -> CGImage? {
+        guard !url.isEmpty else { return nil }
+        return cache.object(forKey: url as NSString)
+    }
 
     static func prewarm(_ url: String) async {
         guard !url.isEmpty, !Task.isCancelled else { return }
@@ -135,16 +163,51 @@ enum PosterLoader {
     }
 
     static func load(_ url: String) async throws -> CGImage? {
-        if let cached = cached(url) { return cached }
-        let data: Data = try await HongguoAPI.call(Request(action: "image", query: url))
-        guard let source = CGImageSourceCreateWithData(data as CFData, nil),
-              let image = CGImageSourceCreateThumbnailAtIndex(source, 0, [
-                kCGImageSourceCreateThumbnailFromImageAlways: true,
-                kCGImageSourceCreateThumbnailWithTransform: true,
-                kCGImageSourceThumbnailMaxPixelSize: 640
-              ] as CFDictionary) else { return nil }
+        guard !url.isEmpty else { return nil }
+        if let hit = cached(url) { return hit }
+        return try await flights.run(url) {
+            if let hit = cached(url) { return hit }
+            if let diskImage = loadFromDisk(url) {
+                storeMemory(diskImage, for: url)
+                return diskImage
+            }
+            let data: Data = try await HongguoAPI.call(Request(action: "image", query: url))
+            guard let image = decodeThumbnail(from: data) else { return nil }
+            storeMemory(image, for: url)
+            saveToDisk(data, for: url)
+            return image
+        }
+    }
+
+    private static func storeMemory(_ image: CGImage, for url: String) {
         cache.setObject(image, forKey: url as NSString, cost: image.bytesPerRow * image.height)
-        return image
+    }
+
+    private static func decodeThumbnail(from data: Data) -> CGImage? {
+        guard let source = CGImageSourceCreateWithData(data as CFData, nil) else { return nil }
+        return CGImageSourceCreateThumbnailAtIndex(source, 0, [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceThumbnailMaxPixelSize: 640
+        ] as CFDictionary)
+    }
+
+    private static func diskPath(for url: String) -> URL? {
+        guard let dir = diskDirectory else { return nil }
+        let digest = SHA256.hash(data: Data(url.utf8))
+        let name = digest.map { String(format: "%02x", $0) }.joined()
+        return dir.appending(path: name)
+    }
+
+    private static func loadFromDisk(_ url: String) -> CGImage? {
+        guard let path = diskPath(for: url),
+              let data = try? Data(contentsOf: path, options: .mappedIfSafe) else { return nil }
+        return decodeThumbnail(from: data)
+    }
+
+    private static func saveToDisk(_ data: Data, for url: String) {
+        guard let path = diskPath(for: url), data.count <= 4 * 1024 * 1024 else { return }
+        try? data.write(to: path, options: .atomic)
     }
 }
 
@@ -153,15 +216,17 @@ struct PosterImage: View {
     var ratio: CGFloat = 3.0 / 4.0
     var radius: CGFloat = 13
     @State private var image: CGImage?
+    @State private var loadedURL = ""
 
     var body: some View {
+        let displayed = (loadedURL == url ? image : nil) ?? PosterLoader.cached(url)
         RoundedRectangle(cornerRadius: radius)
             .fill(Color.primary.opacity(0.075))
             .aspectRatio(ratio, contentMode: .fit)
             .overlay {
-                if let image = image ?? PosterLoader.cached(url) {
+                if let displayed {
                     GeometryReader { proxy in
-                        Image(decorative: image, scale: 1)
+                        Image(decorative: displayed, scale: 1)
                             .resizable()
                             .scaledToFill()
                             .frame(width: proxy.size.width, height: proxy.size.height)
@@ -173,10 +238,25 @@ struct PosterImage: View {
             .clipShape(RoundedRectangle(cornerRadius: radius))
             .accessibilityHidden(true)
             .task(id: url) {
-                image = nil
-                guard !url.isEmpty else { return }
+                guard !url.isEmpty else {
+                    image = nil
+                    loadedURL = ""
+                    return
+                }
+                if let hit = PosterLoader.cached(url) {
+                    if loadedURL != url || image == nil {
+                        image = hit
+                        loadedURL = url
+                    }
+                    return
+                }
+                if loadedURL != url {
+                    image = nil
+                    loadedURL = ""
+                }
                 guard let resolved = try? await PosterLoader.load(url), !Task.isCancelled else { return }
                 image = resolved
+                loadedURL = url
             }
     }
 }

@@ -1,131 +1,736 @@
 import SwiftUI
 import UIKit
 
-struct BrowseView: View {
-    @State private var section = "推荐"
-    private let sections = ["推荐", "真人剧", "漫剧", "分类", "上新"].map { Choice($0) }
+@MainActor
+final class BrowseStore: ObservableObject {
+    struct FeedState {
+        var items: [Series] = []
+        var cursor: String? = nil
+        var hasMore = false
+        var loading = false
+        var error: String? = nil
+        var fetchedAt: Date? = nil
+        var loadedOnce = false
+    }
 
-    var body: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 16) {
-                HStack {
-                    ScreenHeading(title: "发现")
-                    NavigationLink(value: Route.search(query: "")) {
-                        Image(systemName: "magnifyingglass")
-                            .frame(width: 44, height: 44)
-                            .background(.regularMaterial, in: Circle())
-                            .accessibilityLabel("搜索")
-                    }.buttonStyle(.plain)
-                }
-                Choices(items: sections, selection: $section)
-                switch section {
-                case "分类": CategoryFeed()
-                case "上新": ReleaseFeed()
-                default: DiscoveryFeed(channel: section).id(section)
-                }
+    static let sections = ["推荐", "真人剧", "漫剧", "分类", "上新"]
+    private static let cacheTTL: TimeInterval = 10 * 60
+
+    @Published var section = "推荐"
+    @Published private(set) var discoveries: [String: FeedState] = [:]
+
+    @Published private(set) var filterRows: [FilterRow] = []
+    @Published var selectedFilters: [String: String] = [:]
+    @Published private(set) var filtersReady = false
+    @Published private(set) var filtersLoading = false
+    @Published private(set) var filtersError: String? = nil
+    @Published private(set) var categoryFeeds: [String: FeedState] = [:]
+
+    @Published private(set) var releaseDays: [ReleaseDay] = []
+    @Published var selectedDate = ""
+    @Published private(set) var releaseFeeds: [String: FeedState] = [:]
+
+    private var inFlightDiscovery: Set<String> = []
+    private var inFlightCategory: Set<String> = []
+    private var inFlightRelease: Set<String> = []
+
+    var activeDateID: String {
+        if !selectedDate.isEmpty { return selectedDate }
+        return releaseDays.first(where: \.selected)?.id ?? releaseDays.first?.id ?? ""
+    }
+
+    var currentFilterKey: String {
+        selectedFilters.keys.sorted().map { "\($0)=\(selectedFilters[$0] ?? "")" }.joined(separator: "&")
+    }
+
+    var activeFilterSummary: String {
+        var labels: [String] = []
+        for row in filterRows {
+            let value = selectedFilters[row.id] ?? ""
+            if let option = row.options?.first(where: { $0.value == value }), !option.name.isEmpty {
+                labels.append(option.name)
             }
-            .padding(18)
         }
-        .modifier(PageSurface())
-        .toolbar(.hidden, for: .navigationBar)
-    }
-}
-
-private struct DiscoveryFeed: View {
-    let channel: String
-    @StateObject private var feed = Feed<Page<Series>>()
-
-    var body: some View {
-        SeriesGrid(series: feed.items)
-        FeedFooter(feed: feed) { Task { await load(reset: !feed.hasNext) } }
-        Color.clear.frame(height: 0)
-            .task { if feed.page == nil { await load(reset: true) } }
+        return labels.isEmpty ? "全部筛选" : labels.joined(separator: " · ")
     }
 
-    private func load(reset: Bool) async {
-        await feed.load(reset: reset) { Request(action: "discover", channel: channel, cursor: $0) }
+    var currentFeedState: FeedState {
+        switch section {
+        case "分类":
+            return categoryFeeds[currentFilterKey] ?? FeedState()
+        case "上新":
+            return releaseFeeds[activeDateID] ?? releaseFeeds[selectedDate] ?? FeedState()
+        default:
+            return discoveries[section] ?? FeedState()
+        }
     }
-}
 
-private struct CategoryFeed: View {
-    @StateObject private var feed = Feed<Page<Series>>()
-    @State private var rows: [FilterRow] = []
-    @State private var selected: [String: String] = [:]
-    @State private var panelError: String?
-    @State private var ready = false
+    func prewarmAfterLaunch() async {
+        do { try await Task.sleep(for: .milliseconds(2_200)) } catch { return }
+        guard !Task.isCancelled else { return }
+        await ensureDiscoveryLoaded(channel: "推荐")
+    }
 
-    var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            if let panelError {
-                FailureView(message: panelError) { Task { await filters() } }
-            } else if !ready {
-                ProgressView().frame(maxWidth: .infinity).padding()
+    func selectSection(_ name: String) {
+        guard Self.sections.contains(name) else { return }
+        section = name
+        Task { await ensureCurrentLoaded() }
+    }
+
+    func selectFilter(rowID: String, value: String) {
+        guard selectedFilters[rowID] != value else { return }
+        selectedFilters[rowID] = value
+        Task { await ensureCategoryLoaded() }
+    }
+
+    func selectReleaseDate(_ dateID: String) {
+        guard dateID != activeDateID else { return }
+        selectedDate = dateID
+        Task { await ensureReleaseLoaded() }
+    }
+
+    func ensureCurrentLoaded(force: Bool = false) async {
+        switch section {
+        case "分类":
+            if !filtersReady {
+                await loadFilterPanel()
             }
-            ForEach(rows) { row in
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(row.name).font(.caption.weight(.semibold)).foregroundStyle(.secondary)
-                    ChipRow(items: row.options ?? []) { option in
-                        Button { selected[row.id] = option.value } label: {
-                            Pill(title: option.name, selected: (selected[row.id] ?? "") == option.value)
+            if filtersReady {
+                await ensureCategoryLoaded(force: force)
+            }
+        case "上新":
+            await ensureReleaseLoaded(force: force)
+        default:
+            await ensureDiscoveryLoaded(channel: section, force: force)
+        }
+    }
+
+    func loadMoreCurrent() async {
+        switch section {
+        case "分类":
+            await loadMoreCategory()
+        case "上新":
+            await loadMoreRelease()
+        default:
+            await loadMoreDiscovery(channel: section)
+        }
+    }
+
+    // MARK: - Discovery Channels (推荐 / 真人剧 / 漫剧)
+
+    func ensureDiscoveryLoaded(channel: String, force: Bool = false) async {
+        if !force, let existing = discoveries[channel], !existing.items.isEmpty,
+           let fetched = existing.fetchedAt, Date().timeIntervalSince(fetched) < Self.cacheTTL {
+            return
+        }
+        guard !inFlightDiscovery.contains(channel) else { return }
+        await fetchDiscovery(channel: channel, reset: true)
+    }
+
+    private func loadMoreDiscovery(channel: String) async {
+        guard !inFlightDiscovery.contains(channel),
+              let existing = discoveries[channel],
+              !existing.loading, existing.hasMore, let cursor = existing.cursor, !cursor.isEmpty else { return }
+        await fetchDiscovery(channel: channel, reset: false, cursor: cursor)
+    }
+
+    private func fetchDiscovery(channel: String, reset: Bool, cursor: String = "") async {
+        inFlightDiscovery.insert(channel)
+        var state = discoveries[channel] ?? FeedState()
+        state.loading = true
+        state.error = nil
+        discoveries[channel] = state
+        defer { inFlightDiscovery.remove(channel) }
+
+        do {
+            let page: Page<Series> = try await HongguoAPI.call(
+                Request(action: "discover", channel: channel, cursor: cursor)
+            )
+            var updated = discoveries[channel] ?? state
+            let incoming = page.items ?? []
+            apply(incoming: incoming, cursor: page.cursor, hasMore: page.hasMore,
+                  previousCursor: cursor, reset: reset, to: &updated)
+            discoveries[channel] = updated
+            prewarmCovers(incoming)
+        } catch {
+            handleError(error, key: channel, map: &discoveries)
+        }
+    }
+
+    // MARK: - Category Filter Panel & Results (分类)
+
+    func loadFilterPanel() async {
+        guard !filtersLoading else { return }
+        filtersLoading = true
+        filtersError = nil
+        defer { filtersLoading = false }
+        do {
+            let rows: [FilterRow] = try await HongguoAPI.items(Request(action: "filters"))
+            filterRows = rows
+            if selectedFilters.isEmpty {
+                for row in rows {
+                    selectedFilters[row.id] = row.options?.first(where: \.selected)?.value ?? ""
+                }
+            }
+            filtersReady = true
+        } catch {
+            if !(error is CancellationError) {
+                filtersError = error.localizedDescription
+            }
+        }
+    }
+
+    func ensureCategoryLoaded(force: Bool = false) async {
+        guard filtersReady else { return }
+        let key = currentFilterKey
+        if !force, let existing = categoryFeeds[key], existing.loadedOnce,
+           let fetched = existing.fetchedAt, Date().timeIntervalSince(fetched) < Self.cacheTTL {
+            return
+        }
+        guard !inFlightCategory.contains(key) else { return }
+        await fetchCategory(key: key, filters: selectedFilters, reset: true)
+    }
+
+    private func loadMoreCategory() async {
+        let key = currentFilterKey
+        guard !inFlightCategory.contains(key),
+              let existing = categoryFeeds[key],
+              !existing.loading, existing.hasMore, let cursor = existing.cursor, !cursor.isEmpty else { return }
+        await fetchCategory(key: key, filters: selectedFilters, reset: false, cursor: cursor)
+    }
+
+    private func fetchCategory(key: String, filters: [String: String], reset: Bool, cursor: String = "") async {
+        inFlightCategory.insert(key)
+        var state = categoryFeeds[key] ?? FeedState()
+        state.loading = true
+        state.error = nil
+        categoryFeeds[key] = state
+        defer { inFlightCategory.remove(key) }
+
+        do {
+            let page: Page<Series> = try await HongguoAPI.call(
+                Request(action: "category", channel: filters["genre"], cursor: cursor, selected: filters)
+            )
+            var updated = categoryFeeds[key] ?? state
+            let incoming = page.items ?? []
+            apply(incoming: incoming, cursor: page.cursor, hasMore: page.hasMore,
+                  previousCursor: cursor, reset: reset, to: &updated)
+            categoryFeeds[key] = updated
+            prewarmCovers(incoming)
+        } catch {
+            handleError(error, key: key, map: &categoryFeeds)
+        }
+    }
+
+    // MARK: - New Releases (上新)
+
+    func ensureReleaseLoaded(force: Bool = false) async {
+        let key = activeDateID
+        if !force, let existing = releaseFeeds[key], existing.loadedOnce,
+           let fetched = existing.fetchedAt, Date().timeIntervalSince(fetched) < Self.cacheTTL {
+            return
+        }
+        guard !inFlightRelease.contains(key) else { return }
+        await fetchRelease(dateKey: key, reset: true)
+    }
+
+    private func loadMoreRelease() async {
+        let key = activeDateID
+        guard !inFlightRelease.contains(key),
+              let existing = releaseFeeds[key],
+              !existing.loading, existing.hasMore, let cursor = existing.cursor, !cursor.isEmpty else { return }
+        await fetchRelease(dateKey: key, reset: false, cursor: cursor)
+    }
+
+    private func fetchRelease(dateKey: String, reset: Bool, cursor: String = "") async {
+        inFlightRelease.insert(dateKey)
+        var state = releaseFeeds[dateKey] ?? FeedState()
+        state.loading = true
+        state.error = nil
+        releaseFeeds[dateKey] = state
+        defer { inFlightRelease.remove(dateKey) }
+
+        do {
+            let page: ReleasePage = try await HongguoAPI.call(
+                Request(action: "new", cursor: cursor, date: dateKey)
+            )
+            if let days = page.days, !days.isEmpty {
+                releaseDays = days
+            }
+            let resolvedKey = dateKey.isEmpty
+                ? (releaseDays.first(where: \.selected)?.id ?? releaseDays.first?.id ?? "")
+                : dateKey
+            if selectedDate.isEmpty && !resolvedKey.isEmpty {
+                selectedDate = resolvedKey
+            }
+            var updated = releaseFeeds[resolvedKey] ?? (resolvedKey == dateKey ? state : FeedState())
+            let incoming = page.items ?? []
+            apply(incoming: incoming, cursor: page.cursor, hasMore: page.hasMore,
+                  previousCursor: cursor, reset: reset, to: &updated)
+            releaseFeeds[resolvedKey] = updated
+            if resolvedKey != dateKey {
+                releaseFeeds.removeValue(forKey: dateKey)
+            }
+            prewarmCovers(incoming)
+        } catch {
+            handleError(error, key: dateKey, map: &releaseFeeds)
+        }
+    }
+
+    // MARK: - Helpers
+
+    private func apply(incoming: [Series], cursor: String, hasMore: Bool,
+                       previousCursor: String, reset: Bool, to state: inout FeedState) {
+        if reset {
+            var seen: Set<String> = []
+            state.items = incoming.filter { seen.insert($0.id).inserted }
+        } else {
+            var seen = Set(state.items.map(\.id))
+            for item in incoming where seen.insert(item.id).inserted {
+                state.items.append(item)
+            }
+        }
+        state.cursor = (hasMore && !cursor.isEmpty && cursor != previousCursor) ? cursor : nil
+        state.hasMore = state.cursor != nil
+        state.loading = false
+        state.error = nil
+        state.fetchedAt = Date()
+        state.loadedOnce = true
+    }
+
+    private func handleError(_ error: Error, key: String, map: inout [String: FeedState]) {
+        var state = map[key] ?? FeedState()
+        state.loading = false
+        if !(error is CancellationError) {
+            state.error = error.localizedDescription
+        }
+        map[key] = state
+    }
+
+    private func prewarmCovers(_ items: [Series]) {
+        for item in items.prefix(6) where !item.coverURL.isEmpty {
+            let url = item.coverURL
+            Task(priority: .utility) { await PosterLoader.prewarm(url) }
+        }
+    }
+}
+
+struct BrowseView: View {
+    @ObservedObject var store: BrowseStore
+    @Environment(\.colorScheme) private var scheme
+    @State private var filtersExpanded = true
+
+    private var pageBackground: Color {
+        scheme == .dark ? Color(white: 0.08) : .white
+    }
+
+    private var ambientBackdrop: some View {
+        ZStack(alignment: .top) {
+            pageBackground
+            LinearGradient(
+                colors: scheme == .dark
+                    ? [Color(red: 0.22, green: 0.12, blue: 0.10).opacity(0.65), pageBackground]
+                    : [Color(red: 1.0, green: 0.94, blue: 0.91), Color(red: 0.99, green: 0.97, blue: 0.96), pageBackground],
+                startPoint: .topLeading,
+                endPoint: .bottom
+            )
+            .frame(height: 190)
+        }
+        .ignoresSafeArea()
+    }
+
+    var body: some View {
+        ZStack(alignment: .top) {
+            ambientBackdrop
+
+            ScrollView {
+                VStack(alignment: .leading, spacing: 14) {
+                    searchBar
+                    sectionTabs
+                    sectionSubcontrols
+                    sectionBody
+                }
+                .padding(.horizontal, 16)
+                .padding(.top, 10)
+                .padding(.bottom, 28)
+            }
+            .scrollIndicators(.hidden)
+        }
+        .toolbar(.hidden, for: .navigationBar)
+        .task { await store.ensureCurrentLoaded() }
+    }
+
+    private var searchBar: some View {
+        NavigationLink(value: Route.search(query: "")) {
+            HStack(spacing: 8) {
+                Image(systemName: "magnifyingglass")
+                    .font(.system(size: 15, weight: .semibold))
+                    .foregroundStyle(.secondary)
+                Text("搜索短剧、漫剧或演员")
+                    .font(.system(size: 14.5))
+                    .foregroundStyle(.secondary)
+                Spacer()
+            }
+            .padding(.horizontal, 14)
+            .frame(height: 40)
+            .background(
+                scheme == .dark ? Color.white.opacity(0.09) : Color.white.opacity(0.92),
+                in: Capsule()
+            )
+            .overlay(
+                Capsule()
+                    .strokeBorder(Color.primary.opacity(scheme == .dark ? 0.08 : 0.06), lineWidth: 0.5)
+            )
+            .shadow(color: Color.black.opacity(scheme == .dark ? 0 : 0.04), radius: 6, y: 2)
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("搜索短剧、漫剧或演员")
+    }
+
+    private var sectionTabs: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 22) {
+                ForEach(BrowseStore.sections, id: \.self) { name in
+                    let selected = store.section == name
+                    Button {
+                        withAnimation(.snappy(duration: 0.22)) {
+                            store.selectSection(name)
                         }
-                        .buttonStyle(.plain)
+                    } label: {
+                        VStack(spacing: 5) {
+                            Text(name)
+                                .font(.system(size: selected ? 18 : 16, weight: selected ? .bold : .medium))
+                                .foregroundStyle(selected ? Color.primary : .secondary)
+                            Capsule()
+                                .fill(selected ? HongguoStyle.coral : .clear)
+                                .frame(width: 18, height: 3)
+                        }
+                        .frame(minHeight: 34)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityAddTraits(selected ? .isSelected : [])
+                }
+            }
+            .padding(.horizontal, 2)
+        }
+    }
+
+    @ViewBuilder
+    private var sectionSubcontrols: some View {
+        switch store.section {
+        case "分类":
+            categoryFilterCard
+        case "上新":
+            releaseDayStrip
+        default:
+            EmptyView()
+        }
+    }
+
+    private var categoryFilterCard: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            if let error = store.filtersError {
+                FailureView(message: error) {
+                    Task { await store.ensureCurrentLoaded(force: true) }
+                }
+            } else if store.filtersLoading && !store.filtersReady {
+                HStack(spacing: 8) {
+                    ProgressView().controlSize(.small)
+                    Text("加载筛选条件…").font(.footnote).foregroundStyle(.secondary)
+                }
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 12)
+            } else if !store.filterRows.isEmpty {
+                HStack(spacing: 8) {
+                    Text(store.activeFilterSummary)
+                        .font(.system(size: 12.5, weight: .medium))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                    Spacer()
+                    Button {
+                        withAnimation(.snappy(duration: 0.22)) {
+                            filtersExpanded.toggle()
+                        }
+                    } label: {
+                        HStack(spacing: 3) {
+                            Text(filtersExpanded ? "收起筛选" : "展开筛选")
+                            Image(systemName: filtersExpanded ? "chevron.up" : "chevron.down")
+                                .font(.system(size: 10, weight: .semibold))
+                        }
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(HongguoStyle.coral)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 4)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                }
+
+                if filtersExpanded {
+                    VStack(alignment: .leading, spacing: 8) {
+                        ForEach(store.filterRows) { row in
+                            HStack(alignment: .center, spacing: 8) {
+                                if !row.name.isEmpty {
+                                    Text(row.name)
+                                        .font(.system(size: 12, weight: .semibold))
+                                        .foregroundStyle(.secondary)
+                                        .frame(minWidth: 28, alignment: .leading)
+                                }
+                                ScrollView(.horizontal, showsIndicators: false) {
+                                    HStack(spacing: 6) {
+                                        ForEach(row.options ?? []) { option in
+                                            let selected = (store.selectedFilters[row.id] ?? "") == option.value
+                                            theaterChip(option.name, selected: selected) {
+                                                store.selectFilter(rowID: row.id, value: option.value)
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
             }
-            if ready {
-                SeriesGrid(series: feed.items)
-                FeedFooter(feed: feed) { Task { await load(reset: !feed.hasNext) } }
-            }
         }
-        .task { if !ready { await filters() } }
-        .task(id: ready ? selected : nil) { if ready { await load(reset: true) } }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 10)
+        .background(
+            Color.primary.opacity(scheme == .dark ? 0.055 : 0.032),
+            in: RoundedRectangle(cornerRadius: 14)
+        )
     }
 
-    private func filters() async {
-        panelError = nil
-        do {
-            rows = try await HongguoAPI.items(Request(action: "filters"))
-            for row in rows {
-                selected[row.id] = row.options?.first(where: \.selected)?.value
+    @ViewBuilder
+    private var releaseDayStrip: some View {
+        if !store.releaseDays.isEmpty {
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 8) {
+                    ForEach(store.releaseDays) { day in
+                        let selected = day.id == store.activeDateID
+                        theaterChip(day.label, selected: selected) {
+                            store.selectReleaseDate(day.id)
+                        }
+                    }
+                }
             }
-            ready = true
-        } catch {
-            if !Task.isCancelled { panelError = error.localizedDescription }
         }
     }
 
-    private func load(reset: Bool) async {
-        let filters = selected
-        await feed.load(reset: reset) {
-            Request(action: "category", channel: filters["genre"], cursor: $0, selected: filters)
+    private func theaterChip(_ title: String, selected: Bool, action: @escaping () -> Void) -> some View {
+        let activeFill = scheme == .dark
+            ? HongguoStyle.coral.opacity(0.24)
+            : Color(red: 1.0, green: 0.94, blue: 0.90)
+        let activeInk = scheme == .dark
+            ? HongguoStyle.warm
+            : Color(red: 0.88, green: 0.35, blue: 0.16)
+        let idleFill = Color.primary.opacity(scheme == .dark ? 0.08 : 0.05)
+        return Button(action: action) {
+            Text(title)
+                .font(.system(size: 12.5, weight: selected ? .semibold : .medium))
+                .foregroundStyle(selected ? activeInk : .primary.opacity(0.8))
+                .padding(.horizontal, 11)
+                .frame(height: 30)
+                .background(selected ? activeFill : idleFill, in: RoundedRectangle(cornerRadius: 8))
+        }
+        .buttonStyle(.plain)
+        .accessibilityAddTraits(selected ? .isSelected : [])
+    }
+
+    @ViewBuilder
+    private var sectionBody: some View {
+        let state = store.currentFeedState
+        if store.section == "分类" && !store.filtersReady {
+            EmptyView()
+        } else if let error = state.error, state.items.isEmpty {
+            FailureView(message: error) {
+                Task { await store.ensureCurrentLoaded(force: true) }
+            }
+            .padding(.top, 28)
+        } else if state.loading && state.items.isEmpty {
+            VStack(spacing: 12) {
+                ProgressView()
+                Text("正在加载\(store.section)…")
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+            }
+            .frame(maxWidth: .infinity)
+            .padding(.top, 72)
+        } else if state.items.isEmpty && state.loadedOnce {
+            EmptyState(title: store.section == "上新" ? "当天暂无上新剧集" : "暂无符合条件的剧集")
+                .padding(.top, 48)
+        } else {
+            TheaterSeriesGrid(
+                series: state.items,
+                showComicBadge: store.section != "漫剧" && store.section != "真人剧"
+            )
+
+            if state.hasMore {
+                HStack {
+                    Spacer()
+                    if state.loading {
+                        ProgressView().controlSize(.small)
+                    } else if let error = state.error {
+                        Button("加载失败，点击重试（\(error)）") {
+                            Task { await store.loadMoreCurrent() }
+                        }
+                        .font(.caption)
+                        .foregroundStyle(HongguoStyle.coral)
+                    } else {
+                        Text("加载更多…")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                }
+                .padding(.vertical, 12)
+                .onAppear {
+                    if state.error == nil {
+                        Task { await store.loadMoreCurrent() }
+                    }
+                }
+            } else if !state.items.isEmpty {
+                Text("已展示全部内容")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 10)
+            }
         }
     }
 }
 
-private struct ReleaseFeed: View {
-    @StateObject private var feed = Feed<ReleasePage>()
-    @State private var days: [ReleaseDay] = []
-    @State private var date = ""
+private struct TheaterSeriesGrid: View {
+    let series: [Series]
+    var showComicBadge = true
+
+    private let columns = Array(repeating: GridItem(.flexible(), spacing: 10, alignment: .top), count: 3)
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 13) {
-            if !days.isEmpty {
-                ChipRow(items: days) { day in
-                    Button { date = day.id } label: {
-                        Pill(title: day.label, selected: date.isEmpty ? day.selected : date == day.id)
-                    }.buttonStyle(.plain)
-                }
+        LazyVGrid(columns: columns, spacing: 16) {
+            ForEach(series) { item in
+                TheaterSeriesCard(series: item, showComicBadge: showComicBadge)
             }
-            SeriesGrid(series: feed.items)
-            FeedFooter(feed: feed, empty: "当天暂无剧集") { Task { await load(reset: !feed.hasNext) } }
         }
-        .task(id: date) { await load(reset: true) }
+    }
+}
+
+private struct TheaterSeriesCard: View {
+    let series: Series
+    let showComicBadge: Bool
+    @Environment(\.playSeries) private var playSeries
+
+    private var isUpcoming: Bool { series.releaseStatus == 1 }
+
+    private var topBadgeText: String? {
+        if isUpcoming { return "待上线" }
+        if showComicBadge && series.resolvedContentType == Series.motionComicType { return "漫剧" }
+        return nil
     }
 
-    private func load(reset: Bool) async {
-        let activeDate = date
-        await feed.load(reset: reset) { Request(action: "new", cursor: $0, date: activeDate) }
-        if !Task.isCancelled, let values = feed.page?.days, !values.isEmpty { days = values }
+    private var coverFooterText: String {
+        let score = series.score.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !score.isEmpty { return score }
+        return series.status
+    }
+
+    private var subtitleText: String {
+        let category = series.category.trimmingCharacters(in: .whitespacesAndNewlines)
+        let status = series.status
+        if !category.isEmpty {
+            if !series.score.isEmpty && !status.isEmpty {
+                return "\(category) · \(status)"
+            }
+            return category
+        }
+        if let firstTag = series.tags?.first(where: { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }) {
+            return firstTag
+        }
+        return status
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 5) {
+            Group {
+                if isUpcoming {
+                    NavigationLink(value: Route.series(series)) {
+                        posterView
+                    }
+                    .buttonStyle(.plain)
+                } else {
+                    Button { playSeries(series) } label: {
+                        posterView
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("播放 \(series.title)")
+                }
+            }
+
+            NavigationLink(value: Route.series(series)) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(series.title)
+                        .font(.system(size: 13.5, weight: .semibold))
+                        .foregroundStyle(.primary)
+                        .lineLimit(1)
+                    if !subtitleText.isEmpty {
+                        Text(subtitleText)
+                            .font(.system(size: 11.5))
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private var posterView: some View {
+        PosterImage(url: series.coverURL, radius: 10)
+            .overlay(alignment: .topTrailing) {
+                if let badge = topBadgeText {
+                    Text(badge)
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 5.5)
+                        .padding(.vertical, 2.5)
+                        .background(
+                            isUpcoming ? Color(red: 0.36, green: 0.42, blue: 0.85).opacity(0.90) : Color.black.opacity(0.58),
+                            in: RoundedRectangle(cornerRadius: 5)
+                        )
+                        .padding(5)
+                }
+            }
+            .overlay(alignment: .bottomLeading) {
+                if !coverFooterText.isEmpty {
+                    HStack(spacing: 2.5) {
+                        if !series.score.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                            Image(systemName: "flame.fill")
+                                .font(.system(size: 9))
+                                .foregroundStyle(Color(red: 1.0, green: 0.68, blue: 0.36))
+                        }
+                        Text(coverFooterText)
+                            .font(.system(size: 10.5, weight: .semibold).monospacedDigit())
+                            .foregroundStyle(.white)
+                            .lineLimit(1)
+                    }
+                    .padding(.horizontal, 6)
+                    .padding(.bottom, 5)
+                    .padding(.top, 14)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(
+                        LinearGradient(
+                            colors: [.clear, .black.opacity(0.68)],
+                            startPoint: .top,
+                            endPoint: .bottom
+                        )
+                    )
+                    .clipShape(RoundedRectangle(cornerRadius: 10))
+                }
+            }
+            .contentShape(Rectangle())
     }
 }
 

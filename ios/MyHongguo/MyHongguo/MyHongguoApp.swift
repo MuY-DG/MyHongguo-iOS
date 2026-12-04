@@ -28,6 +28,7 @@ final class PlayerOrientationDelegate: NSObject, UIApplicationDelegate {
 struct MyHongguoApp: App {
     @UIApplicationDelegateAdaptor(PlayerOrientationDelegate.self) private var orientationDelegate
     @StateObject private var library = WatchLibrary()
+    @StateObject private var browse = BrowseStore()
     @StateObject private var rankings = RankingsStore()
     @State private var player: PlayerSelection?
     @State private var loadingSeries: Series?
@@ -64,7 +65,7 @@ struct MyHongguoApp: App {
                     .modifier(Destinations(openPlayer: play))
                 }
                 .tabItem { Label("首页", systemImage: "play.rectangle") }.tag(Tab.home)
-                NavigationStack { BrowseView().modifier(Destinations(openPlayer: play)) }
+                NavigationStack { BrowseView(store: browse).modifier(Destinations(openPlayer: play)) }
                     .tabItem { Label("剧场", systemImage: "safari") }.tag(Tab.browse)
                 NavigationStack { RankingsView(store: rankings).modifier(Destinations(openPlayer: play)) }
                     .tabItem { Label("榜单", systemImage: "chart.line.uptrend.xyaxis") }.tag(Tab.rank)
@@ -84,6 +85,7 @@ struct MyHongguoApp: App {
             .preferredColorScheme(appearance == "dark" ? .dark : appearance == "light" ? .light : nil)
             .task { await library.restoreSession() }
             .task { await rankings.prewarmAfterLaunch() }
+            .task { await browse.prewarmAfterLaunch() }
             .overlay {
                 if loadingSeries != nil {
                     ZStack {
@@ -122,14 +124,9 @@ struct MyHongguoApp: App {
             } message: { problem in
                 Text(problem.message)
             }
-            .onReceive(NotificationCenter.default.publisher(for: UIApplication.didEnterBackgroundNotification)) { _ in
-                if PlayerOrientationDelegate.pictureInPictureController?.isPictureInPictureActive != true {
-                    HGResetMedia()
-                }
-            }
             .onReceive(NotificationCenter.default.publisher(for: UIApplication.willEnterForegroundNotification)) { _ in
                 if PlayerOrientationDelegate.pictureInPictureController?.isPictureInPictureActive != true {
-                    HGResetMedia()
+                    _ = HGCheckMediaAlive()
                 }
             }
         }
@@ -260,6 +257,7 @@ private struct FeedChannel: View {
     @StateObject private var feed: ComicFeed
     @State private var request = ComicFeed.Move(direction: 1)
     @State private var feedFullscreen = false
+    @State private var mountedPlayer = false
     @AppStorage("quality") private var feedQuality = "auto"
     @EnvironmentObject private var library: WatchLibrary
     @Environment(\.playSeries) private var openSeries
@@ -286,7 +284,7 @@ private struct FeedChannel: View {
         ZStack(alignment: .top) {
             PlayerScreen.portraitBackdrop.ignoresSafeArea()
             ZStack {
-                if active, let selection = feed.selection {
+                if (mountedPlayer || active), let selection = feed.selection {
                     PlayerScreen(
                         selection: selection,
                         onFeedSwipe: { direction in
@@ -303,7 +301,8 @@ private struct FeedChannel: View {
                         onOpenSeries: openSeries,
                         neighboringSelection: { feed.neighbor($0) },
                         onSpeedHoldChange: onSpeedHoldChange,
-                        onScrubbingChange: onScrubbingChange
+                        onScrubbingChange: onScrubbingChange,
+                        isActive: active
                     )
                 } else if active, let error = feed.error {
                     FailureView(message: error) { request = ComicFeed.Move(direction: 1, refresh: true) }
@@ -317,9 +316,9 @@ private struct FeedChannel: View {
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .clipped()
-            if active && !feedFullscreen {
+            if !feedFullscreen {
                 HomeFeedTabs(scope: scope, select: switchScope)
-                if feed.selection != nil, let error = feed.error {
+                if active, feed.selection != nil, let error = feed.error {
                     Button {
                         request = ComicFeed.Move(direction: request.direction, refresh: true)
                     } label: {
@@ -336,6 +335,12 @@ private struct FeedChannel: View {
         .ignoresSafeArea(.container, edges: feedFullscreen ? .all : [])
         .foregroundStyle(.white)
         .environment(\.colorScheme, .dark)
+        .onAppear {
+            if active && feed.selection != nil { mountedPlayer = true }
+        }
+        .onChange(of: feed.selection?.id) {
+            if active && feed.selection != nil { mountedPlayer = true }
+        }
         .task(id: active ? request.id : nil) {
             guard active else { return }
             await feed.move(request, scope: scope, isWatched: { library.hasWatched($0) })
@@ -351,7 +356,9 @@ private struct FeedChannel: View {
             await warmFirstFrame(feed.neighbor(1))
         }
         .onChange(of: active) {
-            if !active {
+            if active {
+                if feed.selection != nil { mountedPlayer = true }
+            } else {
                 feed.cancelPriming()
                 onSpeedHoldChange(false)
                 onScrubbingChange(false)

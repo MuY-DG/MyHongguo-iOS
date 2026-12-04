@@ -177,6 +177,7 @@ type streamProxy struct {
 	err    error
 	client *http.Client
 	server *http.Server
+	dead   atomic.Bool
 
 	mu     sync.RWMutex
 	routes map[string]*proxyRoute
@@ -319,7 +320,10 @@ func (p *streamProxy) ensureStarted() error {
 		}
 		p.addr = ln.Addr().String()
 		p.server = &http.Server{Handler: p}
-		go func() { _ = p.server.Serve(ln) }()
+		go func() {
+			_ = p.server.Serve(ln)
+			p.dead.Store(true)
+		}()
 	})
 	return p.err
 }
@@ -417,6 +421,7 @@ func ExposeProxy(ctx context.Context, source string, opts StreamOptions, vod boo
 type LoopbackProxy struct {
 	mu    sync.Mutex
 	proxy *streamProxy
+	gen   atomic.Uint64
 }
 
 func (p *LoopbackProxy) Expose(ctx context.Context, source string, opts StreamOptions) (string, func(), error) {
@@ -424,6 +429,14 @@ func (p *LoopbackProxy) Expose(ctx context.Context, source string, opts StreamOp
 		return "", nil, err
 	}
 	p.mu.Lock()
+	if p.proxy != nil && p.proxy.dead.Load() {
+		stale := p.proxy
+		p.proxy = nil
+		p.gen.Add(1)
+		if stale.server != nil {
+			_ = stale.server.Close()
+		}
+	}
 	if p.proxy == nil {
 		proxy := &streamProxy{routes: make(map[string]*proxyRoute), client: localProxy.client}
 		if err := proxy.ensureStarted(); err != nil {
@@ -455,8 +468,40 @@ func (p *LoopbackProxy) Close() {
 	p.proxy = nil
 	p.mu.Unlock()
 	if proxy != nil {
-		_ = proxy.server.Close()
+		p.gen.Add(1)
+		proxy.dead.Store(true)
+		if proxy.server != nil {
+			_ = proxy.server.Close()
+		}
 	}
+}
+
+// Generation increments every time an active loopback listener is closed or replaced.
+func (p *LoopbackProxy) Generation() uint64 {
+	return p.gen.Load()
+}
+
+// Alive reports whether the current loopback listener (if started) still accepts
+// connections. When no listener is active yet, it returns true. If the OS revoked
+// the listening socket during suspension, Alive closes the stale proxy and returns false.
+func (p *LoopbackProxy) Alive() bool {
+	p.mu.Lock()
+	proxy := p.proxy
+	p.mu.Unlock()
+	if proxy == nil {
+		return true
+	}
+	if proxy.dead.Load() || proxy.addr == "" {
+		p.Close()
+		return false
+	}
+	conn, err := net.DialTimeout("tcp", proxy.addr, 80*time.Millisecond)
+	if err != nil {
+		p.Close()
+		return false
+	}
+	_ = conn.Close()
+	return true
 }
 
 // ExposeLANProxy works like ExposeProxy but binds a LAN-reachable listener and

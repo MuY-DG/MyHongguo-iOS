@@ -3,6 +3,21 @@ import AVKit
 import SwiftUI
 import UIKit
 
+private final class PlayerLifetime: ObservableObject {
+    let player = AVPlayer()
+    var timeObserver: Any?
+    var itemObserver: NSKeyValueObservation?
+    var lease: PlaybackLease?
+
+    deinit {
+        player.pause()
+        if let timeObserver { player.removeTimeObserver(timeObserver) }
+        itemObserver = nil
+        player.replaceCurrentItem(with: nil)
+        lease = nil
+    }
+}
+
 struct PlayerScreen: View {
     private let incomingSelection: PlayerSelection
     @State private var selection: PlayerSelection
@@ -15,6 +30,7 @@ struct PlayerScreen: View {
     private let onSpeedHoldChange: ((Bool) -> Void)?
     private let onScrubbingChange: ((Bool) -> Void)?
     private let feedSwipeEpisodes: Bool
+    private let isActive: Bool
 
     @Environment(\.dismiss) private var dismiss
     @Environment(\.scenePhase) private var scenePhase
@@ -24,7 +40,8 @@ struct PlayerScreen: View {
     @AppStorage("autoplay") private var autoplay = true
     @AppStorage("danmaku") private var showDanmaku = true
 
-    @State private var player = AVPlayer()
+    @StateObject private var lifetime = PlayerLifetime()
+    private var player: AVPlayer { lifetime.player }
     @State private var episode: Episode
     @State private var qualityOverride: String?
     @State private var speed: Float = 1
@@ -33,6 +50,7 @@ struct PlayerScreen: View {
     @State private var speedLockFlash: SpeedHold?
     @State private var speedLockTask: Task<Void, Never>?
     @State private var lease: PlaybackLease?
+    @State private var loadedKey: LoadID?
     @State private var prefetched: Prefetched?
     @State private var timeObserver: Any?
     @State private var itemObserver: NSKeyValueObservation?
@@ -72,6 +90,10 @@ struct PlayerScreen: View {
     @State private var suspended = false
     @State private var canRecover = true
     @State private var loading = true
+    @State private var showSpinner = false
+    @State private var backgroundedAt: Date?
+    @State private var leaseProxyGen: UInt64 = 0
+    @State private var proxyResetDuringBackground = false
     @State private var wantsPlayback = true
     @State private var ready = false
     @State private var streaming = false
@@ -176,7 +198,8 @@ struct PlayerScreen: View {
          neighboringSelection: ((Int) -> PlayerSelection?)? = nil,
          onSpeedHoldChange: ((Bool) -> Void)? = nil,
          onScrubbingChange: ((Bool) -> Void)? = nil,
-         feedSwipeEpisodes: Bool = false) {
+         feedSwipeEpisodes: Bool = false,
+         isActive: Bool = true) {
         self.incomingSelection = selection
         _selection = State(initialValue: selection)
         self.onFeedSwipe = onFeedSwipe
@@ -188,6 +211,7 @@ struct PlayerScreen: View {
         self.onSpeedHoldChange = onSpeedHoldChange
         self.onScrubbingChange = onScrubbingChange
         self.feedSwipeEpisodes = feedSwipeEpisodes
+        self.isActive = isActive
         _episode = State(initialValue: selection.initial)
     }
 
@@ -224,11 +248,27 @@ struct PlayerScreen: View {
     }
 
     private var prefetchID: LoadID? {
-        guard !suspended, foreground, ready, let nextEpisode else { return nil }
+        guard isActive, !suspended, foreground, ready, let nextEpisode else { return nil }
         return LoadID(episode: nextEpisode.id, quality: quality, attempt: 0)
     }
 
-    var body: some View {
+    private var spinnerPhase: Int {
+        guard isActive, foreground, failure == nil, pagingTo == nil, pageOffset == 0, drawer == nil else {
+            return 0
+        }
+        if loading {
+            return displayedItem == nil ? 1 : 2
+        }
+        let showsCenter = ready && !loading &&
+            (fullscreenLandscape ? (!wantsPlayback || landscapePlaybackFlash) : portraitPause) &&
+            gesture == nil && feedback == nil && speedHold == nil && panel == nil
+        if ready && wantsPlayback && !streaming && !showsCenter {
+            return 2
+        }
+        return 0
+    }
+
+    private var playerCanvasWithTasks: some View {
         GeometryReader { geometry in
             GeometryReader { viewport in
                 playbackCanvas(size: viewport.size, insets: geometry.safeAreaInsets)
@@ -237,24 +277,38 @@ struct PlayerScreen: View {
         }
         .preferredColorScheme(.dark)
         .tint(HongguoStyle.warm)
-        .statusBarHidden(fullscreenLandscape)
+        .statusBarHidden(isActive && fullscreenLandscape)
         .task(id: suspended ? nil : loadID) {
             if !suspended { await loadEpisode() }
         }
         .task(id: prefetchID) { await prefetch() }
-        .task(id: ready && !suspended ? loadID : nil) {
-            guard ready, !suspended, let lease else { return }
+        .task(id: spinnerPhase) {
+            if spinnerPhase == 0 {
+                showSpinner = false
+                return
+            }
+            if showSpinner { return }
+            let delayMs = spinnerPhase == 1 ? 220 : 450
+            do { try await Task.sleep(for: .milliseconds(delayMs)) } catch { return }
+            guard !Task.isCancelled, spinnerPhase != 0 else { return }
+            showSpinner = true
+        }
+        .task(id: isActive && ready && !suspended ? loadID : nil) {
+            guard isActive, ready, !suspended, let lease else { return }
             let current = episode
             let quality = quality
             await firstFrames.warm(current, quality: quality, lease: lease)
         }
-        .task(id: ready && !suspended && (!isFeed || feedSwipeEpisodes) ? previousEpisode?.id : nil) {
-            if ready, !suspended, (!isFeed || feedSwipeEpisodes), let previousEpisode {
+        .task(id: isActive && ready && !suspended && (!isFeed || feedSwipeEpisodes) ? previousEpisode?.id : nil) {
+            if isActive, ready, !suspended, (!isFeed || feedSwipeEpisodes), let previousEpisode {
                 await firstFrames.warm(previousEpisode, quality: quality)
             }
         }
         .onChange(of: incomingSelection.id) {
             adoptSelection(incomingSelection)
+        }
+        .onChange(of: isActive) {
+            updateActiveState()
         }
         .onChange(of: speedHold != nil) {
             onSpeedHoldChange?(speedHold != nil)
@@ -263,8 +317,8 @@ struct PlayerScreen: View {
             onScrubbingChange?(isFeedScrubbing)
             if !isFeedScrubbing { clearScrubThumbnail() }
         }
-        .onAppear(perform: startObserving)
-        .onDisappear(perform: tearDown)
+        .onAppear(perform: handleAppear)
+        .onDisappear(perform: handleDisappear)
         .onChange(of: scenePhase, initial: true) { updateScenePhase() }
         .onChange(of: panel) {
             if panel == nil { scheduleFullscreenControlsHide() }
@@ -280,36 +334,51 @@ struct PlayerScreen: View {
         .onChange(of: showDanmaku) {
             if showDanmaku { refreshDanmaku(at: position) }
         }
-        .onReceive(player.publisher(for: \.timeControlStatus).receive(on: DispatchQueue.main)) {
-            streaming = $0 == .playing
+    }
+
+    private func handlePlaybackEnded(_ note: Notification) {
+        guard !suspended, pagingTo == nil, feedTurnID == nil,
+              note.object as? AVPlayerItem === player.currentItem else { return }
+        if let activeEpisode {
+            library.record(selection.series, activeEpisode, seconds: 0, duration: duration, force: true)
         }
-        .onReceive(NotificationCenter.default.publisher(for: AVPlayerItem.didPlayToEndTimeNotification)
-            .receive(on: DispatchQueue.main)) { note in
-                guard !suspended, pagingTo == nil, feedTurnID == nil, note.object as? AVPlayerItem === player.currentItem else { return }
-                if let activeEpisode {
-                    library.record(selection.series, activeEpisode, seconds: 0, duration: duration, force: true)
-                }
-                ready = false
-                if (isFeed || autoplay), let nextEpisode {
-                    switchTo(nextEpisode)
-                } else {
-                    speedHold = nil
-                    wantsPlayback = false
-                    player.pause()
-                    player.seek(to: .zero)
-                    position = 0
-                    lastSaved = 0
-                    ready = true
-                    portraitPause = true
-                    danmakuStart = 0
-                    if showDanmaku { refreshDanmaku(at: 0) }
-                }
+        ready = false
+        if (isFeed || autoplay), let nextEpisode {
+            switchTo(nextEpisode)
+        } else {
+            speedHold = nil
+            wantsPlayback = false
+            player.pause()
+            player.seek(to: .zero)
+            position = 0
+            lastSaved = 0
+            ready = true
+            portraitPause = true
+            danmakuStart = 0
+            if showDanmaku { refreshDanmaku(at: 0) }
         }
-        .onReceive(NotificationCenter.default.publisher(for: AVPlayerItem.failedToPlayToEndTimeNotification)
-            .receive(on: DispatchQueue.main)) { note in
-                guard note.object as? AVPlayerItem === player.currentItem else { return }
-                playbackFailed()
-        }
+    }
+
+    var body: some View {
+        playerCanvasWithTasks
+            .onReceive(player.publisher(for: \.timeControlStatus).receive(on: DispatchQueue.main)) {
+                streaming = $0 == .playing
+            }
+            .onReceive(NotificationCenter.default.publisher(for: AVPlayerItem.didPlayToEndTimeNotification)
+                .receive(on: DispatchQueue.main), perform: handlePlaybackEnded)
+            .onReceive(NotificationCenter.default.publisher(for: AVPlayerItem.failedToPlayToEndTimeNotification)
+                .receive(on: DispatchQueue.main)) { note in
+                    guard note.object as? AVPlayerItem === player.currentItem else { return }
+                    playbackFailed()
+            }
+            .onReceive(NotificationCenter.default.publisher(for: AVPlayerItem.playbackStalledNotification)
+                .receive(on: DispatchQueue.main)) { note in
+                    guard isActive, foreground, proxyResetDuringBackground,
+                          note.object as? AVPlayerItem === player.currentItem else { return }
+                    proxyResetDuringBackground = false
+                    save(useLastPosition: true)
+                    reload(allowRecovery: true)
+            }
         .fullScreenCover(isPresented: $showingDetails, onDismiss: {
             if let chosen = pendingSeason {
                 pendingSeason = nil
@@ -475,7 +544,7 @@ struct PlayerScreen: View {
             if !landscape, !fullscreen, !clean, activeDrawer == nil, showDanmaku,
                !reduceMotion, !bullets.items.isEmpty, danmakuEpisode == episode.id, ready {
                 DanmakuOverlay(player: player, items: bullets.items.sorted { $0.at < $1.at },
-                               playing: streaming, lanes: danmakuLanes, fontSize: danmakuFont, top: 0)
+                               playing: streaming && isActive, lanes: danmakuLanes, fontSize: danmakuFont, top: 0)
                     .opacity(danmakuOpacity)
                     .frame(width: size.width, height: max(0, size.height - insets.top - 190))
                     .clipped()
@@ -516,7 +585,7 @@ struct PlayerScreen: View {
                         .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 20))
                         .frame(maxWidth: 320)
                         .padding(.horizontal, 24)
-                } else if loading || (ready && wantsPlayback && !streaming && foreground && !showsCenterPlayback) {
+                } else if showSpinner {
                     ProgressView().tint(.white).allowsHitTesting(false)
                         .accessibilityLabel("正在缓冲")
                 }
@@ -2264,11 +2333,44 @@ struct PlayerScreen: View {
 
     private func startObserving() {
         guard timeObserver == nil else { return }
-        timeObserver = player.addPeriodicTimeObserver(
+        let observer = player.addPeriodicTimeObserver(
             forInterval: CMTime(seconds: 0.5, preferredTimescale: 600), queue: .main
         ) { time in
             MainActor.assumeIsolated { tick(time.seconds) }
         }
+        timeObserver = observer
+        lifetime.timeObserver = observer
+    }
+
+    private func handleAppear() {
+        startObserving()
+        if isActive {
+            updateActiveState()
+        }
+    }
+
+    private func handleDisappear() {
+        if isFeed || showingDetails {
+            pauseForHidden()
+        } else {
+            tearDown()
+        }
+    }
+
+    private func pauseForHidden() {
+        speedHold = nil
+        feedBarScrubbing = false
+        clearScrubThumbnail()
+        onSpeedHoldChange?(false)
+        onScrubbingChange?(false)
+        pagingTo = nil
+        clearFeedTurn()
+        previewDirection = 0
+        pageOffset = 0
+        cancelDrag()
+        showSpinner = false
+        save()
+        player.pause()
     }
 
     private func tick(_ seconds: Double) {
@@ -2337,6 +2439,11 @@ struct PlayerScreen: View {
         guard !suspended, !Task.isCancelled else { return }
         let target = episode
         let key = loadID
+        if ready, activeEpisode?.id == target.id, loadedKey == key,
+           player.currentItem != nil, player.currentItem?.status != .failed {
+            playIfNeeded()
+            return
+        }
         let start = library.entry(for: selection.series)?.positions[target.id] ?? 0
         discardItem()
         duration = target.seconds
@@ -2362,9 +2469,13 @@ struct PlayerScreen: View {
             }
             guard !Task.isCancelled, !suspended, key == loadID else { return }
             lease = resource
+            lifetime.lease = resource
+            loadedKey = key
+            leaseProxyGen = HGMediaGeneration()
+            proxyResetDuringBackground = false
             let item = AVPlayerItem(url: resource.url)
             player.replaceCurrentItem(with: item)
-            itemObserver = item.observe(\.status, options: [.initial, .new]) { item, _ in
+            let observer = item.observe(\.status, options: [.initial, .new]) { item, _ in
                 DispatchQueue.main.async {
                     guard item === player.currentItem, key == loadID, !suspended else { return }
                     if item.status == .readyToPlay && activeEpisode == nil {
@@ -2374,6 +2485,8 @@ struct PlayerScreen: View {
                     }
                 }
             }
+            itemObserver = observer
+            lifetime.itemObserver = observer
         } catch {
             guard !Task.isCancelled, !suspended, key == loadID else { return }
             failure = error.localizedDescription
@@ -2418,18 +2531,47 @@ struct PlayerScreen: View {
     }
 
     private func playIfNeeded() {
-        guard foreground, !suspended, ready, wantsPlayback, !showingDetails else { return }
+        guard isActive, foreground, !suspended, ready, wantsPlayback, !showingDetails else { return }
         let audio = AVAudioSession.sharedInstance()
         try? audio.setCategory(.playback)
         try? audio.setActive(true)
         player.playImmediately(atRate: effectiveSpeed)
     }
 
-    private func updateScenePhase() {
-        foreground = scenePhase == .active
-        if foreground {
+    private func bufferedAheadSeconds() -> Double {
+        guard let item = player.currentItem else { return 0 }
+        let current = max(0, player.currentTime().seconds.isFinite ? player.currentTime().seconds : position)
+        var bestEnd = current
+        for value in item.loadedTimeRanges {
+            let range = value.timeRangeValue
+            let start = range.start.seconds
+            let end = start + range.duration.seconds
+            if start.isFinite && end.isFinite && start <= current + 0.5 && end > bestEnd {
+                bestEnd = end
+            }
+        }
+        return max(0, bestEnd - current)
+    }
+
+    private func hasBufferedToEnd() -> Bool {
+        guard duration > 0 else { return false }
+        let current = max(0, player.currentTime().seconds.isFinite ? player.currentTime().seconds : position)
+        return current + bufferedAheadSeconds() >= duration - 1.5
+    }
+
+    private func updateActiveState() {
+        if isActive {
+            guard foreground else { return }
+            if lease != nil && HGMediaGeneration() != leaseProxyGen {
+                prefetched = nil
+                proxyResetDuringBackground = true
+                if !hasBufferedToEnd() && bufferedAheadSeconds() < 4 {
+                    save(useLastPosition: true)
+                    reload(allowRecovery: true)
+                    return
+                }
+            }
             if suspended {
-                // Resolve a fresh URL and AVPlayerItem after iOS has suspended the app.
                 suspended = false
             } else if failure != nil && canRecover {
                 reload()
@@ -2438,20 +2580,59 @@ struct PlayerScreen: View {
             }
         } else {
             speedHold = nil
+            feedBarScrubbing = false
+            clearScrubThumbnail()
+            onSpeedHoldChange?(false)
+            onScrubbingChange?(false)
+            pagingTo = nil
+            clearFeedTurn()
+            previewDirection = 0
+            pageOffset = 0
+            cancelDrag()
+            showSpinner = false
+            save()
+            player.pause()
+        }
+    }
+
+    private func updateScenePhase() {
+        foreground = scenePhase == .active
+        if foreground {
+            let awaySeconds = backgroundedAt.map { Date().timeIntervalSince($0) } ?? 0
+            backgroundedAt = nil
+            if PlayerOrientationDelegate.pictureInPictureController?.isPictureInPictureActive != true {
+                _ = HGCheckMediaAlive()
+            }
+            let proxyChanged = lease != nil && HGMediaGeneration() != leaseProxyGen
+            if proxyChanged {
+                prefetched = nil
+                proxyResetDuringBackground = true
+            }
+            guard isActive else { return }
+            if suspended {
+                suspended = false
+            } else if failure != nil && canRecover {
+                reload()
+            } else if (proxyChanged || awaySeconds > 15 * 60) && !hasBufferedToEnd() &&
+                        (bufferedAheadSeconds() < 4 || awaySeconds > 300) {
+                save(useLastPosition: true)
+                reload(allowRecovery: true)
+            } else {
+                playIfNeeded()
+            }
+        } else {
+            speedHold = nil
             guard pictureInPicture?.isPictureInPictureActive != true else { return }
             player.pause()
-            if scenePhase == .background && !suspended {
+            if scenePhase == .background {
+                if backgroundedAt == nil { backgroundedAt = Date() }
                 save()
                 pagingTo = nil
                 clearFeedTurn()
                 previewDirection = 0
                 pageOffset = 0
                 cancelDrag()
-                suspended = true
-                canRecover = true
-                discardItem()
-                prefetched = nil
-                danmakuTask?.cancel()
+                showSpinner = false
             }
         }
     }
@@ -2460,9 +2641,13 @@ struct PlayerScreen: View {
         speedHold = nil
         player.pause()
         itemObserver = nil
+        lifetime.itemObserver = nil
         player.replaceCurrentItem(with: nil)
         displayedItem = nil
         lease = nil
+        lifetime.lease = nil
+        loadedKey = nil
+        proxyResetDuringBackground = false
         ready = false
         activeEpisode = nil
         loading = true
@@ -2535,6 +2720,7 @@ struct PlayerScreen: View {
         clearScrubThumbnail()
         if let timeObserver { player.removeTimeObserver(timeObserver) }
         timeObserver = nil
+        lifetime.timeObserver = nil
         discardItem()
         prefetched = nil
         danmakuTask?.cancel()

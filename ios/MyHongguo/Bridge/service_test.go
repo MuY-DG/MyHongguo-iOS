@@ -92,7 +92,17 @@ func TestMediaLeaseUsesBackupAndRecoversAfterProxyReset(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer s.release(old.ID)
+	if !s.checkMediaAlive() {
+		t.Fatal("active loopback listener reported dead")
+	}
+	genBefore := s.proxy.Generation()
 	s.resetMedia()
+	if s.proxy.Generation() <= genBefore {
+		t.Fatal("resetMedia did not advance proxy generation")
+	}
+	if !s.checkMediaAlive() {
+		t.Fatal("idle loopback proxy should report alive when no listener is open")
+	}
 	if res, err := upstream.Client().Get(old.URL); err == nil {
 		res.Body.Close()
 		t.Fatal("old listener still accepts requests after reset")

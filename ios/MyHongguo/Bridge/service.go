@@ -662,5 +662,17 @@ func (s *service) release(id string) {
 
 func (s *service) resetMedia() {
 	s.proxy.Close()
-	s.client.MediaClient().CloseIdleConnections()
+	if s.client != nil && s.client.MediaClient() != nil {
+		s.client.MediaClient().CloseIdleConnections()
+	}
+}
+
+func (s *service) checkMediaAlive() bool {
+	if s.proxy.Alive() {
+		return true
+	}
+	if s.client != nil && s.client.MediaClient() != nil {
+		s.client.MediaClient().CloseIdleConnections()
+	}
+	return false
 }

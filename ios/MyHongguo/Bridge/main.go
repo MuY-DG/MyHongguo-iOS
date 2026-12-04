@@ -103,6 +103,24 @@ func HGResetMedia() {
 	}
 }
 
+//export HGCheckMediaAlive
+func HGCheckMediaAlive() C.int {
+	if s := runtimeService.service.Load(); s != nil {
+		if !s.checkMediaAlive() {
+			return 0
+		}
+	}
+	return 1
+}
+
+//export HGMediaGeneration
+func HGMediaGeneration() C.uint64_t {
+	if s := runtimeService.service.Load(); s != nil {
+		return C.uint64_t(s.proxy.Generation())
+	}
+	return 0
+}
+
 //export HGFree
 func HGFree(p unsafe.Pointer) { C.free(p) }
 

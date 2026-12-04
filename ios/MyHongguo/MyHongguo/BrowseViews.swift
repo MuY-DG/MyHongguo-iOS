@@ -507,21 +507,21 @@ struct LibraryView: View {
     }
 
     private var headerBackdrop: some View {
-        ZStack {
-            (scheme == .dark ? Color(white: 0.05) : Color(red: 0.96, green: 0.965, blue: 0.975))
+        ZStack(alignment: .top) {
+            sheetBackground
             LinearGradient(
                 colors: scheme == .dark
                     ? [Color(red: 0.20, green: 0.13, blue: 0.12).opacity(0.65),
                        Color(red: 0.12, green: 0.14, blue: 0.22).opacity(0.45),
-                       .clear]
-                    : [Color(red: 0.88, green: 0.95, blue: 0.97).opacity(0.72),
+                       sheetBackground]
+                    : [Color(red: 0.88, green: 0.95, blue: 0.97).opacity(0.75),
                        Color(red: 1.00, green: 0.92, blue: 0.87).opacity(0.65),
-                       .clear],
+                       Color(red: 0.96, green: 0.965, blue: 0.975).opacity(0.6),
+                       sheetBackground],
                 startPoint: .topTrailing,
                 endPoint: .bottomLeading
             )
-            .frame(height: 260)
-            .frame(maxHeight: .infinity, alignment: .top)
+            .frame(height: 290)
         }
         .ignoresSafeArea()
     }
@@ -539,9 +539,6 @@ struct LibraryView: View {
         }
         .background(headerBackdrop)
         .toolbar(.hidden, for: .navigationBar)
-        .refreshable {
-            if library.signedIn { await library.refreshCloud() }
-        }
         .fullScreenCover(isPresented: $showingLogin) {
             HongguoLoginSheet().environmentObject(library)
         }

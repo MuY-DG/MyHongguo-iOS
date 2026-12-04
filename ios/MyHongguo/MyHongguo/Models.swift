@@ -626,28 +626,28 @@ final class WatchLibrary: ObservableObject {
         case .success(let acc):
             self.account = acc
         case .failure(let err):
-            errors.append(err.localizedDescription)
+            if !(err is CancellationError) { errors.append(err.localizedDescription) }
         }
         switch history {
         case .success(let list):
             self.cloudHistory = list
             self.cloudHistoryBySeries = Dictionary(uniqueKeysWithValues: list.map { ($0.series.id, $0) })
         case .failure(let err):
-            errors.append(err.localizedDescription)
+            if !(err is CancellationError) { errors.append(err.localizedDescription) }
         }
         switch favs {
         case .success(let list):
             self.cloudFavorites = list
             self.cloudFavoriteIDs = Set(list.map(\.series.id))
         case .failure(let err):
-            errors.append(err.localizedDescription)
+            if !(err is CancellationError) { errors.append(err.localizedDescription) }
         }
         switch resv {
         case .success(let dto):
             self.cloudUpcomingReservations = dto.upcoming ?? []
             self.cloudOnlineReservations = dto.online ?? []
         case .failure(let err):
-            errors.append(err.localizedDescription)
+            if !(err is CancellationError) { errors.append(err.localizedDescription) }
         }
         self.cloudError = errors.first
         rebuildMergedLists()

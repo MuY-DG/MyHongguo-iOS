@@ -506,38 +506,56 @@ struct LibraryView: View {
         scheme == .dark ? Color(white: 0.14) : .white
     }
 
+    private var headerSurface: Color {
+        scheme == .dark ? Color(white: 0.05) : Color(red: 0.96, green: 0.965, blue: 0.975)
+    }
+
     private var headerBackdrop: some View {
         ZStack(alignment: .top) {
-            sheetBackground
-            LinearGradient(
-                colors: scheme == .dark
-                    ? [Color(red: 0.20, green: 0.13, blue: 0.12).opacity(0.65),
-                       Color(red: 0.12, green: 0.14, blue: 0.22).opacity(0.45),
-                       sheetBackground]
-                    : [Color(red: 0.88, green: 0.95, blue: 0.97).opacity(0.75),
-                       Color(red: 1.00, green: 0.92, blue: 0.87).opacity(0.65),
-                       Color(red: 0.96, green: 0.965, blue: 0.975).opacity(0.6),
-                       sheetBackground],
-                startPoint: .topTrailing,
-                endPoint: .bottomLeading
-            )
-            .frame(height: 290)
+            headerSurface
+            ZStack {
+                RadialGradient(
+                    colors: scheme == .dark
+                        ? [Color(red: 0.14, green: 0.34, blue: 0.34).opacity(0.45), .clear]
+                        : [Color(red: 0.72, green: 0.92, blue: 0.93).opacity(0.62), .clear],
+                    center: UnitPoint(x: 0.92, y: 0.06),
+                    startRadius: 10,
+                    endRadius: 240
+                )
+                RadialGradient(
+                    colors: scheme == .dark
+                        ? [Color(red: 0.34, green: 0.21, blue: 0.14).opacity(0.36), .clear]
+                        : [Color(red: 1.00, green: 0.88, blue: 0.78).opacity(0.62), .clear],
+                    center: UnitPoint(x: 0.56, y: 0.16),
+                    startRadius: 10,
+                    endRadius: 210
+                )
+            }
+            .frame(height: 260)
         }
         .ignoresSafeArea()
     }
 
     var body: some View {
-        ScrollView {
-            VStack(spacing: 0) {
-                profileHeader
-                    .padding(.horizontal, 18)
-                    .padding(.top, 4)
-                    .padding(.bottom, 18)
+        GeometryReader { geometry in
+            ZStack(alignment: .top) {
+                headerBackdrop
 
-                contentSheet
+                ScrollView {
+                    VStack(spacing: 0) {
+                        profileHeader
+                            .padding(.horizontal, 18)
+                            .padding(.top, 52)
+                            .padding(.bottom, 18)
+
+                        contentSheet(minHeight: max(460, geometry.size.height - 170))
+                    }
+                }
+                .scrollIndicators(.hidden)
+
+                topUtilityBar
             }
         }
-        .background(headerBackdrop)
         .toolbar(.hidden, for: .navigationBar)
         .fullScreenCover(isPresented: $showingLogin) {
             HongguoLoginSheet().environmentObject(library)
@@ -550,30 +568,35 @@ struct LibraryView: View {
         }
     }
 
+    private var topUtilityBar: some View {
+        HStack(spacing: 6) {
+            Spacer()
+            Button {
+                appearance = scheme == .dark ? "light" : "dark"
+            } label: {
+                Image(systemName: scheme == .dark ? "sun.max" : "moon")
+                    .font(.system(size: 19, weight: .medium))
+                    .frame(width: 40, height: 40)
+                    .contentShape(Rectangle())
+            }
+            .accessibilityLabel(scheme == .dark ? "切换到浅色模式" : "切换到深色模式")
+
+            NavigationLink(value: Route.settings) {
+                Image(systemName: "line.3.horizontal")
+                    .font(.system(size: 20, weight: .medium))
+                    .frame(width: 40, height: 40)
+                    .contentShape(Rectangle())
+            }
+            .accessibilityLabel("设置")
+        }
+        .buttonStyle(.plain)
+        .foregroundStyle(.primary)
+        .padding(.horizontal, 16)
+        .padding(.top, 4)
+    }
+
     private var profileHeader: some View {
         VStack(alignment: .leading, spacing: 16) {
-            HStack(spacing: 6) {
-                Spacer()
-                Button {
-                    appearance = scheme == .dark ? "light" : "dark"
-                } label: {
-                    Image(systemName: scheme == .dark ? "sun.max" : "moon")
-                        .font(.system(size: 19, weight: .medium))
-                        .frame(width: 40, height: 40)
-                        .contentShape(Rectangle())
-                }
-                .accessibilityLabel(scheme == .dark ? "切换到浅色模式" : "切换到深色模式")
-
-                NavigationLink(value: Route.settings) {
-                    Image(systemName: "line.3.horizontal")
-                        .font(.system(size: 20, weight: .medium))
-                        .frame(width: 40, height: 40)
-                        .contentShape(Rectangle())
-                }
-                .accessibilityLabel("设置")
-            }
-            .foregroundStyle(.primary)
-
             if library.signedIn {
                 HStack(spacing: 14) {
                     Button { showingAccount = true } label: { avatarView }
@@ -705,7 +728,7 @@ struct LibraryView: View {
         }
     }
 
-    private var contentSheet: some View {
+    private func contentSheet(minHeight: CGFloat) -> some View {
         VStack(alignment: .leading, spacing: 14) {
             if let err = library.cloudError, library.signedIn {
                 HStack(spacing: 8) {
@@ -749,11 +772,12 @@ struct LibraryView: View {
         .padding(.horizontal, 16)
         .padding(.top, 16)
         .padding(.bottom, 28)
-        .frame(maxWidth: .infinity, minHeight: 480, alignment: .topLeading)
-        .background(
-            sheetBackground,
-            in: UnevenRoundedRectangle(topLeadingRadius: 22, topTrailingRadius: 22)
-        )
+        .frame(maxWidth: .infinity, minHeight: minHeight, alignment: .topLeading)
+        .background(alignment: .top) {
+            UnevenRoundedRectangle(topLeadingRadius: 22, topTrailingRadius: 22)
+                .fill(sheetBackground)
+                .padding(.bottom, -600)
+        }
     }
 
     private var subFilterBar: some View {

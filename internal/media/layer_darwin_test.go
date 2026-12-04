@@ -15,6 +15,9 @@ import (
 )
 
 func TestLayerReleasesPixelsAndNativeObjects(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping slow integration test in short mode")
+	}
 	path, err := filepath.Abs("../../testdata/silent.mp4")
 	if err != nil {
 		t.Fatal(err)
@@ -136,6 +139,9 @@ func TestLayerReleasesPixelsAndNativeObjects(t *testing.T) {
 // A picture shown whole keeps no mask, whose offscreen pass would keep HDR
 // video from reaching the display directly; a viewport cropping it gets one.
 func TestLayerMasksOnlyWhenCropped(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping slow integration test in short mode")
+	}
 	path, err := filepath.Abs("../../testdata/silent.mp4")
 	if err != nil {
 		t.Fatal(err)

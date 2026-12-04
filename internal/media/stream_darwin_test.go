@@ -15,6 +15,7 @@ import (
 )
 
 func TestTimeConversion(t *testing.T) {
+	t.Parallel()
 	for _, want := range []time.Duration{0, 42*time.Second + 123*time.Millisecond, 4 * time.Hour} {
 		got := (cmTime{Value: int64(want), Timescale: int32(time.Second), Flags: 1}).dur()
 		if got != want {
@@ -27,6 +28,10 @@ func TestTimeConversion(t *testing.T) {
 }
 
 func TestVideoStream(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping slow integration test in short mode")
+	}
+	t.Parallel()
 	path, err := filepath.Abs("../../testdata/silent.mp4")
 	if err != nil {
 		t.Fatal(err)
@@ -86,6 +91,7 @@ func TestVideoStream(t *testing.T) {
 // A streamed video is kept in memory, not in CoreMedia's disk cache, which
 // lists each URL it holds in $TMPDIR/MediaCache/diskcacherepository.plist.
 func TestVideoStreamSkipsDiskCache(t *testing.T) {
+	t.Parallel()
 	path, err := filepath.Abs("../../testdata/silent.mp4")
 	if err != nil {
 		t.Fatal(err)
@@ -107,6 +113,7 @@ func TestVideoStreamSkipsDiskCache(t *testing.T) {
 }
 
 func TestPreloadedAssetOpensWithoutPixelOutput(t *testing.T) {
+	t.Parallel()
 	path, err := filepath.Abs("../../testdata/silent.mp4")
 	if err != nil {
 		t.Fatal(err)
@@ -145,6 +152,7 @@ func TestPreloadedAssetOpensWithoutPixelOutput(t *testing.T) {
 }
 
 func TestDiscardedPreloadCancelsRequest(t *testing.T) {
+	t.Parallel()
 	entered, canceled, finish := make(chan struct{}, 1), make(chan struct{}, 1), make(chan struct{})
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		select {
@@ -184,6 +192,10 @@ func TestDiscardedPreloadCancelsRequest(t *testing.T) {
 }
 
 func TestVideoLoopsAndRecoversAfterHiddenGap(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping slow integration test in short mode")
+	}
+	t.Parallel()
 	path, _ := filepath.Abs("../../testdata/silent.mp4")
 	l, err := OpenVideo(t.Context(), "file://"+path, nil)
 	if err != nil {
@@ -225,6 +237,7 @@ func TestVideoLoopsAndRecoversAfterHiddenGap(t *testing.T) {
 }
 
 func TestCloseWaitingStream(t *testing.T) {
+	t.Parallel()
 	entered := make(chan struct{}, 1)
 	finish := make(chan struct{})
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -274,6 +287,7 @@ func (w meteredResponse) Write(p []byte) (int, error) {
 }
 
 func TestVideoStartsBeforeFullTransfer(t *testing.T) {
+	t.Parallel()
 	path := os.Getenv("DY_TEST_MP4")
 	if path == "" {
 		t.Skip("DY_TEST_MP4 not set")

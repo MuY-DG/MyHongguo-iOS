@@ -17,11 +17,6 @@ import (
 	"douyin/internal/media"
 )
 
-const (
-	cloudHistoryPageSize = 100
-	cloudHistoryCap      = 2000
-)
-
 type request struct {
 	Action       string
 	Query        string
@@ -223,12 +218,15 @@ func (s *service) call(ctx context.Context, r request) (any, error) {
 		if err != nil {
 			return nil, err
 		}
-		items, err := readCloudHistory(ctx, acct)
+		items, err := hg.ReadCloudHistory(ctx, acct)
 		if err != nil {
 			return nil, err
 		}
 		out := make([]cloudProgressDTO, 0, len(items))
 		for _, item := range items {
+			if item.Series.ID == "" {
+				continue
+			}
 			out = append(out, mapCloudProgressDTO(item))
 		}
 		return out, nil
@@ -520,43 +518,6 @@ func mapCloudReservationDTOs(items []hg.CloudReservation) []cloudReservationDTO 
 		})
 	}
 	return out
-}
-
-// readCloudHistory mirrors upstream hgReadCloudHistory: pages through series
-// history then single videos, keeping the newest entry per series.
-func readCloudHistory(ctx context.Context, acct accountClient) ([]hg.CloudProgress, error) {
-	var out []hg.CloudProgress
-	at := map[string]int{}
-	for _, bookType := range []int{hg.BookTypeSeries, hg.BookTypeSingle} {
-		read := 0
-		for offset := 0; read < cloudHistoryCap; {
-			page, err := acct.CloudHistory(ctx, bookType, offset, cloudHistoryPageSize)
-			if err != nil {
-				if bookType == hg.BookTypeSeries && read == 0 {
-					return nil, err
-				}
-				break
-			}
-			read += len(page.Items)
-			for _, p := range page.Items {
-				if p.Series.ID == "" {
-					continue
-				}
-				if i, ok := at[p.Series.ID]; !ok {
-					at[p.Series.ID] = len(out)
-					out = append(out, p)
-				} else if p.UpdatedAt.After(out[i].UpdatedAt) {
-					out[i] = p
-				}
-			}
-			if !page.HasMore || page.NextOffset <= offset {
-				break
-			}
-			offset = page.NextOffset
-		}
-	}
-	slices.SortStableFunc(out, func(x, y hg.CloudProgress) int { return y.UpdatedAt.Compare(x.UpdatedAt) })
-	return out, nil
 }
 
 type mediaLease struct {

@@ -1524,7 +1524,7 @@ struct SearchScreen: View {
     private func load(reset: Bool) async {
         let term = query
         let activeFilter = filter
-        await feed.load(reset: reset) { Request(action: "search", query: term, filter: activeFilter, cursor: $0) }
+        await feed.load(reset: reset, endOnRepeat: true) { Request(action: "search", query: term, filter: activeFilter, cursor: $0) }
     }
 }
 
@@ -1562,7 +1562,7 @@ struct PersonView: View {
     }
 
     private func works(reset: Bool) async {
-        await feed.load(reset: reset) { Request(action: "works", cursor: $0, userID: id) }
+        await feed.load(reset: reset, endOnRepeat: true) { Request(action: "works", cursor: $0, userID: id) }
     }
 }
 

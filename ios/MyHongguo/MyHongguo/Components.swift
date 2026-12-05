@@ -404,7 +404,7 @@ final class Feed<P: CursorPage>: ObservableObject {
         error = nil
     }
 
-    func load(reset: Bool, _ request: (String) -> Request) async {
+    func load(reset: Bool, endOnRepeat: Bool = false, _ request: (String) -> Request) async {
         if !reset && (loading || next == nil) { return }
         if reset {
             generation += 1
@@ -421,9 +421,11 @@ final class Feed<P: CursorPage>: ObservableObject {
             let result: P = try await HongguoAPI.call(request(cursor))
             guard generation == ticket else { return }
             var ids = Set(items.map(\.id))
-            items += (result.items ?? []).filter { ids.insert($0.id).inserted }
+            let added = (result.items ?? []).filter { ids.insert($0.id).inserted }
+            items += added
             page = result
-            next = result.hasMore && !result.cursor.isEmpty && result.cursor != cursor ? result.cursor : nil
+            let hasAdvance = result.hasMore && !result.cursor.isEmpty && result.cursor != cursor
+            next = hasAdvance && !(endOnRepeat && added.isEmpty) ? result.cursor : nil
         } catch {
             guard generation == ticket, !Task.isCancelled else { return }
             self.error = error.localizedDescription
@@ -448,6 +450,12 @@ struct FeedFooter<P: CursorPage>: View {
                 .padding(.top, 4)
         } else if feed.items.isEmpty && feed.page != nil {
             EmptyState(title: empty)
+        } else if !feed.items.isEmpty {
+            Text("没有更多了")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 10)
         }
     }
 }

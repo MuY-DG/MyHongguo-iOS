@@ -115,6 +115,7 @@ type LiveSource struct {
 	EPG      string            `json:"epg,omitempty"`
 	Headers  map[string]string `json:"headers,omitempty"`
 	Channels []LiveChannel     `json:"channels,omitempty"`
+	Remote   bool              `json:"-"`
 }
 
 // ParseRule is one entry from a TVBox config's "parses" array.
@@ -475,6 +476,7 @@ type Service interface {
 	FetchImage(ctx context.Context, rawURL string, headers map[string]string) ([]byte, error)
 	FetchSubtitle(ctx context.Context, track SubtitleTrack, headers map[string]string) ([]SubtitleCue, error)
 	MediaClient() *http.Client
+	LiveMediaClient() *http.Client
 }
 
 // CineService extends Service with metadata discovery (Douban/TMDB), native

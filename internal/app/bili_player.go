@@ -1516,6 +1516,23 @@ func (a *app) biliWatchToolbarAndDesc(c *ui.Context, bp *biliPlayer, winH float3
 				bp.drawerOpen = true
 			}
 		})
+		// The tags close the foot, as on bilibili.com: each searches for itself
+		// over the video, as a search word in a comment does.
+		if len(bp.detail.Tags) > 0 {
+			ui.Row(c.Key("bili-watch-tags")).Wrap().Gap(8).Children(func() {
+				for _, tag := range bp.detail.Tags {
+					pill := ui.ButtonBase(c.Key("bili-tag:" + tag)).Height(24).PaddingX(10).Radius(12).Center().
+						FocusRing(false).Label("标签 " + tag)
+					hov := pill.Hovered()
+					pill.Background(onOff(hov, pal.pillHoverBg, pal.pillBg)).Border(1, pal.pillBorder).Children(func() {
+						ui.Text(c, tag).FontSize(12).TextColor(onOff(hov, pal.accent, pal.muted)).SingleLine().MaxWidth(240)
+					})
+					if pill.Clicked() {
+						a.biliSearchWord(tag)
+					}
+				}
+			})
+		}
 	})
 }
 
@@ -1559,7 +1576,7 @@ func (a *app) biliStage(c *ui.Context, b *biliApp, bp *biliPlayer, attachFooter 
 		bounds := box.Bounds()
 		now := c.Now()
 		px, py, over := box.PointerPosition()
-		overBar := over && bounds.H > 0 && py >= bounds.H-72
+		overBar := over && bounds.H > 0 && (py >= bounds.H-72 || a.overVideoRotation(px, py, bounds, rotationVODBottom))
 		overOverlay := over && !a.clear && bp.hud.overlayHovered
 		pinned := bp.paused || bp.dragging || bp.loading || bp.errMsg != "" ||
 			bp.qualityOpen || bp.speedOpen || bp.volumeOpen || bp.dmSettingsOpen || bp.subtitleOpen || bp.coinOpen || bp.favOpen || overBar || overOverlay
@@ -1622,7 +1639,11 @@ func (a *app) biliStage(c *ui.Context, b *biliApp, bp *biliPlayer, attachFooter 
 
 		a.biliStageStatusOverlay(c, bp)
 		a.stageIndicator(c)
-		a.biliSubtitleOverlay(c, bp, at, wantControls, bounds.H)
+		subBottom := onOff(wantControls, float32(78), 28)
+		hasNative := bp.activeSubIdx >= 0 && len(bp.subCues) > 0
+		if !a.syncAndDrawAISubtitle(c, "bili", bp.aiSubSource(), at, bp.paused, hasNative, subBottom, bounds.H) {
+			a.biliSubtitleOverlay(c, bp, at, wantControls, bounds.H)
+		}
 
 		// 网页全屏 draws no top bar: the stage's top edge moves the window,
 		// as the title strip over it does when it shows.
@@ -1741,12 +1762,11 @@ func (a *app) biliControls(c *ui.Context, bp *biliPlayer, at, dur time.Duration,
 		return
 	}
 	hasMulti := len(bp.detail.Pages) > 1 || (bp.pgc != nil && len(bp.pgc.Episodes) > 1)
-	hasSubs := len(bp.subtitles) > 0 || bp.needLoginSubtitle
 	winW, _ := c.Size()
 	fit := a.fitFor(c, bp.pl.vp, w, biliBarBase, sidePanel(&bp.drawerOpen, sideW(winW)))
 	show := fitBar(w-fit.width(), biliBarBase, []float32{
 		biliBarNav: onOff(hasMulti, float32(70), 0), biliBarDrawer: 61, biliBarDanmaku: 36, biliBarQuality: 82,
-		biliBarSpeed: 49, biliBarSubtitle: onOff(hasSubs, float32(49), 0), biliBarDanmakuSet: 34, biliBarClear: 73,
+		biliBarSpeed: 49, biliBarSubtitle: 49, biliBarDanmakuSet: 34, biliBarClear: 73,
 	})
 	col := ui.Column(c.Key("bili-controls")).Absolute().Left(0).Right(0).Bottom(0).
 		Opacity(alpha).Translate(0, (1-alpha)*8).
@@ -1829,6 +1849,7 @@ func (a *app) biliControls(c *ui.Context, bp *biliPlayer, at, dur time.Duration,
 				bp.drawerOpen = !bp.drawerOpen
 			}
 		})
+		a.rotateVideoButton(c, rotationVODBottom)
 	})
 }
 

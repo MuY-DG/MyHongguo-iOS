@@ -851,6 +851,68 @@ func TestHGPlayerDanmakuRenderAndToggle(t *testing.T) {
 	}
 }
 
+// The bar's 弹幕 input posts to the 红果 account where the episode plays, and
+// the bullet flies at once; a refused one leaves the screen and its text
+// returns to the input (#120).
+func TestHGPlayerSendsDanmaku(t *testing.T) {
+	t.Parallel()
+	svc := &playerStubHGService{
+		resolveFn: func(_ context.Context, epID string) (hg.Playback, error) {
+			return hg.Playback{
+				EpisodeID: epID,
+				Duration:  90 * time.Second,
+				ExpiresAt: time.Now().Add(10 * time.Minute),
+				Streams:   []hg.Stream{{Definition: "720p", Codec: "h264", URL: "https://cdn.example/" + epID + ".mp4", Height: 720}},
+			}, nil
+		},
+	}
+	a, tt, opened, mu := newHGPlayerTestEnv(t, svc, 90*time.Second)
+	acct := &fakeHGAccount{loggedIn: true}
+	a.newHGAccount = func(hg.Service) hgAccountAPI { return acct }
+	a.switchMode(modeHongguo)
+	tt.Frame()
+	a.hgOpenPlayer(hg.Series{ID: "71", Title: "弹幕剧"}, []hg.Episode{{ID: "72", Index: 1, Duration: 90 * time.Second}}, 0)
+	waitUntil(t, a, tt, "player ready", func() bool { return a.hg.player != nil && a.hg.player.pl.vp != nil })
+	mu.Lock()
+	vp := (*opened)[0].player
+	mu.Unlock()
+	vp.setPos(20 * time.Second)
+	hp := a.hg.player
+	tt.SetSize(1600, 900) // room in the bar for the input beside the open 选集
+
+	send := func(text string) {
+		t.Helper()
+		hp.dmDraft = text
+		tt.Frame()
+		if err := tt.Click("发送弹幕"); err != nil {
+			t.Fatalf("发送弹幕: %v; texts=%q", err, tt.Texts())
+		}
+		waitUntil(t, a, tt, "sent", func() bool { return !hp.dmSending })
+	}
+
+	send("这集太上头了")
+	acct.mu.Lock()
+	got := slices.Clone(acct.sentDanmaku)
+	acct.mu.Unlock()
+	if len(got) != 1 || got[0].ID != "71/72" || got[0].Text != "这集太上头了" || got[0].At < 20*time.Second || got[0].At > 21*time.Second {
+		t.Fatalf("sent %+v, want 这集太上头了 on 71/72 at 20s", got)
+	}
+	i := slices.IndexFunc(hp.danmaku, func(d hg.Danmaku) bool { return d.Text == "这集太上头了" })
+	tt.Frame()
+	if i < 0 || hp.danmaku[i].ID != "7710000000000000001" || hp.dmDraft != "" || !tt.HasText("弹幕已发送") {
+		t.Fatalf("after send: danmaku %+v draft %q texts %q", hp.danmaku, hp.dmDraft, tt.Texts())
+	}
+
+	acct.mu.Lock()
+	acct.danmakuErr = errors.New("弹幕长度不正确")
+	acct.mu.Unlock()
+	send("发不出去的")
+	tt.Frame()
+	if slices.ContainsFunc(hp.danmaku, func(d hg.Danmaku) bool { return d.Text == "发不出去的" }) || hp.dmDraft != "发不出去的" || !tt.HasText("弹幕没发出去：弹幕长度不正确") {
+		t.Fatalf("after refusal: danmaku %+v draft %q texts %q", hp.danmaku, hp.dmDraft, tt.Texts())
+	}
+}
+
 func TestHGPlayerVolumeSpeedTheaterAndEscape(t *testing.T) {
 	t.Parallel()
 	svc := &playerStubHGService{
@@ -2009,5 +2071,165 @@ func TestHGTheaterFitWindow(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// #150: 红果's bar has 小窗, which plays the episode over other windows; the
+// main window shows 小窗播放中 meanwhile, 小窗 pauses it, and leaving 红果
+// closes it.
+func TestHGPlayerPip(t *testing.T) {
+	t.Parallel()
+	svc := &playerStubHGService{
+		resolveFn: func(_ context.Context, epID string) (hg.Playback, error) {
+			return hg.Playback{EpisodeID: epID, Duration: 90 * time.Second, ExpiresAt: time.Now().Add(10 * time.Minute),
+				Streams: []hg.Stream{{Definition: "720p", Codec: "h264", URL: "https://cdn.example/" + epID + ".mp4", Height: 720}}}, nil
+		},
+	}
+	a, tt, _, _ := newHGPlayerTestEnv(t, svc, 90*time.Second)
+	a.switchMode(modeHongguo)
+	tt.Frame()
+	a.hgOpenPlayer(hg.Series{ID: "s1", Title: "闪婚总裁", EpisodeCount: 2}, []hg.Episode{{ID: "e1", Index: 1}, {ID: "e2", Index: 2}}, 1)
+	tt.Frame()
+	waitUntil(t, a, tt, "episode playing", func() bool {
+		return a.hg.player != nil && a.hg.player.pl.vp != nil && !a.hg.player.loading
+	})
+	if err := tt.Click("小窗"); err != nil {
+		t.Fatalf("no 小窗 on 红果's bar: %v", err)
+	}
+	tt.Frame()
+	if !a.pipOn || !tt.HasText("小窗播放中") {
+		t.Fatalf("小窗 on: %v, main window %q", a.pipOn, tt.Texts())
+	}
+	pip := newPipTester(a, 320, 180)
+	pip.Frame()
+	if pip.HasText("在主窗口里") {
+		t.Fatalf("小窗 plays nothing: %q", pip.Texts())
+	}
+	pip.Move(160, 90) // its bar shows under the pointer
+	pip.Frame()
+	if err := pip.Click("暂停"); err != nil {
+		t.Fatal(err)
+	}
+	pip.Frame()
+	if !a.hg.player.paused || !pip.HasText("闪婚总裁 · 第2集") {
+		t.Fatalf("小窗 暂停: paused %v, %q", a.hg.player.paused, pip.Texts())
+	}
+	if err := tt.Click("回到这里播放"); err != nil {
+		t.Fatalf("click 回到这里播放: %v", err)
+	}
+	tt.Frame()
+	if a.pipOn {
+		t.Fatal("回到这里播放 did not close 小窗")
+	}
+	if err := tt.Click("小窗"); err != nil {
+		t.Fatalf("reopen 小窗: %v", err)
+	}
+	tt.Frame()
+	if !a.pipOn {
+		t.Fatal("reopen 小窗 failed")
+	}
+	a.switchMode(modeDouyin)
+	if a.pipOn {
+		t.Fatal("小窗 stayed open out of 红果")
+	}
+}
+
+// #178: 红果's 小窗 has the progress and 上一集/下一集 on its bar, and flies the
+// episode's bullet comments, which the main window flies no more meanwhile.
+func TestHGPipControlsAndDanmaku(t *testing.T) {
+	t.Parallel()
+	svc := &playerStubHGService{
+		resolveFn: func(_ context.Context, epID string) (hg.Playback, error) {
+			return hg.Playback{EpisodeID: epID, Duration: 90 * time.Second, ExpiresAt: time.Now().Add(10 * time.Minute),
+				Streams: []hg.Stream{{Definition: "720p", Codec: "h264", URL: "https://cdn.example/" + epID + ".mp4", Height: 720}}}, nil
+		},
+		danmakuFn: func(_ context.Context, seriesID, epID string, startMs int64, cursor string) (hg.DanmakuPage, error) {
+			return hg.DanmakuPage{Items: []hg.Danmaku{{At: 8 * time.Second, Text: "高能预警弹幕"}, {At: 9 * time.Second, Text: "太爽了吧"}}}, nil
+		},
+	}
+	a, tt, opened, mu := newHGPlayerTestEnv(t, svc, 90*time.Second)
+	a.switchMode(modeHongguo)
+	tt.Frame()
+	a.hgOpenPlayer(hg.Series{ID: "s1", Title: "闪婚总裁", EpisodeCount: 2}, []hg.Episode{{ID: "e1", Index: 1}, {ID: "e2", Index: 2}}, 0)
+	tt.Frame()
+	waitUntil(t, a, tt, "episode and comments loaded", func() bool {
+		return a.hg.player != nil && a.hg.player.pl.vp != nil && !a.hg.player.loading && a.hg.player.dmLoaded
+	})
+	if err := tt.Click("小窗"); err != nil {
+		t.Fatal(err)
+	}
+	mu.Lock()
+	vp := (*opened)[len(*opened)-1].player
+	mu.Unlock()
+	vp.setPos(10 * time.Second)
+	tt.Frame()
+	if n := len(a.hg.player.dm.lane); n != 0 {
+		t.Fatalf("the main window flies %d comments with 小窗 on", n)
+	}
+	pip := newPipTester(a, 480, 270)
+	pip.Move(240, 100)
+	pip.Frame()
+	if n := len(a.hg.player.dm.lane); n != 2 {
+		t.Fatalf("小窗 flies %d comments, want 2", n)
+	}
+	r, ok := pip.Find("进度")
+	if !ok {
+		t.Fatalf("no progress in 小窗: %q", pip.Texts())
+	}
+	pip.Press(r.X+r.W/2, r.Y+r.H/2)
+	pip.Frame()
+	pip.Release(r.X+r.W/2, r.Y+r.H/2)
+	pip.Frame()
+	vp.mu.Lock()
+	seeks := slices.Clone(vp.seeks)
+	vp.mu.Unlock()
+	if len(seeks) == 0 || seeks[len(seeks)-1] < 44*time.Second || seeks[len(seeks)-1] > 46*time.Second {
+		t.Fatalf("a press mid-progress seeks to %v, want 45s", seeks)
+	}
+	if ai, ok := pip.Access("上一集"); !ok || !ai.Disabled {
+		t.Fatalf("上一集 on the first episode: %+v, found %v", ai, ok)
+	}
+	if err := pip.Click("下一集"); err != nil {
+		t.Fatal(err)
+	}
+	if a.hg.player.epIdx != 1 || !a.pipOn {
+		t.Fatalf("下一集: episode %d, 小窗 %v", a.hg.player.epIdx, a.pipOn)
+	}
+}
+
+// #177: 小窗 minimizes the main window, which builds no frame meanwhile; the
+// episode moves on to the next as it ends all the same.
+func TestMinimizedHGMovesOnAsEpisodeEnds(t *testing.T) {
+	t.Parallel()
+	svc := &playerStubHGService{
+		resolveFn: func(_ context.Context, epID string) (hg.Playback, error) {
+			return hg.Playback{EpisodeID: epID, Duration: 90 * time.Second, ExpiresAt: time.Now().Add(10 * time.Minute),
+				Streams: []hg.Stream{{Definition: "720p", Codec: "h264", URL: "https://cdn.example/" + epID + ".mp4", Height: 720}}}, nil
+		},
+	}
+	a, tt, opened, mu := newHGPlayerTestEnv(t, svc, 90*time.Second)
+	a.switchMode(modeHongguo)
+	tt.Frame()
+	a.hgOpenPlayer(hg.Series{ID: "s1", Title: "闪婚总裁", EpisodeCount: 2}, []hg.Episode{{ID: "e1", Index: 1}, {ID: "e2", Index: 2}}, 0)
+	tt.Frame()
+	waitUntil(t, a, tt, "episode playing", func() bool {
+		return a.hg.player != nil && a.hg.player.pl.vp != nil && !a.hg.player.loading && !a.hg.player.paused
+	})
+	mu.Lock()
+	fp := (*opened)[len(*opened)-1].player
+	mu.Unlock()
+	fp.mu.Lock()
+	fp.pos = 90*time.Second - 100*time.Millisecond
+	fp.mu.Unlock()
+	// What the minimized window does in place of its frames, then what it
+	// posted, building no frame.
+	a.followVideo()
+	for a.hg.player.epIdx != 1 {
+		select {
+		case fn := <-a.posted:
+			fn()
+		case <-time.After(time.Second):
+			t.Fatalf("the episode ended while minimized and did not move on: playing episode %d", a.hg.player.epIdx)
+		}
 	}
 }

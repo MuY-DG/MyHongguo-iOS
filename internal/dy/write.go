@@ -486,14 +486,22 @@ func (c *Client) SendDanmaku(id, uid string, at time.Duration, text string) erro
 	return c.post("/aweme/v1/web/danmaku/post_v2/", q.Encode(), "", form)
 }
 
-// ShareFriends lists the accounts the web page's share panel offers, in its
-// order, for the panel shares to no one it does not list (#53). The page
-// asks im/spotlight/relation as below and lists, leaving out whom
-// remove_share_panel_info names, those shared to lately, then sorted_info's,
-// then the followings, mutual ones first (its ShareContent chunk,
-// 2026-12-04). Without source=coldup and the time now the recent ones never
-// came, and the list was only whom the user follows (#134).
-func (c *Client) ShareFriends() ([]User, error) {
+// Sharee is one the share panel offers: an account, or a group chat the
+// user is in.
+type Sharee struct {
+	ID           string // the account's sec_uid, or the group's conversation short ID
+	Name, Avatar string
+	Group        bool
+}
+
+// ShareFriends lists the accounts and group chats the web page's share panel
+// offers, in its order, for the panel shares to no one it does not list
+// (#53). The page asks im/spotlight/relation as below and lists, leaving out
+// whom remove_share_panel_info names, those shared to lately, then
+// sorted_info's, then the followings, mutual ones first (its ShareContent
+// chunk, 2026-12-04). Without source=coldup and the time now the recent ones
+// never came, and the list was only whom the user follows (#134).
+func (c *Client) ShareFriends() ([]Sharee, error) {
 	type entry struct {
 		SecUID  string `json:"sec_uid"`
 		ConvID  string `json:"conv_id"`
@@ -514,47 +522,73 @@ func (c *Client) ShareFriends() ([]User, error) {
 	for _, e := range r.Removed {
 		seen[cmp.Or(e.ConvID, e.SecUID)] = true
 	}
-	var chatted []string
-	take := func(key, secUID string) {
-		if key != "" && !seen[key] {
-			seen[key] = true
-			if secUID != "" {
-				chatted = append(chatted, secUID)
-			}
+	var chatted []entry
+	var userIDs, groupIDs []string
+	take := func(key string, e entry) {
+		if key == "" || seen[key] {
+			return
+		}
+		seen[key] = true
+		chatted = append(chatted, e)
+		if e.SecUID != "" {
+			userIDs = append(userIDs, e.SecUID)
+		} else {
+			groupIDs = append(groupIDs, e.ShortID)
 		}
 	}
 	for _, e := range r.Recent {
-		take(cmp.Or(e.SecUID, e.ConvID), e.SecUID)
+		take(cmp.Or(e.SecUID, e.ConvID), entry{SecUID: e.SecUID, ShortID: e.ConvID})
 	}
 	for _, e := range r.Sorted {
-		take(cmp.Or(e.SecUID, e.ShortID, e.ConvID), e.SecUID)
+		short := cmp.Or(e.ShortID, e.ConvID)
+		take(cmp.Or(e.SecUID, short), entry{SecUID: e.SecUID, ShortID: short})
 	}
-	var byStatus [3][]User
+	var byStatus [3][]Sharee
 	for _, u := range r.Followings {
 		if u.SecUID == "" || seen[u.SecUID] || u.Blocked || u.FollowStatus < 0 || u.FollowStatus > 2 {
 			continue
 		}
 		seen[u.SecUID] = true
-		byStatus[u.FollowStatus] = append(byStatus[u.FollowStatus], u.user())
+		byStatus[u.FollowStatus] = append(byStatus[u.FollowStatus], u.sharee())
 	}
-	users, err := c.imUsers(chatted)
+	users, err := c.imUsers(userIDs)
 	if err != nil {
 		return nil, err
 	}
-	var out []User
-	for _, id := range chatted {
-		if u, ok := users[id]; ok && !u.Blocked {
-			out = append(out, u.user())
+	groups, err := c.imGroups(groupIDs)
+	if err != nil {
+		return nil, err
+	}
+	var out []Sharee
+	for _, e := range chatted {
+		if u, ok := users[e.SecUID]; ok && !u.Blocked {
+			out = append(out, u.sharee())
+		} else if g, ok := groups[e.ShortID]; ok && e.SecUID == "" {
+			out = append(out, g)
 		}
 	}
 	return slices.Concat(out, byStatus[2], byStatus[1], byStatus[0]), nil
+}
+
+// PrepareShare loads v's page, where ShareTo shares it from, as its share
+// panel opens: by the time a friend is picked the page is there, as on the
+// web, rather than loaded then (#134).
+func (c *Client) PrepareShare(v Video) error {
+	writeGate.lock(true)
+	defer writeGate.unlock()
+	if c.web == nil {
+		return errNoWeb
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	return c.web.Load(ctx, v.PageURL(), false)
 }
 
 // ShareTo sends the video with the given ID to one of ShareFriends in a
 // direct message, as the web page's share panel does. With dry it goes as
 // far as the message leaving and stops it there, which tests the way
 // without sending anything. A 图文 post shares from its own page, /note/.
-func (c *Client) ShareTo(v Video, to User, dry bool) error {
+func (c *Client) ShareTo(v Video, to Sharee, dry bool) error {
 	writeGate.lock(true)
 	defer writeGate.unlock()
 	if c.web == nil {
@@ -660,19 +694,20 @@ if (!window.__mdHooked) {
   };
 }
 window.__mdDecode = decode;
-let icon;
-for (let i = 0; i < 40 && !icon; i++) { await sleep(500); icon = document.querySelector('[data-e2e="video-share-icon-container"]'); }
+// Looked for at once and then every 100 ms: the page is often up already (#134).
+let icon = document.querySelector('[data-e2e="video-share-icon-container"]');
+for (let i = 0; i < 200 && !icon; i++) { await sleep(100); icon = document.querySelector('[data-e2e="video-share-icon-container"]'); }
 if (!icon) return { reply: "视频页没载入分享按钮" };
 document.querySelectorAll("video").forEach(v => { v.muted = true; v.pause(); });
 const hover = (e) => { for (const t of ["pointerover", "pointerenter", "mouseover", "mouseenter", "mousemove"]) e.dispatchEvent(new MouseEvent(t, { bubbles: t !== "mouseenter" && t !== "pointerenter", cancelable: true, view: window })); };
 hover(icon);
 let btn = "", stuck = 0, seen = false;
-for (let i = 0; i < 40 && !(btn instanceof Element); i++) {
-  await sleep(500);
+for (let i = 0; i < 200 && !(btn instanceof Element); i++) {
+  if (i > 0) await sleep(100);
   btn = rowButton();
   seen = seen || btn !== "no panel";
-  if (btn === "no panel") i == 3 ? icon.click() : hover(icon); // open it, or again where it closed
-  if (btn === "not listed" && !scrollOn() && ++stuck > 3) break; // the list's end, once no more rows come
+  if (btn === "no panel" && i % 5 == 4) i == 19 ? icon.click() : hover(icon); // open it, or again where it closed
+  if (btn === "not listed" && i % 5 == 4 && !scrollOn() && ++stuck > 3) break; // the list's end, once no more rows come
 }
 if (!(btn instanceof Element)) return { reply: !seen ? "分享面板没打开" : "抖音的分享面板里没有「" + name + "」" };
 btn.click();

@@ -15,6 +15,7 @@ import (
 
 	"github.com/egoist/mygo/ui"
 
+	"douyin/internal/aisub"
 	"douyin/internal/hg"
 	"douyin/internal/hub"
 	"douyin/internal/media"
@@ -1005,7 +1006,8 @@ func (a *app) tvOpenStream(tp *tvPlayer, resume time.Duration) {
 	native := a.win != nil && media.NativeAvailable
 	// SplitAudio: a change of speed would stall a video Media Foundation
 	// plays with its sound (#26).
-	opts := media.StreamOptions{Headers: tp.headers(), Client: t.svc.MediaClient(), FilterAds: !tp.live && t.state.AdsFiltered(), SplitAudio: !tp.live}
+	client := onOff(tp.live, t.svc.LiveMediaClient(), t.svc.MediaClient())
+	opts := media.StreamOptions{Headers: tp.headers(), Client: client, FilterAds: !tp.live && t.state.AdsFiltered(), SplitAudio: !tp.live}
 	vod := !tp.live
 	go func() {
 		pl, err := openFn(ctx, url, opts, native, vod)
@@ -1476,10 +1478,6 @@ func (a *app) tvHandoff(tp *tvPlayer, auto bool) {
 	if auto {
 		tp.releasePlayer()
 		tp.loading, tp.errMsg, tp.status = true, "", "正在交给 "+player.Name+"…"
-	} else if tp.pl.vp != nil && !tp.paused {
-		tp.paused = true
-		a.tvCheckpoint(true)
-		tp.pauseMedia()
 	}
 	gen, res := tp.loadGen, tp.res
 	headers := tp.headers()
@@ -1489,7 +1487,7 @@ func (a *app) tvHandoff(tp *tvPlayer, auto bool) {
 	}
 	vod := !tp.live
 	filterAds := vod && t.state.AdsFiltered()
-	var client = t.svc.MediaClient()
+	client := onOff(tp.live, t.svc.LiveMediaClient(), t.svc.MediaClient())
 	launch := a.launchExternalPlayer
 	if launch == nil {
 		launch = tvbox.LaunchExternalPlayer
@@ -1524,6 +1522,11 @@ func (a *app) tvHandoff(tp *tvPlayer, auto bool) {
 			}
 			t.releaseExtProxy()
 			t.extProxyRelease = release
+			if !auto && current && tp.pl.vp != nil && !tp.paused {
+				tp.paused = true
+				a.tvCheckpoint(true)
+				tp.pauseMedia()
+			}
 			a.toast = "已用 " + player.Name + " 打开"
 			// Leaving MyTV mid-launch bumps loadGen, but the player did open this
 			// address, so the episode is still marked handed and not relaunched.
@@ -1682,7 +1685,7 @@ func (a *app) tvStage(c *ui.Context, t *tvApp, tp *tvPlayer) {
 		})
 		bounds := box.Bounds()
 		px, py, over := box.PointerPosition()
-		overBar := over && bounds.H > 0 && py >= bounds.H-72
+		overBar := over && bounds.H > 0 && (py >= bounds.H-72 || a.overVideoRotation(px, py, bounds, onOff(tp.live, rotationLiveBottom, rotationVODBottom)))
 		pinned := tp.paused || tp.dragging || tp.loading || tp.errMsg != "" || tp.detailErr != "" ||
 			tp.menuOpen() || overBar || tp.hud.overlayHovered
 		wantControls, hideIn := tp.hud.want(tp.stageKey(), c.Now(), px, py, over, pinned)
@@ -1718,7 +1721,11 @@ func (a *app) tvStage(c *ui.Context, t *tvApp, tp *tvPlayer) {
 			c.After(250 * time.Millisecond)
 		}
 
-		a.tvSubtitleOverlay(c, tp, at, onOff(wantControls, float32(76), 28), bounds.H)
+		subBottom := onOff(wantControls, float32(76), 28)
+		hasNative := tp.subIdx >= 0 && len(tp.cues) > 0
+		if !a.syncAndDrawAISubtitle(c, "tv", tp.aiSubSource(), at, tp.paused, hasNative, subBottom, bounds.H) {
+			a.tvSubtitleOverlay(c, tp, at, subBottom, bounds.H)
+		}
 		a.tvStageStatus(c, tp)
 		a.stageIndicator(c)
 
@@ -2028,6 +2035,7 @@ func (a *app) tvControls(c *ui.Context, tp *tvPlayer, at, dur time.Duration, w, 
 				tp.drawerOpen = !tp.drawerOpen
 			}
 		})
+		a.rotateVideoButton(c, onOff(tp.live, rotationLiveBottom, rotationVODBottom))
 	})
 }
 
@@ -2283,7 +2291,7 @@ func (a *app) tvCastTo(tp *tvPlayer, dev tvbox.CastDevice) {
 	vod := !tp.live
 	opts := media.StreamOptions{Headers: tp.headers(), FilterAds: vod && t.state.AdsFiltered()}
 	if t.svc != nil {
-		opts.Client = t.svc.MediaClient()
+		opts.Client = onOff(tp.live, t.svc.LiveMediaClient(), t.svc.MediaClient())
 	}
 	be := t.castBackend
 	a.toast = "正在投屏到 " + dev.Name + "…"
@@ -2434,18 +2442,44 @@ func (a *app) tvStreamMenu(c *ui.Context, tp *tvPlayer) {
 	})
 }
 
+func (tp *tvPlayer) aiSubKey() string {
+	if tp == nil {
+		return ""
+	}
+	if tp.live {
+		return "tvlive:" + tvFirst(tp.channel.Name, tp.streamURL())
+	}
+	return fmt.Sprintf("tv:%s:%d:%d", tvFirst(tp.vod.ID, tp.detail.Vod.ID, tp.title()), tp.routeIdx, tp.epIdx)
+}
+
+func (tp *tvPlayer) aiSubSource() aisub.StreamSource {
+	if tp == nil {
+		return aisub.StreamSource{}
+	}
+	return aisub.StreamSource{
+		Key:      tp.aiSubKey(),
+		URL:      tp.streamURL(),
+		Headers:  tp.headers(),
+		Live:     tp.live,
+		Duration: tp.duration(),
+		Media:    tp.pl.live,
+	}
+}
+
 func (a *app) tvSubMenu(c *ui.Context, tp *tvPlayer) {
-	label := onOff(tp.subIdx >= 0, "字幕", "字幕关")
-	btn := chip(c.Key("tv-sub"), label, tp.subIdx >= 0)
+	label := onOff(a.aiSub.on, "AI 字幕", onOff(tp.subIdx >= 0, "字幕", "字幕关"))
+	btn := chip(c.Key("tv-sub"), label, a.aiSub.on || tp.subIdx >= 0)
 	btn.Label("字幕：" + label)
 	if btn.Clicked() {
 		open := !tp.subMenuOpen
 		a.tvCloseMenus(tp)
 		tp.subMenuOpen = open
 	}
+	key := tp.aiSubKey()
 	barMenu(c, "tv-sub-menu", btn, &tp.subMenuOpen, 300, func() {
-		if choice(c, "关闭字幕", tp.subIdx < 0).Clicked() {
+		if choice(c, "关闭字幕", !a.aiSub.on && tp.subIdx < 0).Clicked() {
 			tp.subMenuOpen = false
+			a.setAISubEnabled(false, key)
 			a.tvLoadSubtitle(tp, -1)
 		}
 		var subs []tvbox.SubtitleTrack
@@ -2458,8 +2492,9 @@ func (a *app) tvSubMenu(c *ui.Context, tp *tvPlayer) {
 				label := tvSubtitleLabel(s, i)
 				n := labels[label] + 1
 				labels[label] = n
-				if tvSubChoice(c, i, label, n, i == tp.subIdx).Clicked() {
+				if tvSubChoice(c, i, label, n, !a.aiSub.on && i == tp.subIdx).Clicked() {
 					tp.subMenuOpen = false
+					a.setAISubEnabled(false, key)
 					if i != tp.subIdx {
 						a.tvLoadSubtitle(tp, i)
 					}
@@ -2471,6 +2506,7 @@ func (a *app) tvSubMenu(c *ui.Context, tp *tvPlayer) {
 				a.tvSearchOnlineSubs(tp)
 			}
 		}
+		a.aiSubMenuItems(c, "tv-sub", key, func() { tp.subMenuOpen = false }, func() { a.tvLoadSubtitle(tp, -1) })
 		a.subtitleSizeRow(c, "tv-sub-size")
 	})
 }

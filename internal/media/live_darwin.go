@@ -80,6 +80,7 @@ const waitingToPlay = 1
 type Live struct {
 	player, item, out objc.ID
 	release           func()
+	subtitleInput     subtitleLocation
 
 	mu       sync.Mutex // Close against a Next on the player's goroutine
 	closed   bool
@@ -205,6 +206,7 @@ func openStream(url string, headers map[string]string, vod, pixels bool) (*Live,
 	l, err := openAsset(asset, vod, pixels)
 	if err == nil {
 		l.hls = urlExt(url, "") == ".m3u8"
+		l.subtitleInput = subtitleLocation{url, headers}
 	}
 	return l, err
 }

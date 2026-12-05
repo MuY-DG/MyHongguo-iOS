@@ -12,6 +12,7 @@ import (
 
 	"github.com/egoist/mygo/ui"
 
+	"douyin/internal/aisub"
 	"douyin/internal/bili"
 	"douyin/internal/dy"
 	"douyin/internal/media"
@@ -87,6 +88,7 @@ type biliLivePlayer struct {
 	hud            hgStageHUD
 	qualityOpen    bool
 	volumeOpen     bool
+	subtitleOpen   bool
 	dmSettingsOpen bool
 	drawerOpen     bool
 	drawerInit     bool
@@ -594,7 +596,7 @@ func (a *app) biliLiveLobbyView(c *ui.Context, b *biliApp) {
 			AlignItems(ui.Center).FocusRing(false).Label("换一换")
 		rb.Background(onOff(rb.Hovered(), pal.pillHoverBg, pal.pillBg)).Border(1, pal.pillBorder)
 		rb.Children(func() {
-			ui.Icon(c, iconRefresh).Size(13, 13).TextColor(onOff(rb.Hovered(), pal.accent, pal.text))
+			spinningRefresh(c, rb, iconRefresh, 13).TextColor(onOff(rb.Hovered(), pal.accent, pal.text))
 			ui.Text(c, "换一换").FontSize(12.5).FontWeight(500).TextColor(onOff(rb.Hovered(), pal.accent, pal.text)).SingleLine()
 		})
 		if rb.Clicked() {
@@ -877,8 +879,8 @@ func (a *app) biliLiveStage(c *ui.Context, b *biliApp, lp *biliLivePlayer, attac
 		bounds := box.Bounds()
 		now := c.Now()
 		px, py, over := box.PointerPosition()
-		overBar := over && bounds.H > 0 && py >= bounds.H-64
-		pinned := lp.paused || lp.loading || lp.errMsg != "" || lp.qualityOpen || lp.volumeOpen || lp.dmSettingsOpen || overBar
+		overBar := over && bounds.H > 0 && (py >= bounds.H-64 || a.overVideoRotation(px, py, bounds, rotationLiveBottom))
+		pinned := lp.paused || lp.loading || lp.errMsg != "" || lp.qualityOpen || lp.volumeOpen || lp.subtitleOpen || lp.dmSettingsOpen || overBar
 		wantControls, hideIn := lp.hud.want(fmt.Sprintf("live:%d", lp.room.RoomID), now, px, py, over, pinned)
 		if hideIn > 0 {
 			c.After(hideIn)
@@ -887,7 +889,7 @@ func (a *app) biliLiveStage(c *ui.Context, b *biliApp, lp *biliLivePlayer, attac
 
 		picture.Children(func() {
 			if lp.pl.vp != nil {
-				a.mainVideo.video(c, lp.pl.vp, true, ui.Element{}, radius).Fill().Fit(ui.Contain)
+				a.mainVideo.video(c, lp.pl.vp, false, ui.Element{}, radius).Fill().Fit(ui.Contain)
 			}
 			if !videoPictureReady(lp.pl.vp) && b != nil && b.img != nil && lp.room.Cover != "" {
 				ui.Box(c).Absolute().Top(0).Left(0).Right(0).Bottom(0).Background(ui.RGB(0, 0, 0)).PassThrough().Children(func() {
@@ -968,13 +970,13 @@ func (a *app) biliLiveStage(c *ui.Context, b *biliApp, lp *biliLivePlayer, attac
 			}
 			fit := a.fitFor(c, lp.pl.vp, bounds.W, biliLiveBarBase, sidePanel(&lp.drawerOpen, 332))
 			show := fitBar(bounds.W-fit.width(), biliLiveBarBase, []float32{
-				biliLiveBarDrawer: 63, biliLiveBarDanmaku: 38, biliLiveBarQuality: 82, biliLiveBarReload: 37, biliLiveBarDanmakuSet: 36, biliLiveBarClear: 75,
+				biliLiveBarDrawer: 63, biliLiveBarDanmaku: 38, biliLiveBarQuality: 82, biliLiveBarSubtitle: 49, biliLiveBarReload: 37, biliLiveBarDanmakuSet: 36, biliLiveBarClear: 75,
 			})
 			bar.Children(func() {
 				if iconButton(c.Key("blive-toggle"), onOff(lp.paused, iconPlay, iconPause), 16, white, onOff(lp.paused, "继续", "暂停")).Clicked() {
 					a.biliToggleLivePlay()
 				}
-				if show[biliLiveBarReload] && iconButton(c.Key("blive-reload"), iconRefresh, 15, white, "刷新直播流").Clicked() {
+				if show[biliLiveBarReload] && refreshIconButton(c.Key("blive-reload"), 15, white, "刷新直播流").Clicked() {
 					a.biliLoadLiveStream(lp)
 				}
 				if show[biliLiveBarDanmaku] && chip(c.Key("blive-dm"), "弹", !a.dmOff).Clicked() {
@@ -982,12 +984,15 @@ func (a *app) biliLiveStage(c *ui.Context, b *biliApp, lp *biliLivePlayer, attac
 				}
 				if show[biliLiveBarDanmakuSet] {
 					a.danmakuSettingsButton(c, "blive-dm-set", &lp.dmSettingsOpen, func() {
-						lp.qualityOpen, lp.volumeOpen = false, false
+						lp.qualityOpen, lp.volumeOpen, lp.subtitleOpen = false, false, false
 					})
 				}
 				ui.Box(c).Grow(1)
 				if show[biliLiveBarClear] && toggleChip(c.Key("blive-clear"), "清屏", a.clear).Clicked() {
 					a.clear = !a.clear
+				}
+				if show[biliLiveBarSubtitle] {
+					a.biliLiveSubtitleMenu(c, lp)
 				}
 				if show[biliLiveBarQuality] { // Live quality selector
 					qLabel := biliFirstNonEmpty(lp.pb.QualityLabel, "画质")
@@ -995,7 +1000,7 @@ func (a *app) biliLiveStage(c *ui.Context, b *biliApp, lp *biliLivePlayer, attac
 					if qBtn.Clicked() {
 						lp.qualityOpen = !lp.qualityOpen
 						if lp.qualityOpen {
-							lp.volumeOpen, lp.dmSettingsOpen = false, false
+							lp.volumeOpen, lp.subtitleOpen, lp.dmSettingsOpen = false, false, false
 						}
 					}
 					barMenu(c, "blive-q-menu", qBtn, &lp.qualityOpen, 112, func() {
@@ -1022,9 +1027,61 @@ func (a *app) biliLiveStage(c *ui.Context, b *biliApp, lp *biliLivePlayer, attac
 				if show[biliLiveBarDrawer] && chip(c.Key("blive-drawer-toggle"), onOff(lp.drawerOpen, "收起栏", "展开栏"), lp.drawerOpen).Label("切换侧栏").Clicked() {
 					lp.drawerOpen = !lp.drawerOpen
 				}
+				a.rotateVideoButton(c, rotationLiveBottom)
 			})
 		}
 		a.stageIndicator(c)
+		subBottom := onOff(wantControls, float32(64), 24)
+		subAt := time.Since(lp.startedAt)
+		if lp.pl.live != nil {
+			subAt = lp.pl.live.Position()
+		}
+		a.syncAndDrawAISubtitle(c, "blive", lp.aiSubSource(), subAt, lp.paused, false, subBottom, bounds.H)
+	})
+}
+
+func (lp *biliLivePlayer) aiSubKey() string {
+	if lp == nil || lp.room.RoomID == 0 {
+		return ""
+	}
+	return fmt.Sprintf("blive:%d", lp.room.RoomID)
+}
+
+func (lp *biliLivePlayer) aiSubSource() aisub.StreamSource {
+	if lp == nil || lp.room.RoomID == 0 {
+		return aisub.StreamSource{}
+	}
+	rawURL := ""
+	if len(lp.pb.URLs) > 0 {
+		rawURL = lp.pb.URLs[0]
+	}
+	return aisub.StreamSource{
+		Key:     lp.aiSubKey(),
+		URL:     rawURL,
+		Headers: lp.pb.MediaHeaders,
+		Live:    true,
+		Media:   lp.pl.live,
+	}
+}
+
+func (a *app) biliLiveSubtitleMenu(c *ui.Context, lp *biliLivePlayer) {
+	label := onOff(a.aiSub.on, "AI 字幕", "字幕")
+	btn := chip(c.Key("blive-subtitle"), label, a.aiSub.on)
+	btn.Label("字幕：" + label)
+	if btn.Clicked() {
+		lp.subtitleOpen = !lp.subtitleOpen
+		if lp.subtitleOpen {
+			lp.qualityOpen, lp.volumeOpen, lp.dmSettingsOpen = false, false, false
+		}
+	}
+	key := lp.aiSubKey()
+	barMenu(c, "blive-subtitle-menu", btn, &lp.subtitleOpen, 184, func() {
+		if choice(c, "关闭字幕", !a.aiSub.on).Clicked() {
+			lp.subtitleOpen = false
+			a.setAISubEnabled(false, key)
+		}
+		a.aiSubMenuItems(c, "blive-sub", key, func() { lp.subtitleOpen = false }, nil)
+		a.subtitleSizeRow(c, "blive-sub-size")
 	})
 }
 
@@ -1035,6 +1092,7 @@ const (
 	biliLiveBarDrawer = iota
 	biliLiveBarDanmaku
 	biliLiveBarQuality
+	biliLiveBarSubtitle
 	biliLiveBarReload
 	biliLiveBarDanmakuSet
 	biliLiveBarClear

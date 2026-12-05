@@ -40,6 +40,9 @@ type fakeHGAccount struct {
 	favWrites []string
 	favErr    error
 	reserves  []string
+
+	sentDanmaku []hg.Danmaku // with At and Text as sent, ID the series and episode
+	danmakuErr  error
 }
 
 func qrPNG(t *testing.T) []byte {
@@ -161,6 +164,16 @@ func (f *fakeHGAccount) CloudReserve(_ context.Context, id string) error {
 	f.reserves = append(f.reserves, id)
 	f.upcoming = append(f.upcoming, hg.CloudReservation{Series: hg.Series{ID: id, Title: "新季"}})
 	return nil
+}
+
+func (f *fakeHGAccount) SendDanmaku(_ context.Context, seriesID, episodeID string, at time.Duration, text string) (hg.Danmaku, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.sentDanmaku = append(f.sentDanmaku, hg.Danmaku{ID: seriesID + "/" + episodeID, At: at, Text: text})
+	if f.danmakuErr != nil {
+		return hg.Danmaku{}, f.danmakuErr
+	}
+	return hg.Danmaku{ID: "7710000000000000001", At: at, Text: text}, nil
 }
 
 func (f *fakeHGAccount) snapshot() (uploads []hg.CloudProgress, favWrites []string, cancelled []string) {
@@ -573,12 +586,12 @@ func TestHGCloudHistoryKeepsSeriesWhenSingleVideosFail(t *testing.T) {
 			{Series: hg.Series{ID: "2"}, EpisodeIndex: 1, UpdatedAt: time.Unix(200, 0), BookType: hg.BookTypeSingle},
 		},
 	}
-	got, err := hgReadCloudHistory(context.Background(), acct)
+	got, err := hg.ReadCloudHistory(context.Background(), acct)
 	if err != nil || len(got) != 2 || got[0].Series.ID != "2" {
 		t.Fatalf("both types = %+v, %v", got, err)
 	}
 	acct.singleErr = errors.New("boom")
-	got, err = hgReadCloudHistory(context.Background(), acct)
+	got, err = hg.ReadCloudHistory(context.Background(), acct)
 	if err != nil || len(got) != 1 || got[0].Series.ID != "1" {
 		t.Fatalf("single videos failing = %+v, %v", got, err)
 	}

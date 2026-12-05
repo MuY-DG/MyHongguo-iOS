@@ -210,6 +210,13 @@ var lanProxy = &streamProxy{
 	client: localProxy.client,
 }
 
+// DropIdleConnections closes the proxies' pooled upstream connections, for
+// a player opened again after its stream went quiet without closing: the
+// connections pooled with the one that stalled may be dead as well (#121).
+func DropIdleConnections() {
+	localProxy.client.CloseIdleConnections()
+}
+
 // upstreamIdle is how long a read of a stream's body waits for its next
 // bytes. A connection that goes quiet without closing would hold the
 // player's read for good: Media Foundation then neither plays on nor
@@ -1104,7 +1111,7 @@ func (p *streamProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, err.Error(), http.StatusBadGateway)
 			return
 		}
-		if route.split.accept(ts) {
+		if route.split.accept(ts) && r.Header.Get(subtitleAudioHeader) == "" {
 			ts = stripTS(ts, false)
 		}
 		serveBytesWithRange(w, r, "video/mp2t", ts)

@@ -38,6 +38,7 @@ struct PlayerScreen: View {
     @EnvironmentObject private var library: WatchLibrary
     @AppStorage("quality") private var defaultQuality = "auto"
     @AppStorage("autoplay") private var autoplay = true
+    @AppStorage("autoplayNextSeason") private var autoplayNextSeason = true
     @AppStorage("danmaku") private var showDanmaku = true
 
     @StateObject private var lifetime = PlayerLifetime()
@@ -108,6 +109,10 @@ struct PlayerScreen: View {
     @State private var pendingRelated: Series?
     @State private var pendingSeason: PlayerSelection?
     @State private var pendingStoryEpisode: Episode?
+    @State private var seasons: [Season] = []
+    @State private var seasonsSeriesID = ""
+    @State private var nextSeasonTask: Task<Void, Never>?
+    @State private var startFromBeginning = false
     @State private var portraitPause = false
     @State private var sleepTask: Task<Void, Never>?
     @State private var sleepMinutes: Int?
@@ -144,6 +149,7 @@ struct PlayerScreen: View {
         case level(String, Float)
         case seek(Double)
         case playback(Bool)
+        case message(String)
     }
 
     static let portraitBackdrop = Color(red: 0.09, green: 0.10, blue: 0.105)
@@ -281,6 +287,9 @@ struct PlayerScreen: View {
         .task(id: suspended ? nil : loadID) {
             if !suspended { await loadEpisode() }
         }
+        .task(id: isFeed ? "" : selection.series.id) {
+            if !isFeed { await loadSeasons(for: selection.series.id) }
+        }
         .task(id: prefetchID) { await prefetch() }
         .task(id: spinnerPhase) {
             if spinnerPhase == 0 {
@@ -345,18 +354,106 @@ struct PlayerScreen: View {
         ready = false
         if (isFeed || autoplay), let nextEpisode {
             switchTo(nextEpisode)
-        } else {
-            speedHold = nil
-            wantsPlayback = false
-            player.pause()
-            player.seek(to: .zero)
-            position = 0
-            lastSaved = 0
-            ready = true
-            portraitPause = true
-            danmakuStart = 0
-            if showDanmaku { refreshDanmaku(at: 0) }
+            return
         }
+        if !isFeed && autoplay && autoplayNextSeason {
+            attemptNextSeason(from: selection.series.id)
+            return
+        }
+        finishPlayback(message: (!isFeed && autoplay) ? "全剧播放完毕" : nil)
+    }
+
+    private func loadSeasons(for seriesID: String) async {
+        guard !seriesID.isEmpty, seasonsSeriesID != seriesID else { return }
+        if !seasons.contains(where: { $0.id == seriesID }) {
+            seasons = []
+        }
+        guard let values: [Season] = try? await HongguoAPI.items(Request(action: "seasons", seriesID: seriesID)) else {
+            return
+        }
+        guard !Task.isCancelled, selection.series.id == seriesID else { return }
+        seasons = values
+        seasonsSeriesID = seriesID
+    }
+
+    private func attemptNextSeason(from originSeriesID: String) {
+        cancelNextSeason()
+        if seasonsSeriesID == originSeriesID {
+            resolveNextSeason(in: seasons, originSeriesID: originSeriesID)
+            return
+        }
+        speedHold = nil
+        player.pause()
+        loading = true
+        nextSeasonTask = Task { @MainActor in
+            let fetched: [Season] = (try? await HongguoAPI.items(Request(action: "seasons", seriesID: originSeriesID))) ?? []
+            guard !Task.isCancelled, !suspended, !showingDetails, selection.series.id == originSeriesID else { return }
+            nextSeasonTask = nil
+            seasons = fetched
+            seasonsSeriesID = originSeriesID
+            resolveNextSeason(in: fetched, originSeriesID: originSeriesID)
+        }
+    }
+
+    private func resolveNextSeason(in list: [Season], originSeriesID: String) {
+        guard let target = Season.next(after: originSeriesID, in: list) else {
+            finishPlayback(message: "全剧播放完毕")
+            return
+        }
+        let label = target.season.displayLabel(index: target.index)
+        if target.season.isUpcoming {
+            finishPlayback(message: "本季播放完毕，\(label)暂未上线")
+            return
+        }
+        advanceToNextSeason(target.season, label: label, originSeriesID: originSeriesID)
+    }
+
+    private func advanceToNextSeason(_ next: Season, label: String, originSeriesID: String) {
+        cancelNextSeason()
+        speedHold = nil
+        player.pause()
+        loading = true
+        nextSeasonTask = Task { @MainActor in
+            do {
+                async let seriesTask: Series? = try? await HongguoAPI.call(Request(action: "series", seriesID: next.id))
+                let episodes: [Episode] = try await HongguoAPI.items(Request(action: "episodes", seriesID: next.id))
+                let fetchedSeries = await seriesTask
+                guard !Task.isCancelled, !suspended, !showingDetails, selection.series.id == originSeriesID else { return }
+                nextSeasonTask = nil
+                guard let first = episodes.first else {
+                    finishPlayback(message: "本季播放完毕，\(label)暂无可播放剧集")
+                    return
+                }
+                let targetSeries = (fetchedSeries?.id.isEmpty == false ? fetchedSeries : nil) ?? next.series
+                adoptSelection(PlayerSelection(series: targetSeries, episodes: episodes, initial: first), fromStart: true)
+                showMessage("已自动连播下一季：\(label)")
+            } catch {
+                guard !Task.isCancelled, selection.series.id == originSeriesID else { return }
+                nextSeasonTask = nil
+                finishPlayback(message: "自动连播下一季失败")
+            }
+        }
+    }
+
+    private func finishPlayback(message: String?) {
+        cancelNextSeason()
+        speedHold = nil
+        loading = false
+        wantsPlayback = false
+        player.pause()
+        player.seek(to: .zero)
+        position = 0
+        lastSaved = 0
+        ready = true
+        portraitPause = true
+        danmakuStart = 0
+        if showDanmaku { refreshDanmaku(at: 0) }
+        if let message { showMessage(message) }
+    }
+
+    private func cancelNextSeason() {
+        nextSeasonTask?.cancel()
+        nextSeasonTask = nil
     }
 
     var body: some View {
@@ -2159,6 +2256,11 @@ struct PlayerScreen: View {
                     .font((fullscreen ? Font.title2 : .subheadline).monospacedDigit().weight(.semibold))
             case .playback(let playing):
                 Image(systemName: playing ? "play.fill" : "pause.fill").font(.title2.weight(.semibold))
+            case .message(let text):
+                Text(text)
+                    .font(.subheadline.weight(.medium))
+                    .foregroundStyle(.white)
+                    .multilineTextAlignment(.center)
             }
         }
         .padding(.horizontal, 18).padding(.vertical, 13)
@@ -2168,6 +2270,15 @@ struct PlayerScreen: View {
     private func showFeedback(_ value: Feedback) {
         feedbackTask?.cancel()
         feedback = value
+    }
+
+    private func showMessage(_ text: String, duration: Duration = .milliseconds(2200)) {
+        feedbackTask?.cancel()
+        feedback = .message(text)
+        feedbackTask = Task { @MainActor in
+            try? await Task.sleep(for: duration)
+            if !Task.isCancelled { feedback = nil }
+        }
     }
 
     private func dismissFeedback() {
@@ -2220,6 +2331,7 @@ struct PlayerScreen: View {
 
     private func showDetails() {
         guard acceptsFeedTap else { return }
+        if nextSeasonTask != nil { finishPlayback(message: nil) }
         save()
         player.pause()
         showingDetails = true
@@ -2268,6 +2380,7 @@ struct PlayerScreen: View {
 
     private func setQuality(_ value: String) {
         guard value != quality else { return }
+        cancelNextSeason()
         save()
         discardItem()
         prefetched = nil
@@ -2365,6 +2478,7 @@ struct PlayerScreen: View {
         onScrubbingChange?(false)
         pagingTo = nil
         clearFeedTurn()
+        if nextSeasonTask != nil { finishPlayback(message: nil) }
         previewDirection = 0
         pageOffset = 0
         cancelDrag()
@@ -2389,7 +2503,7 @@ struct PlayerScreen: View {
         }
     }
 
-    private func adoptSelection(_ next: PlayerSelection) {
+    private func adoptSelection(_ next: PlayerSelection, fromStart: Bool = false) {
         guard selection.id != next.id else { return }
         // Keep the player and its action bar mounted. Only the media and
         // the labels belonging to the selected work change.
@@ -2402,24 +2516,28 @@ struct PlayerScreen: View {
         danmakuEpisode = nil
         bullets.clear()
         clearFeedTurn()
+        cancelNextSeason()
         prefetched = nil
         unlockSpeed()
         selection = next
-        enterEpisode(next.initial)
+        startFromBeginning = fromStart
+        enterEpisode(next.initial, fromStart: fromStart)
         attempt = 0
     }
 
     private func switchTo(_ chosen: Episode) {
         guard chosen.id != episode.id else { return }
+        cancelNextSeason()
+        startFromBeginning = false
         save()
         discardItem()
         enterEpisode(chosen)
     }
 
-    private func enterEpisode(_ chosen: Episode) {
+    private func enterEpisode(_ chosen: Episode, fromStart: Bool = false) {
         episode = chosen
         duration = chosen.seconds
-        position = library.entry(for: selection.series)?.positions[chosen.id] ?? 0
+        position = fromStart ? 0 : (library.entry(for: selection.series)?.positions[chosen.id] ?? 0)
         lastSaved = position
         if let first = firstFrame(for: chosen) {
             updateVideoRatio(CGSize(width: first.width, height: first.height))
@@ -2444,7 +2562,7 @@ struct PlayerScreen: View {
             playIfNeeded()
             return
         }
-        let start = library.entry(for: selection.series)?.positions[target.id] ?? 0
+        let start = startFromBeginning ? 0 : (library.entry(for: selection.series)?.positions[target.id] ?? 0)
         discardItem()
         duration = target.seconds
         position = start
@@ -2514,6 +2632,7 @@ struct PlayerScreen: View {
     }
 
     private func didPrepare(at seconds: Double) {
+        startFromBeginning = false
         position = seconds.isFinite ? seconds : 0
         lastSaved = position
         ready = true
@@ -2711,6 +2830,7 @@ struct PlayerScreen: View {
     private func tearDown() {
         save()
         clearFeedTurn()
+        cancelNextSeason()
         pagingTo = nil
         if fullscreenLandscape { PlayerOrientationDelegate.setFullscreen(false) }
         onFullscreenChange?(false)

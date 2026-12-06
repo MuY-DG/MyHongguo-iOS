@@ -83,9 +83,28 @@ struct Season: Identifiable, Decodable {
         case current = "Current"
     }
 
+    var isUpcoming: Bool { releaseStatus == 1 }
+
     var series: Series {
         Series(id: id, title: title, coverURL: coverURL, statusText: statusText,
                episodeCount: episodeCount, releaseStatus: releaseStatus)
+    }
+
+    func displayLabel(index: Int) -> String {
+        if let text = label.nonempty { return text }
+        if let text = title.nonempty { return text }
+        return index >= 0 ? "第\(index + 1)季" : "该季"
+    }
+
+    static func next(after seriesID: String, in seasons: [Season]) -> (season: Season, index: Int)? {
+        guard let currentIndex = seasons.firstIndex(where: { $0.id == seriesID }) else { return nil }
+        for index in (currentIndex + 1)..<seasons.count {
+            let candidate = seasons[index]
+            if !candidate.id.isEmpty && candidate.id != seriesID {
+                return (candidate, index)
+            }
+        }
+        return nil
     }
 }
 

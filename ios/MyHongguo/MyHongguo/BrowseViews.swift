@@ -2386,6 +2386,7 @@ struct SettingsView: View {
     @AppStorage("appearance") private var appearance = "system"
     @AppStorage("quality") private var quality = "auto"
     @AppStorage("autoplay") private var autoplay = true
+    @AppStorage("autoplayNextSeason") private var autoplayNextSeason = true
     @AppStorage("danmaku") private var danmaku = true
     @State private var showingLogin = false
     @State private var confirmLogout = false
@@ -2443,7 +2444,7 @@ struct SettingsView: View {
                     Text("深色").tag("dark")
                 }
             }
-            Section("播放") {
+            Section {
                 Picker("默认画质", selection: $quality) {
                     Text("智能").tag("auto")
                     Text("1080p").tag("1080p")
@@ -2451,7 +2452,13 @@ struct SettingsView: View {
                     Text("480p").tag("480p")
                 }
                 Toggle("自动连播", isOn: $autoplay)
+                Toggle("自动连播下一季", isOn: $autoplayNextSeason)
+                    .disabled(!autoplay)
                 Toggle("显示弹幕", isOn: $danmaku)
+            } header: {
+                Text("播放")
+            } footer: {
+                Text("多季短剧播完本季最后一集时，自动连播下一季第 1 集（刷剧时不切换）。")
             }
             Section("红果短剧") {
                 Button("重置匿名设备", role: .destructive) { resetting = true }

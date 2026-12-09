@@ -14,18 +14,36 @@ struct Series: Identifiable, Hashable, Codable {
     var tags: [String]?
     var actors: [String]?
     var contentType: Int? = nil
+    var followCount: Int64? = nil
 
     enum CodingKeys: String, CodingKey {
         case id = "ID", title = "Title", coverURL = "CoverURL", abstract = "Abstract"
         case score = "Score", category = "Category", statusText = "StatusText"
         case episodeCount = "EpisodeCount", releaseStatus = "ReleaseStatus", tags = "Tags", actors = "Actors"
-        case contentType = "ContentType"
+        case contentType = "ContentType", followCount = "FollowCount"
     }
 
     static let motionComicType = 1004
     static let pugcType = 1001
 
     var resolvedContentType: Int { contentType ?? 0 }
+    var resolvedFollowCount: Int64 { followCount ?? 0 }
+    var formattedFollowCount: String? { Self.formatCompactCount(resolvedFollowCount) }
+
+    static func formatCompactCount(_ count: Int64) -> String? {
+        guard count > 0 else { return nil }
+        if count >= 100_000_000 {
+            let value = Double(count) / 100_000_000.0
+            let text = String(format: "%.1f", value)
+            return "\(text.hasSuffix(".0") ? String(text.dropLast(2)) : text)亿"
+        }
+        if count >= 10_000 {
+            let value = Double(count) / 10_000.0
+            let text = String(format: "%.1f", value)
+            return "\(text.hasSuffix(".0") ? String(text.dropLast(2)) : text)万"
+        }
+        return "\(count)"
+    }
 
     func matchesFeedScope(_ scope: String) -> Bool {
         switch scope {
@@ -412,12 +430,14 @@ final class WatchLibrary: ObservableObject {
         var episodeID: String?
         var episodeIndex: Int?
         var positions: [String: Double] = [:]
+        var duration: Double? = nil
+        var finished: Bool? = nil
         var watchedAt: Date?
         var inCloud = false
         var id: String { series.id }
 
         enum CodingKeys: String, CodingKey {
-            case series, favorite, episodeID, episodeIndex, positions, watchedAt
+            case series, favorite, episodeID, episodeIndex, positions, duration, finished, watchedAt
         }
     }
 
@@ -533,19 +553,21 @@ final class WatchLibrary: ObservableObject {
         }
         if signedIn {
             for item in cloudHistory {
-                if let hiddenAt = hiddenCloudHistory[item.series.id], item.updatedAt <= hiddenAt {
+                if isCloudHistoryHidden(item) {
                     continue
                 }
                 if let idx = recentIdx[item.series.id] {
                     mergedRecent[idx].inCloud = true
                     mergedRecent[idx].series = fillSeries(mergedRecent[idx].series, from: item.series)
                 } else {
+                    let durationSec = item.durationMS > 0 ? Double(item.durationMS) / 1000.0 : nil
                     var entry = Entry(
                         series: item.series,
                         favorite: cloudFavoriteIDs.contains(item.series.id),
                         episodeID: item.episodeID.isEmpty ? nil : item.episodeID,
                         episodeIndex: item.episodeIndex > 0 ? item.episodeIndex : nil,
                         positions: item.episodeID.isEmpty ? [:] : [item.episodeID: item.positionSeconds],
+                        duration: durationSec,
                         watchedAt: item.updatedDate,
                         inCloud: true
                     )
@@ -566,9 +588,18 @@ final class WatchLibrary: ObservableObject {
         reservations = upcoming + cloudOnlineReservations
     }
 
+    private func isCloudHistoryHidden(_ item: CloudProgressItem) -> Bool {
+        if let hiddenAt = hiddenCloudHistory[item.series.id], item.updatedAt <= hiddenAt {
+            return true
+        }
+        return false
+    }
+
     func hasWatched(_ seriesID: String) -> Bool {
         if entries[seriesID]?.watchedAt != nil { return true }
-        if signedIn, cloudHistoryBySeries[seriesID] != nil { return true }
+        if signedIn, let cloud = cloudHistoryBySeries[seriesID], !isCloudHistoryHidden(cloud) {
+            return true
+        }
         return false
     }
 
@@ -754,7 +785,7 @@ final class WatchLibrary: ObservableObject {
         }
     }
 
-    func record(_ series: Series, _ episode: Episode, seconds: Double, duration: Double = 0, force: Bool = false) {
+    func record(_ series: Series, _ episode: Episode, seconds: Double, duration: Double = 0, force: Bool = false, finished: Bool = false) {
         guard seconds.isFinite && seconds >= 0 else { return }
         let now = Date()
         let previousHead = recent.first
@@ -764,6 +795,20 @@ final class WatchLibrary: ObservableObject {
         entry.episodeID = episode.id
         entry.episodeIndex = episode.index
         entry.positions[episode.id] = seconds
+        let resolvedDuration = duration > 0 ? duration : episode.seconds
+        if resolvedDuration > 0 {
+            entry.duration = resolvedDuration
+        }
+        let nearEnd = resolvedDuration > 0 && seconds >= resolvedDuration - 5
+        if entry.series.episodeCount > 0 && episode.index > 0 {
+            if episode.index < entry.series.episodeCount {
+                entry.finished = false
+            } else if finished || nearEnd {
+                entry.finished = true
+            }
+        } else if finished {
+            entry.finished = true
+        }
         entry.watchedAt = now
         entries[series.id] = entry
         if hiddenCloudHistory.removeValue(forKey: series.id) != nil {
@@ -825,6 +870,7 @@ final class WatchLibrary: ObservableObject {
     func removeHistories(_ seriesIDs: Set<String>) {
         guard !seriesIDs.isEmpty else { return }
         var changedHidden = false
+        let nowSec = Int64(Date().timeIntervalSince1970)
         for id in seriesIDs {
             if var entry = entries[id] {
                 if entry.favorite {
@@ -832,13 +878,15 @@ final class WatchLibrary: ObservableObject {
                     entry.episodeID = nil
                     entry.episodeIndex = nil
                     entry.positions = [:]
+                    entry.duration = nil
+                    entry.finished = nil
                     entries[id] = entry
                 } else {
                     entries.removeValue(forKey: id)
                 }
             }
-            if let cloud = cloudHistoryBySeries[id] {
-                hiddenCloudHistory[id] = max(cloud.updatedAt, Int64(Date().timeIntervalSince1970))
+            if signedIn || cloudHistoryBySeries[id] != nil {
+                hiddenCloudHistory[id] = max(cloudHistoryBySeries[id]?.updatedAt ?? 0, nowSec)
                 changedHidden = true
             }
         }
@@ -895,7 +943,8 @@ final class WatchLibrary: ObservableObject {
 
     private func mergedProgress(for series: Series) -> Entry? {
         let local = entries[series.id]
-        guard signedIn, let cloud = cloudHistoryBySeries[series.id], cloud.episodeIndex > 0 else {
+        guard signedIn, let cloud = cloudHistoryBySeries[series.id], cloud.episodeIndex > 0,
+              !isCloudHistoryHidden(cloud) else {
             return local
         }
         if let local, let localDate = local.watchedAt, !(cloud.updatedDate > localDate) {
@@ -912,6 +961,9 @@ final class WatchLibrary: ObservableObject {
         out.episodeIndex = cloud.episodeIndex
         if !cloud.episodeID.isEmpty {
             out.positions[cloud.episodeID] = cloud.positionSeconds
+        }
+        if cloud.durationMS > 0 {
+            out.duration = Double(cloud.durationMS) / 1000.0
         }
         out.watchedAt = cloud.updatedDate
         out.inCloud = true
@@ -935,6 +987,7 @@ final class WatchLibrary: ObservableObject {
         if let tags = incoming.tags, !tags.isEmpty { out.tags = tags }
         if let actors = incoming.actors, !actors.isEmpty { out.actors = actors }
         if let ct = incoming.contentType, ct > 0 { out.contentType = ct }
+        if let fc = incoming.followCount, fc > 0 { out.followCount = fc }
         return out
     }
 
@@ -946,8 +999,10 @@ final class WatchLibrary: ObservableObject {
             out.coverURL = extra.coverURL
         }
         if out.abstract.isEmpty { out.abstract = extra.abstract }
+        if out.score.isEmpty { out.score = extra.score }
         if out.episodeCount == 0 { out.episodeCount = extra.episodeCount }
         if out.contentType == nil || out.contentType == 0 { out.contentType = extra.contentType }
+        if (out.followCount ?? 0) <= 0, let fc = extra.followCount, fc > 0 { out.followCount = fc }
         return out
     }
 

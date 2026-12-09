@@ -3,6 +3,28 @@ import UIKit
 
 @MainActor
 final class BrowseStore: ObservableObject {
+    enum ReleaseKindFilter: String, CaseIterable {
+        case all = "全部"
+        case drama = "真人剧"
+        case comic = "漫剧"
+
+        var emptyTitle: String {
+            switch self {
+            case .all: return "当天暂无上新剧集"
+            case .drama: return "当天暂无真人剧上新"
+            case .comic: return "当天暂无漫剧上新"
+            }
+        }
+
+        func matches(contentType: Int) -> Bool {
+            switch self {
+            case .all: return true
+            case .comic: return contentType == Series.motionComicType
+            case .drama: return contentType > 0 && contentType != Series.motionComicType && contentType != Series.pugcType
+            }
+        }
+    }
+
     struct FeedState {
         var items: [Series] = []
         var cursor: String? = nil
@@ -15,6 +37,9 @@ final class BrowseStore: ObservableObject {
 
     static let sections = ["推荐", "真人剧", "漫剧", "分类", "上新"]
     private static let cacheTTL: TimeInterval = 10 * 60
+    private static let hydrateBatchSize = 10
+    private static let releaseFilterMinVisible = 12
+    private static let releaseFilterMaxAutoPages = 6
 
     @Published var section = "推荐"
     @Published private(set) var discoveries: [String: FeedState] = [:]
@@ -28,11 +53,17 @@ final class BrowseStore: ObservableObject {
 
     @Published private(set) var releaseDays: [ReleaseDay] = []
     @Published var selectedDate = ""
+    @Published var releaseKind: ReleaseKindFilter = .all
     @Published private(set) var releaseFeeds: [String: FeedState] = [:]
+    @Published private(set) var releaseHydrating = false
 
     private var inFlightDiscovery: Set<String> = []
     private var inFlightCategory: Set<String> = []
     private var inFlightRelease: Set<String> = []
+    private var discoveryGen: [String: Int] = [:]
+    private var releaseContentTypes: [String: Int] = [:]
+    private var releaseHydrateGen: [String: Int] = [:]
+    private var releaseAutoPages: [String: Int] = [:]
 
     var activeDateID: String {
         if !selectedDate.isEmpty { return selectedDate }
@@ -86,7 +117,30 @@ final class BrowseStore: ObservableObject {
     func selectReleaseDate(_ dateID: String) {
         guard dateID != activeDateID else { return }
         selectedDate = dateID
-        Task { await ensureReleaseLoaded() }
+        releaseAutoPages[dateID] = 0
+        Task {
+            await ensureReleaseLoaded()
+            scheduleReleaseKindEnrichment(for: dateID)
+        }
+    }
+
+    func selectReleaseKind(_ kind: ReleaseKindFilter) {
+        guard releaseKind != kind else { return }
+        releaseKind = kind
+        let key = activeDateID
+        releaseAutoPages[key] = 0
+        if kind != .all {
+            scheduleReleaseKindEnrichment(for: key)
+        }
+    }
+
+    var displayedReleaseItems: [Series] {
+        let items = (releaseFeeds[activeDateID] ?? releaseFeeds[selectedDate])?.items ?? []
+        guard releaseKind != .all else { return items }
+        return items.filter { item in
+            let ct = item.resolvedContentType > 0 ? item.resolvedContentType : (releaseContentTypes[item.id] ?? 0)
+            return ct > 0 && releaseKind.matches(contentType: ct)
+        }
     }
 
     func ensureCurrentLoaded(force: Bool = false) async {
@@ -136,6 +190,10 @@ final class BrowseStore: ObservableObject {
 
     private func fetchDiscovery(channel: String, reset: Bool, cursor: String = "") async {
         inFlightDiscovery.insert(channel)
+        if reset {
+            discoveryGen[channel, default: 0] += 1
+        }
+        let gen = discoveryGen[channel, default: 0]
         var state = discoveries[channel] ?? FeedState()
         state.loading = true
         state.error = nil
@@ -152,9 +210,66 @@ final class BrowseStore: ObservableObject {
                   previousCursor: cursor, reset: reset, to: &updated)
             discoveries[channel] = updated
             prewarmCovers(incoming)
+            let missingScoreIDs = incoming.compactMap { item -> String? in
+                guard !item.id.isEmpty,
+                      item.score.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+                return item.id
+            }
+            if !missingScoreIDs.isEmpty {
+                Task { [weak self] in
+                    await self?.hydrateDiscoveryMeta(channel: channel, gen: gen, ids: missingScoreIDs)
+                }
+            }
         } catch {
             handleError(error, key: channel, map: &discoveries)
         }
+    }
+
+    /// Backfills missing Discover card heat/score (and episode/category metadata)
+    /// via series_batch (#400). Hongguo's Discover feed omits hot_score while
+    /// multi_video_detail returns it in 10-item batches.
+    private func hydrateDiscoveryMeta(channel: String, gen: Int, ids: [String]) async {
+        var uniqueIDs: [String] = []
+        var seen: Set<String> = []
+        for id in ids where seen.insert(id).inserted {
+            uniqueIDs.append(id)
+        }
+        for start in stride(from: 0, to: uniqueIDs.count, by: Self.hydrateBatchSize) {
+            guard !Task.isCancelled, discoveryGen[channel, default: 0] == gen else { return }
+            let chunk = Array(uniqueIDs[start..<min(start + Self.hydrateBatchSize, uniqueIDs.count)])
+            guard let details: [Series] = try? await HongguoAPI.items(
+                Request(action: "series_batch", seriesIDs: chunk)
+            ), !details.isEmpty else { continue }
+            guard !Task.isCancelled, discoveryGen[channel, default: 0] == gen,
+                  var state = discoveries[channel] else { return }
+            let byID = Dictionary(uniqueKeysWithValues: details.filter { !$0.id.isEmpty }.map { ($0.id, $0) })
+            var changed = false
+            for idx in state.items.indices {
+                guard let detail = byID[state.items[idx].id] else { continue }
+                let merged = Self.mergeDiscoverMeta(base: state.items[idx], detail: detail)
+                if merged != state.items[idx] {
+                    state.items[idx] = merged
+                    changed = true
+                }
+            }
+            if changed {
+                discoveries[channel] = state
+            }
+        }
+    }
+
+    private static func mergeDiscoverMeta(base: Series, detail: Series) -> Series {
+        var out = base
+        if out.score.isEmpty && !detail.score.isEmpty { out.score = detail.score }
+        if out.episodeCount == 0 && detail.episodeCount > 0 { out.episodeCount = detail.episodeCount }
+        if out.releaseStatus == 0 && detail.releaseStatus != 0 { out.releaseStatus = detail.releaseStatus }
+        if out.statusText.isEmpty && !detail.statusText.isEmpty { out.statusText = detail.statusText }
+        if out.category.isEmpty && !detail.category.isEmpty { out.category = detail.category }
+        if (out.tags ?? []).isEmpty, let tags = detail.tags, !tags.isEmpty { out.tags = tags }
+        if (out.actors ?? []).isEmpty, let actors = detail.actors, !actors.isEmpty { out.actors = actors }
+        if out.resolvedContentType == 0, let ct = detail.contentType, ct > 0 { out.contentType = ct }
+        if out.resolvedFollowCount <= 0, let fc = detail.followCount, fc > 0 { out.followCount = fc }
+        return out
     }
 
     // MARK: - Category Filter Panel & Results (分类)
@@ -265,6 +380,9 @@ final class BrowseStore: ObservableObject {
             }
             var updated = releaseFeeds[resolvedKey] ?? (resolvedKey == dateKey ? state : FeedState())
             let incoming = page.items ?? []
+            for item in incoming where !item.id.isEmpty && item.resolvedContentType > 0 {
+                releaseContentTypes[item.id] = item.resolvedContentType
+            }
             apply(incoming: incoming, cursor: page.cursor, hasMore: page.hasMore,
                   previousCursor: cursor, reset: reset, to: &updated)
             releaseFeeds[resolvedKey] = updated
@@ -272,8 +390,87 @@ final class BrowseStore: ObservableObject {
                 releaseFeeds.removeValue(forKey: dateKey)
             }
             prewarmCovers(incoming)
+            if releaseKind != .all {
+                scheduleReleaseKindEnrichment(for: resolvedKey)
+            }
         } catch {
             handleError(error, key: dateKey, map: &releaseFeeds)
+        }
+    }
+
+    private func scheduleReleaseKindEnrichment(for dateKey: String) {
+        guard releaseKind != .all, !dateKey.isEmpty, let state = releaseFeeds[dateKey] else { return }
+        let missingIDs = state.items.compactMap { item -> String? in
+            guard !item.id.isEmpty, item.resolvedContentType == 0, releaseContentTypes[item.id] == nil else {
+                return nil
+            }
+            return item.id
+        }
+        if !missingIDs.isEmpty {
+            releaseHydrateGen[dateKey, default: 0] += 1
+            let gen = releaseHydrateGen[dateKey, default: 0]
+            Task { [weak self] in
+                await self?.hydrateReleaseContentTypes(dateKey: dateKey, gen: gen, ids: missingIDs)
+            }
+            return
+        }
+        maybeAutoLoadMoreReleases(for: dateKey)
+    }
+
+    private func hydrateReleaseContentTypes(dateKey: String, gen: Int, ids: [String]) async {
+        releaseHydrating = true
+        defer {
+            if releaseHydrateGen[dateKey, default: 0] == gen {
+                releaseHydrating = false
+            }
+        }
+        for start in stride(from: 0, to: ids.count, by: Self.hydrateBatchSize) {
+            guard !Task.isCancelled, releaseHydrateGen[dateKey, default: 0] == gen else { return }
+            let chunk = Array(ids[start..<min(start + Self.hydrateBatchSize, ids.count)])
+            let details: [Series] = (try? await HongguoAPI.items(
+                Request(action: "series_batch", seriesIDs: chunk)
+            )) ?? []
+            guard !Task.isCancelled, releaseHydrateGen[dateKey, default: 0] == gen else { return }
+            let byID = Dictionary(uniqueKeysWithValues: details.filter { !$0.id.isEmpty }.map { ($0.id, $0) })
+            for id in chunk {
+                if let detail = byID[id], detail.resolvedContentType > 0 {
+                    releaseContentTypes[id] = detail.resolvedContentType
+                } else if releaseContentTypes[id] == nil {
+                    releaseContentTypes[id] = -1
+                }
+            }
+            if var state = releaseFeeds[dateKey] {
+                var changed = false
+                for idx in state.items.indices {
+                    let id = state.items[idx].id
+                    if let detail = byID[id] {
+                        let merged = Self.mergeDiscoverMeta(base: state.items[idx], detail: detail)
+                        if merged != state.items[idx] {
+                            state.items[idx] = merged
+                            changed = true
+                        }
+                    }
+                }
+                if changed {
+                    releaseFeeds[dateKey] = state
+                }
+            }
+        }
+        if releaseHydrateGen[dateKey, default: 0] == gen {
+            maybeAutoLoadMoreReleases(for: dateKey)
+        }
+    }
+
+    private func maybeAutoLoadMoreReleases(for dateKey: String) {
+        guard releaseKind != .all, dateKey == activeDateID,
+              let state = releaseFeeds[dateKey],
+              state.hasMore, !state.loading, !inFlightRelease.contains(dateKey) else { return }
+        guard displayedReleaseItems.count < Self.releaseFilterMinVisible else { return }
+        let pages = releaseAutoPages[dateKey, default: 0]
+        guard pages < Self.releaseFilterMaxAutoPages else { return }
+        releaseAutoPages[dateKey] = pages + 1
+        Task { [weak self] in
+            await self?.loadMoreRelease()
         }
     }
 
@@ -503,13 +700,24 @@ struct BrowseView: View {
 
     @ViewBuilder
     private var releaseDayStrip: some View {
-        if !store.releaseDays.isEmpty {
+        VStack(alignment: .leading, spacing: 8) {
+            if !store.releaseDays.isEmpty {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 8) {
+                        ForEach(store.releaseDays) { day in
+                            let selected = day.id == store.activeDateID
+                            theaterChip(day.label, selected: selected) {
+                                store.selectReleaseDate(day.id)
+                            }
+                        }
+                    }
+                }
+            }
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 8) {
-                    ForEach(store.releaseDays) { day in
-                        let selected = day.id == store.activeDateID
-                        theaterChip(day.label, selected: selected) {
-                            store.selectReleaseDate(day.id)
+                    ForEach(BrowseStore.ReleaseKindFilter.allCases, id: \.self) { kind in
+                        theaterChip(kind.rawValue, selected: store.releaseKind == kind) {
+                            store.selectReleaseKind(kind)
                         }
                     }
                 }
@@ -540,14 +748,16 @@ struct BrowseView: View {
     @ViewBuilder
     private var sectionBody: some View {
         let state = store.currentFeedState
+        let isNewRelease = store.section == "上新"
+        let items = isNewRelease ? store.displayedReleaseItems : state.items
         if store.section == "分类" && !store.filtersReady {
             EmptyView()
-        } else if let error = state.error, state.items.isEmpty {
+        } else if let error = state.error, items.isEmpty {
             FailureView(message: error) {
                 Task { await store.ensureCurrentLoaded(force: true) }
             }
             .padding(.top, 28)
-        } else if state.loading && state.items.isEmpty {
+        } else if (state.loading || (isNewRelease && store.releaseHydrating)) && items.isEmpty {
             VStack(spacing: 12) {
                 ProgressView()
                 Text("正在加载\(store.section)…")
@@ -556,19 +766,19 @@ struct BrowseView: View {
             }
             .frame(maxWidth: .infinity)
             .padding(.top, 72)
-        } else if state.items.isEmpty && state.loadedOnce {
-            EmptyState(title: store.section == "上新" ? "当天暂无上新剧集" : "暂无符合条件的剧集")
+        } else if items.isEmpty && state.loadedOnce && !state.hasMore {
+            EmptyState(title: isNewRelease ? store.releaseKind.emptyTitle : "暂无符合条件的剧集")
                 .padding(.top, 48)
         } else {
             TheaterSeriesGrid(
-                series: state.items,
-                showComicBadge: store.section != "漫剧" && store.section != "真人剧"
+                series: items,
+                showComicBadge: store.section != "漫剧" && store.section != "真人剧" && !(isNewRelease && store.releaseKind != .all)
             )
 
             if state.hasMore {
                 HStack {
                     Spacer()
-                    if state.loading {
+                    if state.loading || (isNewRelease && store.releaseHydrating) {
                         ProgressView().controlSize(.small)
                     } else if let error = state.error {
                         Button("加载失败，点击重试（\(error)）") {
@@ -589,7 +799,7 @@ struct BrowseView: View {
                         Task { await store.loadMoreCurrent() }
                     }
                 }
-            } else if !state.items.isEmpty {
+            } else if !items.isEmpty {
                 Text("已展示全部内容")
                     .font(.caption)
                     .foregroundStyle(.secondary)
@@ -2176,8 +2386,23 @@ struct LibraryView: View {
     }
 
     static func isEntryFinished(_ entry: WatchLibrary.Entry) -> Bool {
-        guard let ep = entry.episodeIndex, entry.series.episodeCount > 0 else { return false }
-        return ep >= entry.series.episodeCount
+        guard let ep = entry.episodeIndex, entry.series.episodeCount > 0, ep >= entry.series.episodeCount else {
+            return false
+        }
+        // Multi-episode series stay 已看完 once the record reaches the last episode
+        // even if replayed from the start (#346); single-episode titles must play to end.
+        if entry.series.episodeCount > 1 {
+            return true
+        }
+        if entry.finished == true {
+            return true
+        }
+        if let duration = entry.duration, duration > 0,
+           let epID = entry.episodeID, let pos = entry.positions[epID],
+           pos >= duration - 5 {
+            return true
+        }
+        return false
     }
 
     static func contentBadge(for series: Series) -> String? {

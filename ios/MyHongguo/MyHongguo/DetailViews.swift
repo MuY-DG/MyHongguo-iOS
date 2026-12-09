@@ -128,7 +128,9 @@ struct DetailView: View {
                 Button {
                     library.toggle(series)
                 } label: {
-                    Label(saved?.favorite == true ? "已追剧" : "追剧",
+                    let favBase = saved?.favorite == true ? "已追剧" : "追剧"
+                    let favTitle = series.formattedFollowCount.map { "\(favBase) \($0)" } ?? favBase
+                    Label(favTitle,
                           systemImage: saved?.favorite == true ? "heart.fill" : "heart")
                         .font(.subheadline.bold())
                         .frame(minHeight: 34)
@@ -465,6 +467,9 @@ struct PlaybackSeriesDetail: View {
                     HStack(spacing: 6) {
                         if !series.score.isEmpty {
                             heroBadge(series.score, leadingIcon: "star.hexagon.fill")
+                        }
+                        if let followText = series.formattedFollowCount {
+                            heroBadge("\(followText)追剧", leadingIcon: "heart.fill")
                         }
                         ForEach(heroTags, id: \.self) { tag in heroBadge(tag) }
                     }

@@ -111,6 +111,7 @@ struct PlayerScreen: View {
     @State private var pendingStoryEpisode: Episode?
     @State private var seasons: [Season] = []
     @State private var seasonsSeriesID = ""
+    @State private var followCounts: [String: Int64] = [:]
     @State private var nextSeasonTask: Task<Void, Never>?
     @State private var startFromBeginning = false
     @State private var portraitPause = false
@@ -290,6 +291,9 @@ struct PlayerScreen: View {
         .task(id: isFeed ? "" : selection.series.id) {
             if !isFeed { await loadSeasons(for: selection.series.id) }
         }
+        .task(id: selection.series.id) {
+            await loadFollowCount(for: selection.series)
+        }
         .task(id: prefetchID) { await prefetch() }
         .task(id: spinnerPhase) {
             if spinnerPhase == 0 {
@@ -349,7 +353,7 @@ struct PlayerScreen: View {
         guard !suspended, pagingTo == nil, feedTurnID == nil,
               note.object as? AVPlayerItem === player.currentItem else { return }
         if let activeEpisode {
-            library.record(selection.series, activeEpisode, seconds: 0, duration: duration, force: true)
+            library.record(selection.series, activeEpisode, seconds: 0, duration: duration, force: true, finished: true)
         }
         ready = false
         if (isFeed || autoplay), let nextEpisode {
@@ -361,6 +365,26 @@ struct PlayerScreen: View {
             return
         }
         finishPlayback(message: (!isFeed && autoplay) ? "全剧播放完毕" : nil)
+    }
+
+    private func loadFollowCount(for series: Series) async {
+        let id = series.id
+        guard !id.isEmpty else { return }
+        if series.resolvedFollowCount > 0 {
+            followCounts[id] = series.resolvedFollowCount
+            return
+        }
+        guard followCounts[id] == nil else { return }
+        guard let detail: Series = try? await HongguoAPI.call(Request(action: "series", seriesID: id)),
+              !Task.isCancelled else { return }
+        if detail.resolvedFollowCount > 0 {
+            followCounts[id] = detail.resolvedFollowCount
+        }
+    }
+
+    private func formattedFollowCount(for series: Series) -> String? {
+        let count = max(series.resolvedFollowCount, followCounts[series.id] ?? 0)
+        return Series.formatCompactCount(count)
     }
 
     private func loadSeasons(for seriesID: String) async {
@@ -638,7 +662,7 @@ struct PlayerScreen: View {
             .offset(y: pageOffset)
             .allowsHitTesting(false)
 
-            if !landscape, !fullscreen, !clean, activeDrawer == nil, showDanmaku,
+            if !landscape, !fullscreen, activeDrawer == nil, showDanmaku,
                !reduceMotion, !bullets.items.isEmpty, danmakuEpisode == episode.id, ready {
                 DanmakuOverlay(player: player, items: bullets.items.sorted { $0.at < $1.at },
                                playing: streaming && isActive, lanes: danmakuLanes, fontSize: danmakuFont, top: 0)
@@ -775,7 +799,7 @@ struct PlayerScreen: View {
                 firstFrameImage(first, rect: rect)
             }
 
-            if showDanmaku && fullscreen && !clean && !reduceMotion && !bullets.items.isEmpty &&
+            if showDanmaku && fullscreen && !reduceMotion && !bullets.items.isEmpty &&
                 danmakuEpisode == episode.id && hasVideo {
                 DanmakuOverlay(player: player, items: bullets.items.sorted { $0.at < $1.at }, playing: streaming,
                                lanes: danmakuLanes, fontSize: danmakuFont, top: 30)
@@ -957,7 +981,9 @@ struct PlayerScreen: View {
             .shadow(color: .black.opacity(0.75), radius: 3)
             HStack(spacing: 8) {
                 let saved = library.entry(for: labels.series)?.favorite == true
-                landscapeCompactAction(saved ? "已收藏" : "收藏", icon: "star.fill", selected: saved) {
+                let favBase = saved ? "已收藏" : "收藏"
+                let favLabel = formattedFollowCount(for: labels.series).map { "\(favBase) \($0)" } ?? favBase
+                landscapeCompactAction(favLabel, icon: "star.fill", selected: saved) {
                     library.toggle(labels.series)
                     scheduleFullscreenControlsHide()
                 }
@@ -1505,15 +1531,18 @@ struct PlayerScreen: View {
 
     private func playbackRail(_ labels: PageLabels) -> some View {
         let favorite = library.entry(for: labels.series)?.favorite == true
+        let countText = formattedFollowCount(for: labels.series)
+        let favTitle = countText ?? (favorite ? "已收藏" : "收藏")
+        let favSpoken = countText.map { "\(favorite ? "已收藏" : "收藏")，\($0)人追剧" } ?? (favorite ? "已收藏" : "收藏")
         return VStack(spacing: 11) {
-            actionButton(favorite ? "已收藏" : "收藏", icon: "star.fill",
-                         highlighted: favorite) { library.toggle(labels.series) }
+            actionButton(favTitle, icon: "star.fill",
+                         highlighted: favorite, spoken: favSpoken) { library.toggle(labels.series) }
             ShareLink(item: "\(labels.series.title) · \(labels.episodeTitle)") {
                 actionLabel("分享", icon: "arrowshape.turn.up.right.fill")
             }
             .accessibilityLabel("分享剧集")
         }
-        .frame(width: 44)
+        .frame(width: 48)
         .buttonStyle(.plain)
     }
 
@@ -1522,10 +1551,10 @@ struct PlayerScreen: View {
             Image(systemName: icon)
                 .font(.system(size: 28, weight: .regular))
                 .foregroundStyle(highlighted ? mint : .white)
-            Text(title).font(.system(size: 11, weight: .medium))
-                .foregroundStyle(.white.opacity(0.72)).lineLimit(1)
+            Text(title).font(.system(size: 11, weight: .medium).monospacedDigit())
+                .foregroundStyle(.white.opacity(0.72)).lineLimit(1).minimumScaleFactor(0.75)
         }
-        .frame(width: 44, height: 51)
+        .frame(width: 48, height: 51)
         .contentShape(Rectangle())
     }
 
@@ -1673,7 +1702,7 @@ struct PlayerScreen: View {
                     .background(landscape ? .white.opacity(0.08) : .white, in: RoundedRectangle(cornerRadius: 11))
                     if landscape {
                         VStack(spacing: 0) {
-                            optionRow(clean ? "恢复弹幕和控件" : "清屏播放", icon: "viewfinder", arrow: false) {
+                            optionRow(clean ? "退出清屏" : "清屏播放", icon: "viewfinder", arrow: false) {
                                 clean.toggle()
                                 panel = nil
                                 if clean { setFullscreenControlsVisible(false) }
@@ -2823,7 +2852,8 @@ struct PlayerScreen: View {
             activeEpisode,
             seconds: duration > 0 && seconds >= duration - 1 ? 0 : seconds,
             duration: duration,
-            force: force
+            force: force,
+            finished: duration > 0 && seconds >= duration - 5
         )
     }
 

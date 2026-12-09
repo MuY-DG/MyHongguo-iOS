@@ -294,6 +294,30 @@ func TestSeriesBatchAction(t *testing.T) {
 	}
 }
 
+func TestMergeFeedSeriesPreservesMetadataAndFollowCount(t *testing.T) {
+	summary := hg.Series{
+		ID:            "1001",
+		Title:         "示例短剧",
+		Score:         "8800万热度",
+		StatusText:    "全80集",
+		ReleaseStatus: hg.ReleaseFinished,
+		Tags:          []string{"甜宠"},
+		Actors:        []string{"张三"},
+		ContentType:   hg.ContentTypeShortSeries,
+	}
+	detail := hg.Series{
+		ID:          "1001",
+		Title:       "示例短剧",
+		FollowCount: 13032345,
+	}
+	got := mergeFeedSeries(summary, detail)
+	if got.FollowCount != 13032345 || got.Score != "8800万热度" || got.StatusText != "全80集" ||
+		got.ReleaseStatus != hg.ReleaseFinished || len(got.Tags) != 1 || len(got.Actors) != 1 ||
+		got.ContentType != hg.ContentTypeShortSeries {
+		t.Fatalf("mergeFeedSeries lost fields: %+v", got)
+	}
+}
+
 type fakeAccountClient struct {
 	loggedIn     bool
 	account      hg.Account

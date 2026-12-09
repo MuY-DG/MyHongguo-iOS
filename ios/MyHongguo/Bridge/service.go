@@ -386,11 +386,32 @@ func mergeFeedSeries(summary, detail hg.Series) hg.Series {
 	if merged.Abstract == "" {
 		merged.Abstract = summary.Abstract
 	}
+	if merged.Score == "" {
+		merged.Score = summary.Score
+	}
 	if merged.Category == "" {
 		merged.Category = summary.Category
 	}
+	if merged.StatusText == "" {
+		merged.StatusText = summary.StatusText
+	}
 	if merged.EpisodeCount == 0 {
 		merged.EpisodeCount = summary.EpisodeCount
+	}
+	if merged.ReleaseStatus == hg.ReleaseUnknown {
+		merged.ReleaseStatus = summary.ReleaseStatus
+	}
+	if len(merged.Tags) == 0 && len(summary.Tags) > 0 {
+		merged.Tags = summary.Tags
+	}
+	if len(merged.Actors) == 0 && len(summary.Actors) > 0 {
+		merged.Actors = summary.Actors
+	}
+	if merged.ContentType == 0 {
+		merged.ContentType = summary.ContentType
+	}
+	if merged.FollowCount == 0 {
+		merged.FollowCount = summary.FollowCount
 	}
 	return merged
 }

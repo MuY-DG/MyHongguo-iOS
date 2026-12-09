@@ -1,13 +1,19 @@
 package app
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
+	"image"
+	"image/png"
+	"log"
 	"net/http"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -20,20 +26,22 @@ import (
 type stubBiliService struct {
 	mu sync.Mutex
 
-	recommendFn func(ctx context.Context, freshIdx int) ([]bili.Video, error)
-	regionFn    func(ctx context.Context, tid int, page int) ([]bili.Video, bool, error)
-	popularFn   func(ctx context.Context, page int) ([]bili.Video, bool, error)
-	rankingFn   func(ctx context.Context, rid int) ([]bili.Video, error)
-	searchFn    func(ctx context.Context, keyword string, page int) ([]bili.Video, bool, error)
-	suggestFn   func(ctx context.Context, term string) ([]string, error)
-	hotSearchFn func(ctx context.Context) ([]bili.HotWord, error)
-	detailFn    func(ctx context.Context, bvid string) (bili.VideoDetail, error)
-	relatedFn   func(ctx context.Context, bvid string) ([]bili.Video, error)
-	playURLFn   func(ctx context.Context, bvid string, cid int64, qn int) (bili.Playback, error)
-	danmakuFn   func(ctx context.Context, cid int64, duration time.Duration) ([]bili.Danmaku, error)
-	commentsFn  func(ctx context.Context, aid int64, offset string, sortMode int) (bili.CommentPage, error)
-	repliesFn   func(ctx context.Context, aid, rootRPID int64, page int) (bili.CommentPage, error)
-	resolveFn   func(ctx context.Context, rawURL string) (string, error)
+	recommendFn    func(ctx context.Context, freshIdx int) ([]bili.Video, error)
+	appRecommendFn func(ctx context.Context, idx int, pull bool) ([]bili.Video, error)
+	regionFn       func(ctx context.Context, tid int, page int) ([]bili.Video, bool, error)
+	popularFn      func(ctx context.Context, page int) ([]bili.Video, bool, error)
+	rankingFn      func(ctx context.Context, rid int) ([]bili.Video, error)
+	searchFn       func(ctx context.Context, keyword string, page int) ([]bili.Video, bool, error)
+	suggestFn      func(ctx context.Context, term string) ([]string, error)
+	hotSearchFn    func(ctx context.Context) ([]bili.HotWord, error)
+	detailFn       func(ctx context.Context, bvid string) (bili.VideoDetail, error)
+	relatedFn      func(ctx context.Context, bvid string) ([]bili.Video, error)
+	playURLFn      func(ctx context.Context, bvid string, cid int64, qn int) (bili.Playback, error)
+	danmakuFn      func(ctx context.Context, cid int64, duration time.Duration) ([]bili.Danmaku, error)
+	commentsFn     func(ctx context.Context, aid int64, offset string, sortMode int) (bili.CommentPage, error)
+	repliesFn      func(ctx context.Context, aid, rootRPID int64, page int) (bili.CommentPage, error)
+	resolveFn      func(ctx context.Context, rawURL string) (string, error)
+	fetchImageFn   func(url string) ([]byte, error)
 
 	// Phase 2 auth, subtitles/chapters, and interaction hooks
 	loggedIn        bool
@@ -41,6 +49,7 @@ type stubBiliService struct {
 	navFn           func(ctx context.Context) (bili.Account, bool, error)
 	qrGenerateFn    func(ctx context.Context) (bili.QRCode, error)
 	qrPollFn        func(ctx context.Context, key string) (bili.QRPollResult, error)
+	importCookieFn  func(ctx context.Context, raw string) (bili.Account, error)
 	refreshCookieFn func(ctx context.Context) (bool, error)
 	logoutFn        func(ctx context.Context) error
 	playerInfoFn    func(ctx context.Context, bvid string, cid int64) (bili.PlayerInfo, error)
@@ -53,13 +62,15 @@ type stubBiliService struct {
 	favFoldersFn    func(ctx context.Context, aid int64) ([]bili.FavFolder, error)
 	favoriteVideoFn func(ctx context.Context, aid int64, addIDs, delIDs []int64) error
 	followAuthorFn  func(ctx context.Context, mid int64, follow bool) error
+	blockAuthorFn   func(ctx context.Context, mid int64, blocked bool) error
 	postCommentFn   func(ctx context.Context, aid, rootRPID, parentRPID int64, message string) (bili.Comment, error)
 	likeCommentFn   func(ctx context.Context, aid, rpid int64, like bool) error
 	sendDanmakuFn   func(ctx context.Context, aid, cid int64, at time.Duration, text string, color uint32, mode int) (int64, error)
-	reportProgFn    func(ctx context.Context, aid, cid int64, progress time.Duration) error
+	reportProgFn    func(ctx context.Context, w bili.WatchProgress) error
 
 	// Phase 3 hooks
-	dynamicFn       func(ctx context.Context, offset string) (bili.DynamicPage, error)
+	dynamicFn       func(ctx context.Context, q bili.DynamicQuery) (bili.DynamicPage, error)
+	dynamicUpsFn    func(ctx context.Context) ([]bili.DynamicUp, error)
 	historyFn       func(ctx context.Context, cursor bili.HistoryCursor) (bili.HistoryPage, error)
 	favResourcesFn  func(ctx context.Context, folderID int64, page int) ([]bili.Video, bool, error)
 	watchLaterFn    func(ctx context.Context) ([]bili.Video, error)
@@ -78,6 +89,9 @@ type stubBiliService struct {
 	sendLiveDMFn    func(ctx context.Context, roomID int64, msg string) error
 	pgcIndexFn      func(ctx context.Context, seasonType int, page int) ([]bili.PGCSeason, bool, error)
 	pgcDetailFn     func(ctx context.Context, seasonID, epID int64) (bili.PGCSeason, error)
+	pgcStatusFn     func(ctx context.Context, seasonID int64) (bili.PGCUserStatus, error)
+	pgcFollowsFn    func(ctx context.Context, list, page int) ([]bili.PGCSeason, bool, error)
+	followPGCFn     func(ctx context.Context, seasonID int64, follow bool) error
 	pgcPlayURLFn    func(ctx context.Context, epID, cid int64, qn int) (bili.Playback, error)
 
 	recommendFresh []int
@@ -92,6 +106,16 @@ func (s *stubBiliService) Recommend(ctx context.Context, freshIdx int) ([]bili.V
 	s.mu.Unlock()
 	if fn != nil {
 		return fn(ctx, freshIdx)
+	}
+	return nil, nil
+}
+
+func (s *stubBiliService) AppRecommend(ctx context.Context, idx int, pull bool) ([]bili.Video, error) {
+	s.mu.Lock()
+	fn := s.appRecommendFn
+	s.mu.Unlock()
+	if fn != nil {
+		return fn(ctx, idx, pull)
 	}
 	return nil, nil
 }
@@ -226,7 +250,15 @@ func (s *stubBiliService) Replies(ctx context.Context, aid, rootRPID int64, page
 	return bili.CommentPage{}, nil
 }
 
-func (s *stubBiliService) FetchImage(context.Context, string) ([]byte, error) { return nil, nil }
+func (s *stubBiliService) FetchImage(_ context.Context, u string) ([]byte, error) {
+	s.mu.Lock()
+	fn := s.fetchImageFn
+	s.mu.Unlock()
+	if fn != nil {
+		return fn(u)
+	}
+	return nil, nil
+}
 func (s *stubBiliService) ResolveShortLink(ctx context.Context, rawURL string) (string, error) {
 	s.mu.Lock()
 	fn := s.resolveFn
@@ -278,6 +310,16 @@ func (s *stubBiliService) QRPoll(ctx context.Context, key string) (bili.QRPollRe
 		return fn(ctx, key)
 	}
 	return bili.QRPollResult{Status: bili.QRWaiting, Message: "等待扫码"}, nil
+}
+
+func (s *stubBiliService) ImportCookie(ctx context.Context, raw string) (bili.Account, error) {
+	s.mu.Lock()
+	fn := s.importCookieFn
+	s.mu.Unlock()
+	if fn != nil {
+		return fn(ctx, raw)
+	}
+	return bili.Account{}, nil
 }
 
 func (s *stubBiliService) CheckAndRefreshCookie(ctx context.Context) (bool, error) {
@@ -402,6 +444,16 @@ func (s *stubBiliService) FollowAuthor(ctx context.Context, mid int64, follow bo
 	return nil
 }
 
+func (s *stubBiliService) SetAuthorBlocked(ctx context.Context, mid int64, blocked bool) error {
+	s.mu.Lock()
+	fn := s.blockAuthorFn
+	s.mu.Unlock()
+	if fn != nil {
+		return fn(ctx, mid, blocked)
+	}
+	return nil
+}
+
 func (s *stubBiliService) PostComment(ctx context.Context, aid, rootRPID, parentRPID int64, message string) (bili.Comment, error) {
 	s.mu.Lock()
 	fn := s.postCommentFn
@@ -432,24 +484,34 @@ func (s *stubBiliService) SendDanmaku(ctx context.Context, aid, cid int64, at ti
 	return 1, nil
 }
 
-func (s *stubBiliService) ReportProgress(ctx context.Context, aid, cid int64, progress time.Duration) error {
+func (s *stubBiliService) ReportProgress(ctx context.Context, w bili.WatchProgress) error {
 	s.mu.Lock()
 	fn := s.reportProgFn
 	s.mu.Unlock()
 	if fn != nil {
-		return fn(ctx, aid, cid, progress)
+		return fn(ctx, w)
 	}
 	return nil
 }
 
-func (s *stubBiliService) DynamicVideos(ctx context.Context, offset string) (bili.DynamicPage, error) {
+func (s *stubBiliService) DynamicVideos(ctx context.Context, q bili.DynamicQuery) (bili.DynamicPage, error) {
 	s.mu.Lock()
 	fn := s.dynamicFn
 	s.mu.Unlock()
 	if fn != nil {
-		return fn(ctx, offset)
+		return fn(ctx, q)
 	}
 	return bili.DynamicPage{}, nil
+}
+
+func (s *stubBiliService) DynamicUps(ctx context.Context) ([]bili.DynamicUp, error) {
+	s.mu.Lock()
+	fn := s.dynamicUpsFn
+	s.mu.Unlock()
+	if fn != nil {
+		return fn(ctx)
+	}
+	return nil, nil
 }
 
 func (s *stubBiliService) History(ctx context.Context, cursor bili.HistoryCursor) (bili.HistoryPage, error) {
@@ -639,6 +701,36 @@ func (s *stubBiliService) PGCSeasonDetail(ctx context.Context, seasonID, epID in
 	return bili.PGCSeason{SeasonID: seasonID}, nil
 }
 
+func (s *stubBiliService) PGCUserStatus(ctx context.Context, seasonID int64) (bili.PGCUserStatus, error) {
+	s.mu.Lock()
+	fn := s.pgcStatusFn
+	s.mu.Unlock()
+	if fn != nil {
+		return fn(ctx, seasonID)
+	}
+	return bili.PGCUserStatus{}, nil
+}
+
+func (s *stubBiliService) PGCFollows(ctx context.Context, list, page int) ([]bili.PGCSeason, bool, error) {
+	s.mu.Lock()
+	fn := s.pgcFollowsFn
+	s.mu.Unlock()
+	if fn != nil {
+		return fn(ctx, list, page)
+	}
+	return nil, false, nil
+}
+
+func (s *stubBiliService) FollowPGC(ctx context.Context, seasonID int64, follow bool) error {
+	s.mu.Lock()
+	fn := s.followPGCFn
+	s.mu.Unlock()
+	if fn != nil {
+		return fn(ctx, seasonID, follow)
+	}
+	return nil
+}
+
 func (s *stubBiliService) PGCPlayURL(ctx context.Context, epID, cid int64, qn int) (bili.Playback, error) {
 	s.mu.Lock()
 	fn := s.pgcPlayURLFn
@@ -737,8 +829,8 @@ func TestBiliModeSwitchLazyInitAndPersistence(t *testing.T) {
 		t.Fatalf("expected lazy bili init in Douyin mode, got initCalls=%d", initCalls)
 	}
 
-	// Cmd+4 enters MyBili mode.
-	tt.Key(ui.Cmd, ui.Key4)
+	// Cmd+3 enters MyBili mode (video community group primary).
+	tt.Key(ui.Cmd, ui.Key3)
 	tt.Frame()
 	if a.mode != modeBili || a.windowTitle() != "MyBili" || a.brandLogo() != biliLogo {
 		t.Fatalf("mode=%v title=%q logo=%v", a.mode, a.windowTitle(), a.brandLogo())
@@ -1265,7 +1357,7 @@ func TestBiliPhase3DynamicMineSpacePGCAndLive(t *testing.T) {
 		loggedIn: true,
 		account:  bili.Account{MID: 77, Name: "小明", Level: 6, VIPType: 2},
 	}
-	svc.dynamicFn = func(context.Context, string) (bili.DynamicPage, error) {
+	svc.dynamicFn = func(context.Context, bili.DynamicQuery) (bili.DynamicPage, error) {
 		return bili.DynamicPage{Items: []bili.Video{{BVID: "BV1dyn000001", CID: 11, Title: "动态新片", Owner: bili.Author{MID: 99, Name: "影视飓风"}}}}, nil
 	}
 	svc.historyFn = func(context.Context, bili.HistoryCursor) (bili.HistoryPage, error) {
@@ -2162,4 +2254,884 @@ func TestBiliDescCopies(t *testing.T) {
 	if got := tt.Clipboard(); got != desc {
 		t.Fatalf("Select All, ⌘C on the 简介: copied %q", got)
 	}
+}
+
+type lockedLog struct {
+	mu sync.Mutex
+	b  strings.Builder
+}
+
+func (l *lockedLog) Write(p []byte) (int, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.b.Write(p)
+}
+
+func (l *lockedLog) String() string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.b.String()
+}
+
+// A stream address that fails goes into app.log with its host and how long
+// it held the player, so 复制诊断信息 names the CDN host behind a video that
+// would not start (#271); the next candidate still plays.
+func TestBiliLogsStreamAddressThatFailed(t *testing.T) {
+	var logged lockedLog
+	log.SetOutput(&logged)
+	defer log.SetOutput(os.Stderr)
+	svc := &stubBiliService{
+		playURLFn: func(_ context.Context, bvid string, cid int64, _ int) (bili.Playback, error) {
+			return bili.Playback{
+				BVID: bvid, CID: cid, Quality: 80, Duration: 3 * time.Minute,
+				DASH: &bili.DASHStream{Video: bili.DASHMedia{ID: 80, URLs: []string{"https://dead.mcdn.example:4483/v80.m4s"}, InitRange: "0-9", IndexRange: "10-19", Codecs: "avc1.640032"}},
+				FallbackDASH: []*bili.DASHStream{
+					{Video: bili.DASHMedia{ID: 64, URLs: []string{"https://upos-sz-mirrorcos.bilivideo.com/v64.m4s"}, InitRange: "0-9", IndexRange: "10-19", Codecs: "avc1.64001F"}},
+				},
+			}, nil
+		},
+	}
+	a, tt, _ := newBiliTestApp(t, svc)
+	open := a.openBiliStream
+	a.openBiliStream = func(ctx context.Context, u string, o media.StreamOptions, native bool) (players, error) {
+		if strings.Contains(u, "dead.mcdn.example") {
+			return players{}, fmt.Errorf("media: load DASH video index: %w", context.DeadlineExceeded)
+		}
+		return open(ctx, u, o, native)
+	}
+	a.switchMode(modeBili)
+	a.biliOpenVideo(bili.Video{AID: 1, BVID: "BV1dead00001", CID: 11, Title: "起不来的视频"})
+	waitUntil(t, a, tt, "the second candidate plays", func() bool { return a.bili.player.pl.vp != nil })
+	if q := a.bili.player.pb.Quality; q != 64 {
+		t.Fatalf("playing quality %d, want the fallback's 64", q)
+	}
+	got := logged.String()
+	if !strings.Contains(got, "bilibili: open BV1dead00001 at dead.mcdn.example:4483 failed after ") || !strings.Contains(got, "load DASH video index") {
+		t.Fatalf("app.log does not name the failed host:\n%s", got)
+	}
+	if strings.Contains(got, "upos-sz-mirrorcos") {
+		t.Fatalf("app.log names the address that played:\n%s", got)
+	}
+}
+
+// A failed hot search waits for a root re-click instead of restarting every
+// frame.
+func TestBiliHotSearchFailureWaitsForRetry(t *testing.T) {
+	t.Parallel()
+	var mu sync.Mutex
+	calls := 0
+	svc := &stubBiliService{
+		hotSearchFn: func(context.Context) ([]bili.HotWord, error) {
+			mu.Lock()
+			calls++
+			mu.Unlock()
+			return nil, errors.New("network down")
+		},
+	}
+	hotCalls := func() int {
+		mu.Lock()
+		defer mu.Unlock()
+		return calls
+	}
+	a, tt, _ := newBiliTestApp(t, svc)
+	a.switchMode(modeBili)
+	pump := func() {
+		for range 20 {
+			select {
+			case fn := <-a.posted:
+				fn()
+			case <-time.After(10 * time.Millisecond):
+			}
+			tt.Frame()
+		}
+	}
+
+	pump()
+	if got := hotCalls(); got != 1 {
+		t.Fatalf("hot search calls after a failure = %d, want 1", got)
+	}
+	a.biliSelectRoot(a.bili.root)
+	pump()
+	if got := hotCalls(); got != 2 {
+		t.Fatalf("hot search calls after a root re-click = %d, want 2", got)
+	}
+}
+
+// A Bilibili UGC season (BV 合集) with single-P episodes must auto-advance when
+// a video finishes, respond to prev/next episode stepping (W/S/↑/↓ and control
+// bar buttons), cross multi-P boundaries cleanly, and align non-P1 / same-BVID
+// episode CIDs without looping (#283).
+func TestBiliUGCSeasonAutoNextAndStep(t *testing.T) {
+	t.Parallel()
+
+	seasonEps := []bili.SeasonEpisode{
+		{AID: 1001, BVID: "BV1pS4y1H7e9", CID: 754041705, Title: "合集第一集", Duration: 2 * time.Minute},
+		{AID: 1002, BVID: "BV1mo4y1y7x4", CID: 352123834, Title: "合集第二集", Duration: 3 * time.Minute},
+	}
+	season := &bili.Season{ID: 2353995, Title: "BV测试合集", Episodes: seasonEps}
+	details := map[string]bili.VideoDetail{
+		"BV1pS4y1H7e9": {
+			Video:  bili.Video{AID: 1001, BVID: "BV1pS4y1H7e9", CID: 754041705, Title: "合集第一集", Duration: 2 * time.Minute},
+			Pages:  []bili.Page{{CID: 754041705, Index: 1, Part: "P1", Duration: 2 * time.Minute}},
+			Season: season,
+		},
+		"BV1mo4y1y7x4": {
+			Video:  bili.Video{AID: 1002, BVID: "BV1mo4y1y7x4", CID: 352123834, Title: "合集第二集", Duration: 3 * time.Minute},
+			Pages:  []bili.Page{{CID: 352123834, Index: 1, Part: "P1", Duration: 3 * time.Minute}},
+			Season: season,
+		},
+	}
+
+	newSeasonApp := func(t *testing.T, dm map[string]bili.VideoDetail) (*app, *ui.Tester) {
+		t.Helper()
+		svc := &stubBiliService{
+			detailFn: func(_ context.Context, bvid string) (bili.VideoDetail, error) {
+				if d, ok := dm[bvid]; ok {
+					return d, nil
+				}
+				return bili.VideoDetail{Video: bili.Video{BVID: bvid}}, nil
+			},
+		}
+		a, tt, _ := newBiliTestApp(t, svc)
+		a.switchMode(modeBili)
+		return a, tt
+	}
+
+	t.Run("auto-next on end and stop at last episode", func(t *testing.T) {
+		a, tt := newSeasonApp(t, details)
+		a.biliOpenVideo(details["BV1pS4y1H7e9"].Video)
+		waitUntil(t, a, tt, "ep1 detail loaded", func() bool {
+			return a.bili.player != nil && a.bili.player.detailLoaded && a.bili.player.video.BVID == "BV1pS4y1H7e9" && a.bili.player.pl.vp != nil && !a.bili.player.loading
+		})
+
+		bp1 := a.bili.player
+		dur := 2 * time.Minute
+		bp1.pl = players{vp: &fakeHGVideoPlayer{playing: true, pos: dur - 100*time.Millisecond, dur: dur}}
+		a.biliTick(bp1, dur-100*time.Millisecond, dur)
+		waitUntil(t, a, tt, "auto-advanced to ep2", func() bool {
+			return a.bili.player != nil && a.bili.player.video.BVID == "BV1mo4y1y7x4" && a.bili.player.detailLoaded && a.bili.player.pl.vp != nil && !a.bili.player.loading
+		})
+		if got := a.bili.player.currentCID(); got != 352123834 {
+			t.Fatalf("after auto-next CID = %d, want 352123834", got)
+		}
+
+		// Last episode in the season stops/pauses instead of looping.
+		bp2 := a.bili.player
+		dur2 := 3 * time.Minute
+		bp2.pl = players{vp: &fakeHGVideoPlayer{playing: true, pos: dur2 - 100*time.Millisecond, dur: dur2}}
+		a.biliTick(bp2, dur2-100*time.Millisecond, dur2)
+		for len(a.posted) > 0 {
+			(<-a.posted)()
+		}
+		if a.bili.player != bp2 || !bp2.paused || bp2.video.BVID != "BV1mo4y1y7x4" {
+			t.Fatalf("last season episode should pause on BV1mo4y1y7x4, got bvid=%s paused=%v", a.bili.player.video.BVID, a.bili.player.paused)
+		}
+	})
+
+	t.Run("step shortcuts and control bar nav buttons", func(t *testing.T) {
+		a, tt := newSeasonApp(t, details)
+		a.biliOpenVideo(details["BV1pS4y1H7e9"].Video)
+		waitUntil(t, a, tt, "ep1 detail loaded", func() bool {
+			return a.bili.player != nil && a.bili.player.detailLoaded
+		})
+		a.bili.player.paused = true
+		tt.Frame()
+
+		// Control bar exposes 上一集 / 下一集 for single-P UGC season videos.
+		if _, ok := tt.Access("上一集"); !ok {
+			t.Fatal("control bar missing 上一集 button for UGC season")
+		}
+		if _, ok := tt.Access("下一集"); !ok {
+			t.Fatal("control bar missing 下一集 button for UGC season")
+		}
+
+		// First episode: stepping backward is a safe no-op.
+		a.biliStepPart(-1)
+		if a.bili.player.video.BVID != "BV1pS4y1H7e9" {
+			t.Fatalf("step -1 at first episode switched to %s", a.bili.player.video.BVID)
+		}
+
+		// Clicking 下一集 advances to episode 2.
+		if err := tt.Click("下一集"); err != nil {
+			t.Fatalf("click 下一集: %v", err)
+		}
+		waitUntil(t, a, tt, "ep2 detail loaded", func() bool {
+			return a.bili.player != nil && a.bili.player.video.BVID == "BV1mo4y1y7x4" && a.bili.player.detailLoaded
+		})
+
+		// Last episode: stepping forward is a safe no-op.
+		a.biliStepPart(1)
+		if a.bili.player.video.BVID != "BV1mo4y1y7x4" {
+			t.Fatalf("step +1 at last episode switched to %s", a.bili.player.video.BVID)
+		}
+
+		// Stepping backward via ↑ shortcut returns to episode 1 (verifies W/S/↑/↓ wiring).
+		tt.Key(0, ui.KeyUp)
+		waitUntil(t, a, tt, "returned to ep1 via KeyUp", func() bool {
+			return a.bili.player != nil && a.bili.player.video.BVID == "BV1pS4y1H7e9" && a.bili.player.detailLoaded
+		})
+
+		// Stepping forward via ↓ shortcut advances to episode 2.
+		tt.Key(0, ui.KeyDown)
+		waitUntil(t, a, tt, "advanced to ep2 via KeyDown", func() bool {
+			return a.bili.player != nil && a.bili.player.video.BVID == "BV1mo4y1y7x4" && a.bili.player.detailLoaded
+		})
+
+		// Stepping backward via biliStepPart returns to episode 1.
+		a.biliStepPart(-1)
+		waitUntil(t, a, tt, "returned to ep1", func() bool {
+			return a.bili.player != nil && a.bili.player.video.BVID == "BV1pS4y1H7e9" && a.bili.player.detailLoaded
+		})
+
+		// Single-episode season must not show prev/next nav buttons.
+		a.bili.player.detail.Season = &bili.Season{ID: 1, Title: "单集", Episodes: seasonEps[:1]}
+		a.bili.player.paused = true
+		tt.Frame()
+		if _, ok := tt.Access("下一集"); ok {
+			t.Fatal("single-episode season unexpectedly rendered 下一集 button")
+		}
+	})
+
+	t.Run("multi-P pages inside UGC season and non-P1 episode CID", func(t *testing.T) {
+		multiSeason := &bili.Season{
+			ID:    99,
+			Title: "多分P合集",
+			Episodes: []bili.SeasonEpisode{
+				{AID: 2001, BVID: "BV1multi0001", CID: 101, Title: "第一BV"},
+				{AID: 2002, BVID: "BV1multi0002", CID: 202, Title: "第二BV(指向P2)"},
+			},
+		}
+		multiDetails := map[string]bili.VideoDetail{
+			"BV1multi0001": {
+				Video: bili.Video{AID: 2001, BVID: "BV1multi0001", CID: 101, Title: "第一BV", Duration: time.Minute},
+				Pages: []bili.Page{
+					{CID: 101, Index: 1, Part: "P1", Duration: time.Minute},
+					{CID: 102, Index: 2, Part: "P2", Duration: time.Minute},
+				},
+				Season: multiSeason,
+			},
+			"BV1multi0002": {
+				Video: bili.Video{AID: 2002, BVID: "BV1multi0002", CID: 201, Title: "第二BV", Duration: time.Minute},
+				Pages: []bili.Page{
+					{CID: 201, Index: 1, Part: "P1", Duration: time.Minute},
+					{CID: 202, Index: 2, Part: "P2", Duration: time.Minute},
+				},
+				Season: multiSeason,
+			},
+		}
+		a, tt := newSeasonApp(t, multiDetails)
+		a.biliOpenVideo(multiDetails["BV1multi0001"].Video)
+		waitUntil(t, a, tt, "multi BV1 loaded", func() bool {
+			return a.bili.player != nil && a.bili.player.detailLoaded
+		})
+
+		// Steps pages first (P1 -> P2 within BV1).
+		a.biliStepPart(1)
+		if a.bili.player.video.BVID != "BV1multi0001" || a.bili.player.partIdx != 1 {
+			t.Fatalf("after P1 step +1: bvid=%s partIdx=%d, want BV1multi0001/1", a.bili.player.video.BVID, a.bili.player.partIdx)
+		}
+
+		// Crossing past last page of BV1 advances to BV2 and aligns partIdx to ep.CID (202 -> P2).
+		a.biliStepPart(1)
+		waitUntil(t, a, tt, "multi BV2 loaded", func() bool {
+			return a.bili.player != nil && a.bili.player.video.BVID == "BV1multi0002" && a.bili.player.detailLoaded
+		})
+		if a.bili.player.partIdx != 1 || a.bili.player.currentCID() != 202 {
+			t.Fatalf("BV2 non-P1 episode CID alignment: partIdx=%d cid=%d, want 1/202", a.bili.player.partIdx, a.bili.player.currentCID())
+		}
+
+		// Stepping backward from BV2 P2 goes to BV2 P1 first, then crosses back to BV1.
+		a.biliStepPart(-1)
+		if a.bili.player.video.BVID != "BV1multi0002" || a.bili.player.partIdx != 0 {
+			t.Fatalf("after BV2 P2 step -1: bvid=%s partIdx=%d, want BV1multi0002/0", a.bili.player.video.BVID, a.bili.player.partIdx)
+		}
+		a.biliStepPart(-1)
+		waitUntil(t, a, tt, "back to BV1", func() bool {
+			return a.bili.player != nil && a.bili.player.video.BVID == "BV1multi0001" && a.bili.player.detailLoaded
+		})
+
+		// Auto-next from the last page (P2) of BV1 crosses into BV2.
+		a.biliPlayPart(1)
+		waitUntil(t, a, tt, "BV1 P2 stream opened", func() bool {
+			return a.bili.player.partIdx == 1 && a.bili.player.pl.vp != nil && !a.bili.player.loading
+		})
+		bpMulti := a.bili.player
+		bpMulti.pl = players{vp: &fakeHGVideoPlayer{playing: true, pos: time.Minute - 100*time.Millisecond, dur: time.Minute}}
+		a.biliTick(bpMulti, time.Minute-100*time.Millisecond, time.Minute)
+		waitUntil(t, a, tt, "auto-next from BV1 P2 to BV2", func() bool {
+			return a.bili.player != nil && a.bili.player.video.BVID == "BV1multi0002" && a.bili.player.detailLoaded
+		})
+		if a.bili.player.partIdx != 1 || a.bili.player.currentCID() != 202 {
+			t.Fatalf("auto-next BV2 CID alignment: partIdx=%d cid=%d, want 1/202", a.bili.player.partIdx, a.bili.player.currentCID())
+		}
+	})
+
+	t.Run("same-BVID multi-CID season switches part without looping", func(t *testing.T) {
+		sameSeason := &bili.Season{
+			ID:    100,
+			Title: "同BV合集",
+			Episodes: []bili.SeasonEpisode{
+				{AID: 3001, BVID: "BV1same00001", CID: 301, Title: "同BV-1"},
+				{AID: 3001, BVID: "BV1same00001", CID: 302, Title: "同BV-2"},
+			},
+		}
+		sameDetails := map[string]bili.VideoDetail{
+			"BV1same00001": {
+				Video: bili.Video{AID: 3001, BVID: "BV1same00001", CID: 301, Title: "同BV", Duration: time.Minute},
+				Pages: []bili.Page{
+					{CID: 301, Index: 1, Part: "P1", Duration: time.Minute},
+					{CID: 302, Index: 2, Part: "P2", Duration: time.Minute},
+				},
+				Season: sameSeason,
+			},
+		}
+		a, tt := newSeasonApp(t, sameDetails)
+		a.biliOpenVideo(sameDetails["BV1same00001"].Video)
+		waitUntil(t, a, tt, "same-BV loaded", func() bool {
+			return a.bili.player != nil && a.bili.player.detailLoaded
+		})
+		bp := a.bili.player
+
+		a.biliStepPart(1)
+		if a.bili.player != bp || bp.partIdx != 1 || bp.currentCID() != 302 {
+			t.Fatalf("same-BVID step +1: samePlayer=%v partIdx=%d cid=%d, want true/1/302", a.bili.player == bp, bp.partIdx, bp.currentCID())
+		}
+		// Sidebar highlights only the active season CID (not both) and clicking
+		// another same-BVID season row switches part in-place without reloading.
+		tt.Frame()
+		playingCount := 0
+		for _, txt := range tt.Texts() {
+			if txt == "正在播放" {
+				playingCount++
+			}
+		}
+		// One for P2 in 视频选集 + one for 同BV-2 in 合集 = 2 (never 3).
+		if playingCount != 2 {
+			t.Fatalf("same-BVID multi-CID active markers = %d, want 2 (1 page + 1 season row); texts=%q", playingCount, tt.Texts())
+		}
+		if err := tt.Click("同BV-1"); err != nil {
+			t.Fatalf("click sidebar 同BV-1: %v", err)
+		}
+		if a.bili.player != bp || bp.partIdx != 0 || bp.currentCID() != 301 {
+			t.Fatalf("clicking same-BVID sidebar row: samePlayer=%v partIdx=%d cid=%d, want true/0/301", a.bili.player == bp, bp.partIdx, bp.currentCID())
+		}
+		a.biliStepPart(1)
+		// At the last entry, stepping forward must not loop back to P1 or reopen.
+		a.biliStepPart(1)
+		if a.bili.player != bp || bp.partIdx != 1 || bp.currentCID() != 302 {
+			t.Fatalf("same-BVID step +1 at end looped: samePlayer=%v partIdx=%d cid=%d", a.bili.player == bp, bp.partIdx, bp.currentCID())
+		}
+	})
+}
+
+// Entering OS window full screen (without player theater) in MyBili must stay
+// full screen when opening videos/PGC/live or navigating away, while player
+// theater stays intact across video switches and still exits when leaving the
+// player (#281).
+func TestBiliFullScreenPreservedAcrossNavigation(t *testing.T) {
+	t.Parallel()
+	svc := &stubBiliService{}
+
+	t.Run("os fullscreen stays on open and navigation", func(t *testing.T) {
+		a, tt, _ := newBiliTestApp(t, svc)
+		a.switchMode(modeBili)
+		a.winFS = true
+		a.theater = false
+
+		// Opening a UGC video in OS fullscreen keeps window fullscreen and stays
+		// in the normal two-column shell (dock visible, not theater row).
+		a.biliOpenVideo(bili.Video{AID: 1, BVID: "BV1fs000001", Title: "全屏测试视频"})
+		if !a.fullScreen() || a.theater {
+			t.Fatalf("after biliOpenVideo: fullScreen=%v theater=%v, want true/false", a.fullScreen(), a.theater)
+		}
+		tt.Frame()
+		if _, ok := tt.Access("bili-theater-row"); ok {
+			t.Fatal("OS fullscreen without theater unexpectedly rendered bili-theater-row")
+		}
+		if _, ok := tt.Find("首页"); !ok {
+			t.Fatal("OS fullscreen without theater should keep normal MyBili dock visible")
+		}
+
+		// Opening a PGC season keeps OS fullscreen.
+		a.biliOpenPGC(100, 200, "全屏测试番剧", "")
+		if !a.fullScreen() || a.theater {
+			t.Fatalf("after biliOpenPGC: fullScreen=%v theater=%v, want true/false", a.fullScreen(), a.theater)
+		}
+
+		// Opening a live room keeps OS fullscreen.
+		a.biliOpenLive(bili.LiveRoom{RoomID: 777, Title: "全屏测试直播"})
+		if !a.fullScreen() || a.theater {
+			t.Fatalf("after biliOpenLive: fullScreen=%v theater=%v, want true/false", a.fullScreen(), a.theater)
+		}
+
+		// Leaving the live room via pop keeps OS fullscreen.
+		a.biliPop()
+		if !a.fullScreen() || a.theater {
+			t.Fatalf("after biliPop from live: fullScreen=%v theater=%v, want true/false", a.fullScreen(), a.theater)
+		}
+
+		// Opening UP space hides the player (keeping it for resume) without leaving OS fullscreen.
+		a.biliOpenVideo(bili.Video{AID: 2, BVID: "BV1fs000002", Title: "视频二"})
+		a.biliOpenSpace(42, "测试UP", "")
+		if !a.fullScreen() || a.theater {
+			t.Fatalf("after biliOpenSpace: fullScreen=%v theater=%v, want true/false", a.fullScreen(), a.theater)
+		}
+		if a.bili.player == nil {
+			t.Fatal("biliOpenSpace dropped hidden player; expected keep-for-resume")
+		}
+
+		// Search word hides player without leaving OS fullscreen.
+		a.biliSearchWord("Go")
+		if !a.fullScreen() || a.theater {
+			t.Fatalf("after biliSearchWord: fullScreen=%v theater=%v, want true/false", a.fullScreen(), a.theater)
+		}
+
+		// Popping back and leaving via root/mine/submitSearch keeps OS fullscreen.
+		a.biliOpenVideo(bili.Video{AID: 3, BVID: "BV1fs000003", Title: "视频三"})
+		a.biliPop()
+		if !a.fullScreen() || a.theater {
+			t.Fatalf("after biliPop from video: fullScreen=%v theater=%v, want true/false", a.fullScreen(), a.theater)
+		}
+
+		a.biliOpenVideo(bili.Video{AID: 4, BVID: "BV1fs000004", Title: "视频四"})
+		a.biliSelectRoot(biliRootPopular)
+		if !a.fullScreen() || a.theater {
+			t.Fatalf("after biliSelectRoot: fullScreen=%v theater=%v, want true/false", a.fullScreen(), a.theater)
+		}
+
+		a.biliOpenVideo(bili.Video{AID: 5, BVID: "BV1fs000005", Title: "视频五"})
+		a.biliOpenMineTab(biliMineTabHistory)
+		if !a.fullScreen() || a.theater {
+			t.Fatalf("after biliOpenMineTab: fullScreen=%v theater=%v, want true/false", a.fullScreen(), a.theater)
+		}
+
+		a.biliOpenVideo(bili.Video{AID: 6, BVID: "BV1fs000006", Title: "视频六"})
+		a.biliSearch("测试")
+		if !a.fullScreen() || a.theater {
+			t.Fatalf("after biliSearch: fullScreen=%v theater=%v, want true/false", a.fullScreen(), a.theater)
+		}
+	})
+
+	t.Run("player theater stays across switches and exits on leave", func(t *testing.T) {
+		a, _, _ := newBiliTestApp(t, svc)
+		a.switchMode(modeBili)
+
+		// Opening a related video while in player fullscreen/theater keeps theater
+		// and releases the previous player (bumping its generations).
+		a.biliOpenVideo(bili.Video{AID: 10, BVID: "BV1th000001", Title: "原视频"})
+		oldBP := a.bili.player
+		oldDetailGen := oldBP.detailGen
+		a.setFullScreen(true)
+
+		a.biliOpenVideo(bili.Video{AID: 11, BVID: "BV1th000002", Title: "相关视频"})
+		if !a.theater || !a.fullScreen() {
+			t.Fatalf("after switching video in theater: theater=%v fullScreen=%v, want true/true", a.theater, a.fullScreen())
+		}
+		if a.bili.player == nil || a.bili.player == oldBP {
+			t.Fatal("switching video did not replace previous player")
+		}
+		if oldBP.detailGen <= oldDetailGen {
+			t.Fatalf("previous player detailGen=%d, want > %d", oldBP.detailGen, oldDetailGen)
+		}
+
+		// Switching from video to live and back to PGC in theater keeps theater and clears old state.
+		a.biliOpenLive(bili.LiveRoom{RoomID: 888, Title: "剧场直播"})
+		if !a.theater || !a.fullScreen() {
+			t.Fatalf("after biliOpenLive in theater: theater=%v fullScreen=%v, want true/true", a.theater, a.fullScreen())
+		}
+		if a.bili.player != nil {
+			t.Fatal("biliOpenLive did not clear previous video player")
+		}
+		a.biliOpenPGC(101, 201, "剧场番剧", "")
+		if !a.theater || !a.fullScreen() {
+			t.Fatalf("after biliOpenPGC in theater: theater=%v fullScreen=%v, want true/true", a.theater, a.fullScreen())
+		}
+		if a.bili.live != nil {
+			t.Fatal("biliOpenPGC did not clear previous live player")
+		}
+
+		// Leaving the player via pop, space, root, mine, or search exits theater and fullscreen.
+		for _, tc := range []struct {
+			name  string
+			leave func()
+		}{
+			{"pop", func() { a.biliPop() }},
+			{"space", func() { a.biliOpenSpace(99, "UP", "") }},
+			{"root", func() { a.biliSelectRoot(biliRootHome) }},
+			{"mine", func() { a.biliOpenMineTab(biliMineTabHistory) }},
+			{"searchWord", func() { a.biliSearchWord("关键字") }},
+			{"search", func() { a.biliSearch("提交搜索") }},
+		} {
+			a.biliOpenVideo(bili.Video{AID: 12, BVID: "BV1th000003", Title: "待离开"})
+			a.setFullScreen(true)
+			tc.leave()
+			if a.theater || a.fullScreen() {
+				t.Fatalf("after %s in theater: theater=%v fullScreen=%v, want false/false", tc.name, a.theater, a.fullScreen())
+			}
+		}
+	})
+}
+
+// #285: 全屏 puts the B 站 player's side panel away, as it hides the dock,
+// and leaving it brings the panel back as it was: open again when it was
+// open, still closed when the user had closed it.
+func TestBiliFullScreenHidesTheSidePanel(t *testing.T) {
+	t.Parallel()
+	a, tt := newBiliPlayingApp(t, &stubBiliService{})
+	bp := a.bili.player
+	tt.Frame()
+	if !bp.drawerOpen {
+		t.Fatal("the side panel should start open at 1100 px")
+	}
+	full := func(on bool, what string) {
+		t.Helper()
+		if on {
+			a.toggleFullScreen() // the bar's 全屏
+		} else {
+			a.setFullScreen(false) // Escape; the test has no window to toggle back
+		}
+		tt.Frame()
+		if a.theater != on {
+			t.Fatalf("%s: 全屏 %v", what, a.theater)
+		}
+	}
+	full(true, "into 全屏")
+	if bp.drawerOpen {
+		t.Fatal("全屏 left the side panel open")
+	}
+	if _, ok := tt.Find("历史"); ok {
+		t.Fatal("全屏 left the dock showing")
+	}
+	full(false, "out of 全屏")
+	if !bp.drawerOpen {
+		t.Fatal("leaving 全屏 left the side panel closed")
+	}
+
+	bp.drawerOpen = false // 收起栏
+	tt.Frame()
+	full(true, "into 全屏 again")
+	full(false, "out again")
+	if bp.drawerOpen {
+		t.Fatal("leaving 全屏 opened the side panel the user had closed")
+	}
+}
+
+// F5 loads the MyBili list showing anew (#351); over a video it leaves the
+// video playing.
+func TestBiliF5RefreshesList(t *testing.T) {
+	t.Parallel()
+	var pressed atomic.Bool // the grid loads no more on its own until F5
+	svc := &stubBiliService{
+		recommendFn: func(_ context.Context, freshIdx int) ([]bili.Video, error) {
+			if freshIdx > 1 && !pressed.Load() {
+				return nil, nil
+			}
+			return []bili.Video{{AID: int64(freshIdx), BVID: fmt.Sprintf("BV1f5batch%02d", freshIdx), CID: 1, Title: fmt.Sprintf("第 %d 批推荐", freshIdx)}}, nil
+		},
+	}
+	a, tt, _ := newBiliTestApp(t, svc)
+	a.switchMode(modeBili)
+	tt.Frame()
+	waitUntil(t, a, tt, "home loaded", func() bool { return a.bili != nil && a.bili.homeList(0).loaded })
+	if !tt.HasText("第 1 批推荐") {
+		t.Fatalf("first batch missing: %q", tt.Texts())
+	}
+
+	pressed.Store(true)
+	tt.Key(0, ui.KeyF5)
+	tt.Frame()
+	waitUntil(t, a, tt, "F5 loaded a new batch", func() bool { return tt.HasText("第 2 批推荐") })
+	if tt.HasText("第 1 批推荐") {
+		t.Fatalf("F5 kept the old batch: %q", tt.Texts())
+	}
+
+	a.biliSearch("https://www.bilibili.com/video/BV1nVs16tESg/")
+	tt.Frame()
+	p := a.bili.player
+	tt.Key(0, ui.KeyF5)
+	tt.Frame()
+	if !a.biliPlaying() || a.bili.player != p {
+		t.Fatalf("F5 over a video replaced it: playing=%v", a.biliPlaying())
+	}
+}
+
+// A right click on the picture does what 设置 chose (#361): at once without
+// a double-click action, after a pause with one, and a double click its
+// own action alone; with neither, nothing.
+func TestBiliRightClickActions(t *testing.T) {
+	t.Parallel()
+	a, tt := newBiliPlayingApp(t, &stubBiliService{})
+	tt.SetSize(1400, 860)
+	tt.Frame()
+	bp := a.bili.player
+	full, ok := tt.Find("全屏")
+	if !ok {
+		t.Fatalf("no 全屏 button: %q", tt.Texts())
+	}
+	x, y := full.X-200, full.Y-150 // on the picture, above the bar
+	rightClick := func() {
+		tt.RightClickAt(x, y)
+		tt.Frame()
+	}
+
+	bp.drawerOpen = false
+	rightClick()
+	if bp.drawerOpen || !a.biliPlaying() {
+		t.Fatal("a right click acted with no action set")
+	}
+
+	a.biliRight = [2]biliRightAction{biliRightComments, biliRightNone}
+	rightClick()
+	if !bp.drawerOpen || bp.drawerTab != biliDrawerTabComments {
+		t.Fatalf("开关评论区 left the panel open=%v tab=%d", bp.drawerOpen, bp.drawerTab)
+	}
+	tt.Advance(time.Second) // not a double click with the next
+	rightClick()
+	if bp.drawerOpen {
+		t.Fatal("开关评论区 again left the comments open")
+	}
+
+	// With a double-click action the single waits, and a double click
+	// does that action alone.
+	a.biliRight = [2]biliRightAction{biliRightBack, biliRightComments}
+	tt.Advance(time.Second)
+	rightClick()
+	rightClick()
+	if !bp.drawerOpen {
+		t.Fatal("the double click did not open the comments")
+	}
+	time.Sleep(biliRightDoubleWait + 100*time.Millisecond)
+	tt.Frame()
+	if !a.biliPlaying() {
+		t.Fatal("the double click's first click went back as well")
+	}
+	tt.Advance(time.Second)
+	rightClick()
+	if !a.biliPlaying() {
+		t.Fatal("the single acted before the double click's time was up")
+	}
+	waitUntil(t, a, tt, "返回上一页 after its wait", func() bool { return !a.biliPlaying() && a.bili.top() == nil })
+}
+
+// 首页's covers stay decoded while a video plays over it: back from the
+// video they show at once, none fetched or decoded again (#349).
+func TestBiliHomeCoversOutliveAVideo(t *testing.T) {
+	t.Parallel()
+	var buf bytes.Buffer
+	if err := png.Encode(&buf, image.NewRGBA(image.Rect(0, 0, 672, 378))); err != nil {
+		t.Fatal(err)
+	}
+	var fetches atomic.Int32
+	var home []bili.Video
+	for i := range 30 {
+		home = append(home, bili.Video{AID: int64(i + 1), BVID: fmt.Sprintf("BV1cover%04d", i), CID: int64(100 + i), Title: fmt.Sprintf("封面视频 %d", i), Cover: fmt.Sprintf("https://i0.hdslb.com/bfs/archive/cover%d.jpg", i)})
+	}
+	svc := &stubBiliService{
+		recommendFn: func(_ context.Context, page int) ([]bili.Video, error) {
+			if page > 1 {
+				return nil, nil
+			}
+			return home, nil
+		},
+		fetchImageFn: func(string) ([]byte, error) { fetches.Add(1); return buf.Bytes(), nil },
+	}
+	a, tt, _ := newBiliTestApp(t, svc)
+	tt.SetSize(2400, 1800) // the whole grid on screen
+	a.switchMode(modeBili)
+	tt.Frame()
+	waitUntil(t, a, tt, "home covers loaded", func() bool {
+		n := 0
+		for k, p := range a.bili.img.m {
+			if !strings.Contains(k, "@672w") {
+				continue
+			}
+			if p.bmp == nil {
+				return false
+			}
+			n++
+		}
+		return n >= 12 // more than the default budget's worth
+	})
+	before := fetches.Load()
+
+	a.biliOpenVideo(home[0])
+	for range 5 {
+		tt.Frame()
+	}
+	kept := 0
+	a.biliPop()
+	tt.Frame()
+	for k, p := range a.bili.img.m {
+		if strings.Contains(k, "@672w") {
+			kept++
+		}
+		if strings.Contains(k, "@672w") && p.bmp == nil {
+			t.Fatalf("cover %s not kept over the video", k)
+		}
+	}
+	if n := fetches.Load() - before; n > 1 || kept < 12 { // the video's own cover, at its size
+		t.Fatalf("%d pictures fetched again, %d covers kept", n, kept)
+	}
+}
+
+// #408: a user-chosen low Bilibili quality (e.g. 480P/360P) must stay sticky
+// when opening subsequent videos instead of jumping back to 4K/1080P60.
+func TestBiliChosenQualityPersistsAcrossVideos(t *testing.T) {
+	t.Parallel()
+	var (
+		mu       sync.Mutex
+		reqCalls []struct {
+			bvid string
+			qn   int
+		}
+	)
+	svc := &stubBiliService{
+		playURLFn: func(_ context.Context, bvid string, cid int64, qn int) (bili.Playback, error) {
+			mu.Lock()
+			reqCalls = append(reqCalls, struct {
+				bvid string
+				qn   int
+			}{bvid: bvid, qn: qn})
+			mu.Unlock()
+			gotQN := qn
+			if gotQN == 0 {
+				gotQN = 116
+			}
+			return bili.Playback{
+				BVID:         bvid,
+				CID:          cid,
+				Quality:      gotQN,
+				QualityLabel: bili.QualityLabel(gotQN),
+				URL:          fmt.Sprintf("https://cdn.example/%s-%d.m4s", bvid, gotQN),
+				Duration:     3 * time.Minute,
+				DASH: &bili.DASHStream{
+					Video: bili.DASHMedia{ID: gotQN, URLs: []string{fmt.Sprintf("https://cdn.example/%s-%d.m4s", bvid, gotQN)}, InitRange: "0-9", IndexRange: "10-19", Codecs: "avc1.64001f"},
+				},
+			}, nil
+		},
+	}
+	a, tt, _ := newBiliTestApp(t, svc)
+	a.switchMode(modeBili)
+
+	a.biliOpenVideo(bili.Video{AID: 1, BVID: "BV1first0001", CID: 101, Title: "第一个视频"})
+	waitUntil(t, a, tt, "first video opened", func() bool {
+		return a.bili.player != nil && a.bili.player.pl.vp != nil && a.bili.player.pb.Quality == 116
+	})
+
+	// User explicitly switches down to 480P (qn=32).
+	a.biliSetQuality(32, "480P")
+	waitUntil(t, a, tt, "first video switched to 480P", func() bool {
+		return a.bili.player != nil && a.bili.player.pl.vp != nil && a.bili.player.pb.Quality == 32
+	})
+
+	// Opening a second video must keep qn=32 instead of jumping back to 116/120.
+	a.biliOpenVideo(bili.Video{AID: 2, BVID: "BV1second002", CID: 202, Title: "第二个视频"})
+	waitUntil(t, a, tt, "second video opened at sticky 480P", func() bool {
+		return a.bili.player != nil && a.bili.player.video.BVID == "BV1second002" && a.bili.player.pl.vp != nil
+	})
+	if got := a.bili.player.pb.Quality; got != 32 {
+		t.Fatalf("second video quality = %d, want sticky 32 (480P)", got)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	last := reqCalls[len(reqCalls)-1]
+	if last.bvid != "BV1second002" || last.qn != 32 {
+		t.Fatalf("second video PlayURL call = %+v, want {BV1second002 32}", last)
+	}
+}
+
+// #408: when a high-bitrate DASH rendition times out loading its index,
+// biliLoadStream skips same-tier alternate codecs and automatically degrades
+// to a lower-bitrate rendition (including re-requesting a lower AcceptQualities
+// tier when FallbackDASH has no lower tier).
+func TestBiliDASHTimeoutDegradesToLowerBitrate(t *testing.T) {
+	t.Parallel()
+
+	// Case 1: 4K AVC times out -> skips 4K HEVC (same tier) -> succeeds on 720P.
+	t.Run("skips-same-tier-codec-on-timeout", func(t *testing.T) {
+		svc := &stubBiliService{
+			playURLFn: func(_ context.Context, bvid string, cid int64, _ int) (bili.Playback, error) {
+				return bili.Playback{
+					BVID: bvid, CID: cid, Quality: 120, Duration: 5 * time.Minute,
+					DASH: &bili.DASHStream{Video: bili.DASHMedia{ID: 120, URLs: []string{"https://cdn.example/4k-avc.m4s"}, InitRange: "0-9", IndexRange: "10-19", Codecs: "avc1.640033"}},
+					FallbackDASH: []*bili.DASHStream{
+						{Video: bili.DASHMedia{ID: 120, URLs: []string{"https://cdn.example/4k-hevc.m4s"}, InitRange: "0-9", IndexRange: "10-19", Codecs: "hev1.1.6.L153.90"}},
+						{Video: bili.DASHMedia{ID: 64, URLs: []string{"https://cdn.example/720p.m4s"}, InitRange: "0-9", IndexRange: "10-19", Codecs: "avc1.64001f"}},
+					},
+				}, nil
+			},
+		}
+		a, tt, _ := newBiliTestApp(t, svc)
+		open := a.openBiliStream
+		var tried []string
+		a.openBiliStream = func(ctx context.Context, u string, opts media.StreamOptions, native bool) (players, error) {
+			tried = append(tried, u)
+			if strings.Contains(u, "4k-") {
+				return players{}, fmt.Errorf("media: load DASH video index: %w", context.DeadlineExceeded)
+			}
+			return open(ctx, u, opts, native)
+		}
+		a.switchMode(modeBili)
+		a.biliOpenVideo(bili.Video{AID: 1, BVID: "BV1slow4k001", CID: 11, Title: "慢网4K"})
+		waitUntil(t, a, tt, "degraded to 720P", func() bool {
+			return a.bili.player != nil && a.bili.player.pl.vp != nil
+		})
+		if got := a.bili.player.pb.Quality; got != 64 {
+			t.Fatalf("quality = %d, want 64", got)
+		}
+		for _, u := range tried {
+			if strings.Contains(u, "4k-hevc") {
+				t.Fatalf("should have skipped same-tier 4k-hevc after 4k timeout, tried=%v", tried)
+			}
+		}
+	})
+
+	// Case 2: primary 1080P60 times out with no lower FallbackDASH -> re-queries
+	// PlayURL at lower AcceptQualities tier (64/720P) and succeeds.
+	t.Run("requeries-lower-accept-quality-on-timeout", func(t *testing.T) {
+		var requestedQNs []int
+		svc := &stubBiliService{
+			playURLFn: func(_ context.Context, bvid string, cid int64, qn int) (bili.Playback, error) {
+				requestedQNs = append(requestedQNs, qn)
+				accept := []bili.QualityOption{
+					{QN: 116, Label: "1080P60"},
+					{QN: 64, Label: "720P"},
+					{QN: 32, Label: "480P"},
+				}
+				if qn == 64 {
+					return bili.Playback{
+						BVID: bvid, CID: cid, Quality: 64, QualityLabel: "720P",
+						AcceptQualities: accept,
+						Duration:        5 * time.Minute,
+						DASH:            &bili.DASHStream{Video: bili.DASHMedia{ID: 64, URLs: []string{"https://cdn.example/720p.m4s"}, InitRange: "0-9", IndexRange: "10-19", Codecs: "avc1.64001f"}},
+					}, nil
+				}
+				return bili.Playback{
+					BVID: bvid, CID: cid, Quality: 116, QualityLabel: "1080P60",
+					AcceptQualities: accept,
+					Duration:        5 * time.Minute,
+					DASH:            &bili.DASHStream{Video: bili.DASHMedia{ID: 116, URLs: []string{"https://cdn.example/1080p60.m4s"}, InitRange: "0-9", IndexRange: "10-19", Codecs: "avc1.640032"}},
+				}, nil
+			},
+		}
+		a, tt, _ := newBiliTestApp(t, svc)
+		open := a.openBiliStream
+		a.openBiliStream = func(ctx context.Context, u string, opts media.StreamOptions, native bool) (players, error) {
+			if strings.Contains(u, "1080p60") {
+				return players{}, fmt.Errorf("media: load DASH video index: %w", context.DeadlineExceeded)
+			}
+			return open(ctx, u, opts, native)
+		}
+		a.switchMode(modeBili)
+		a.biliOpenVideo(bili.Video{AID: 2, BVID: "BV1slow60002", CID: 22, Title: "慢网60帧"})
+		waitUntil(t, a, tt, "re-queried and played 720P", func() bool {
+			return a.bili.player != nil && a.bili.player.pl.vp != nil && a.bili.player.errMsg == ""
+		})
+		if got := a.bili.player.pb.Quality; got != 64 {
+			t.Fatalf("quality = %d, want 64", got)
+		}
+		if len(requestedQNs) != 2 || requestedQNs[0] != 0 || requestedQNs[1] != 64 {
+			t.Fatalf("PlayURL qn sequence = %v, want [0 64]", requestedQNs)
+		}
+	})
 }

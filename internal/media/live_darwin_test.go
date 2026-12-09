@@ -3,6 +3,7 @@
 package media
 
 import (
+	"hash/fnv"
 	"image"
 	"io"
 	"net/http"
@@ -10,7 +11,9 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -273,4 +276,160 @@ func TestLiveTakesFastRatesOnceReady(t *testing.T) {
 		start(l, 2)
 		wantRate(t, l, 2, "ready without a layer")
 	})
+}
+
+// biliDASH serves a Bilibili-like DASH pair of secs seconds, hev1 HEVC with
+// its sound apart, each with one sidx at its head; served counts the bytes
+// sent of the video track, whose size is videoSize.
+func biliDASH(t *testing.T, secs int) (src *DASHSource, client *http.Client, served *atomic.Int64, videoSize int64) {
+	t.Helper()
+	if _, err := exec.LookPath("ffmpeg"); err != nil {
+		t.Skip("ffmpeg not installed")
+	}
+	dir := t.TempDir()
+	ffmpeg := func(args ...string) {
+		t.Helper()
+		if out, err := exec.Command("ffmpeg", append([]string{"-v", "error", "-y"}, args...)...).CombinedOutput(); err != nil {
+			t.Fatalf("ffmpeg: %v\n%s", err, out)
+		}
+	}
+	mp4 := filepath.Join(dir, "src.mp4")
+	ffmpeg("-f", "lavfi", "-i", "testsrc2=size=320x180:rate=30", "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000",
+		"-t", strconv.Itoa(secs), "-c:v", "libx265", "-x265-params", "log-level=error", "-tag:v", "hev1", "-g", "30", "-pix_fmt", "yuv420p", "-c:a", "aac", mp4)
+	for _, m := range []string{"v", "a"} {
+		ffmpeg("-i", mp4, "-map", "0:"+m, "-c", "copy", "-f", "mp4",
+			"-movflags", "+frag_keyframe+empty_moov+default_base_moof+global_sidx+faststart", "-frag_duration", "1000000", filepath.Join(dir, m+".mp4"))
+	}
+	st, err := os.Stat(filepath.Join(dir, "v.mp4"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	served = new(atomic.Int64)
+	files := http.FileServer(http.Dir(dir))
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v.mp4" {
+			w = countingWriter{w, served}
+		}
+		files.ServeHTTP(w, r)
+	}))
+	t.Cleanup(srv.Close)
+	return &DASHSource{
+		Video: DASHTrack{URLs: []string{srv.URL + "/v.mp4"}, Width: 320, Height: 180},
+		Audio: &DASHTrack{URLs: []string{srv.URL + "/a.mp4"}},
+	}, srv.Client(), served, st.Size()
+}
+
+type countingWriter struct {
+	http.ResponseWriter
+	n *atomic.Int64
+}
+
+func (w countingWriter) Write(b []byte) (int, error) {
+	w.n.Add(int64(len(b)))
+	return w.ResponseWriter.Write(b)
+}
+
+// MyBili's DASH starts as HLS, reading its tracks from their heads, not to
+// their ends as a composition must before it plays: 9 s for a 31-minute
+// video (#303).
+func TestLiveDASHStartsWithoutReadingTracksWhole(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping slow integration test in short mode")
+	}
+	t.Parallel()
+	src, client, served, size := biliDASH(t, 120)
+	l, err := OpenVideoWithOptions(t.Context(), src.Video.URLs[0], StreamOptions{Client: client, DASH: src})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { l.Close() })
+	if _, err := l.Next(); err != nil {
+		t.Fatal(err)
+	}
+	if n := served.Load(); n > size/4 {
+		t.Fatalf("read %d of the video track's %d bytes to start", n, size)
+	}
+}
+
+// With FastRates, MyBili's DASH plays at 3× every picture, not the one or
+// so a second it shows as HLS, which AVPlayer plays no faster than 2× (#284).
+func TestLiveDASHPlaysEveryPictureAt3x(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping slow integration test in short mode")
+	}
+	t.Parallel()
+	src, client, _, _ := biliDASH(t, 12)
+	l, err := OpenVideoWithOptions(t.Context(), src.Video.URLs[0], StreamOptions{Client: client, DASH: src, FastRates: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { l.Close() })
+	if _, err := l.Next(); err != nil {
+		t.Fatal(err)
+	}
+	l.Pause()
+	l.SetSpeed(3)
+	l.Play()
+	time.Sleep(500 * time.Millisecond)
+	from, start := l.Position(), time.Now()
+	seen := make(map[uint64]bool)
+	for time.Since(start) < 2*time.Second {
+		f, err := l.Next()
+		if err != nil {
+			t.Fatal(err)
+		}
+		h := fnv.New64a()
+		h.Write(f.Image.(*image.RGBA).Pix)
+		seen[h.Sum64()] = true
+	}
+	secs := time.Since(start).Seconds()
+	pictures, clock := float64(len(seen))/secs, (l.Position()-from).Seconds()/secs
+	t.Logf("at 3×: %.1f pictures a second, the clock at %.2f×", pictures, clock)
+	if pictures < 60 || clock < 2.7 {
+		t.Fatalf("at 3×: %.1f pictures a second, the clock at %.2f×; want about 90 and 3×", pictures, clock)
+	}
+}
+
+// #437: OpenNative + WaitReady on an audio-only VOD stream (such as a song in
+// MyTV) must return (0, 0, nil) once ready rather than waiting 20 s and failing
+// with errLiveNoPicture, while a video stream still returns its picture size.
+func TestWaitReadyAudioOnlyVOD(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	wav := filepath.Join(dir, "song.wav")
+	writeToneWAV(t, wav, 1)
+
+	start := time.Now()
+	audio, err := OpenNative(t.Context(), "file://"+wav, nil, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer audio.Close()
+	w, h, err := audio.WaitReady()
+	if err != nil {
+		t.Fatalf("audio-only WaitReady failed after %v: %v", time.Since(start), err)
+	}
+	if w != 0 || h != 0 {
+		t.Fatalf("audio-only WaitReady size = %dx%d, want 0x0", w, h)
+	}
+	if took := time.Since(start); took > 5*time.Second {
+		t.Fatalf("audio-only WaitReady took %v, expected immediate readiness", took)
+	}
+
+	videoPath, err := filepath.Abs("../../testdata/silent.mp4")
+	if err != nil {
+		t.Fatal(err)
+	}
+	vid, err := OpenNative(t.Context(), "file://"+videoPath, nil, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer vid.Close()
+	vw, vh, err := vid.WaitReady()
+	if err != nil {
+		t.Fatalf("video WaitReady failed: %v", err)
+	}
+	if vw != 160 || vh != 90 {
+		t.Fatalf("video WaitReady size = %dx%d, want 160x90", vw, vh)
+	}
 }

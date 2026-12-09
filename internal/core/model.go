@@ -8,24 +8,33 @@ import (
 // Wire JSON types shared with tv/android (Models.kt), verified by
 // internal/core/contract_test.go and ContractJsonTest.kt.
 
-// Mode is one of the seven modes, by the id the contract gives it.
 type Mode string
 
 const (
-	ModeTVBox   Mode = "tvbox"
-	ModeBili    Mode = "bili"
-	ModeHongguo Mode = "hongguo"
-	ModeRenren  Mode = "renren"
-	ModeYouTube Mode = "youtube"
-	ModeDouyin  Mode = "douyin"
-	ModeTikTok  Mode = "tiktok"
+	ModeTVBox    Mode = "tvbox"
+	ModeBili     Mode = "bili"
+	ModeHongguo  Mode = "hongguo"
+	ModeRenren   Mode = "renren"
+	ModeYouTube  Mode = "youtube"
+	ModeDouyin   Mode = "douyin"
+	ModeTikTok   Mode = "tiktok"
+	ModeLive     Mode = "live"
+	ModeFanqie   Mode = "fanqie"
+	ModeXimalaya Mode = "ximalaya"
+	ModeDongpian Mode = "dongpian"
 )
 
-// modes is every mode, in the order the TV shows them.
-var modes = []Mode{ModeTVBox, ModeBili, ModeHongguo, ModeRenren, ModeYouTube, ModeDouyin, ModeTikTok}
+// builtinModes are the 10 compiled-in Go modes before dynamic plugins.
+var builtinModes = []Mode{ModeTVBox, ModeBili, ModeHongguo, ModeRenren, ModeYouTube, ModeDouyin, ModeTikTok, ModeLive, ModeFanqie, ModeXimalaya}
 
-func parseMode(s string) (Mode, bool) {
-	for _, m := range modes {
+// AllModes is the default mode order (built-ins plus built-in dongpian plugin).
+var AllModes = []Mode{ModeTVBox, ModeBili, ModeHongguo, ModeRenren, ModeYouTube, ModeDouyin, ModeTikTok, ModeLive, ModeFanqie, ModeXimalaya, ModeDongpian}
+
+// modes is the default mode list; each Core instance maintains its own dynamic list.
+var modes = AllModes
+
+func parseModeIn(s string, list []Mode) (Mode, bool) {
+	for _, m := range list {
 		if string(m) == s {
 			return m, true
 		}
@@ -33,16 +42,24 @@ func parseMode(s string) (Mode, bool) {
 	return "", false
 }
 
+func parseMode(s string) (Mode, bool) {
+	return parseModeIn(s, AllModes)
+}
+
 type ModeInfo struct {
-	ID          Mode   `json:"id"`
-	Name        string `json:"name"`
-	Label       string `json:"label"`
-	AccentColor string `json:"accentColor"`
-	IsVertical  bool   `json:"isVertical"`
-	Ready       bool   `json:"ready"`
-	SignedIn    bool   `json:"signedIn"`
-	NeedsLogin  bool   `json:"needsLogin"`
-	NeedsProxy  bool   `json:"needsProxy"`
+	ID           Mode     `json:"id"`
+	Name         string   `json:"name"`
+	Label        string   `json:"label"`
+	Group        string   `json:"group,omitempty"`
+	AccentColor  string   `json:"accentColor"`
+	IsVertical   bool     `json:"isVertical"`
+	Ready        bool     `json:"ready"`
+	SignedIn     bool     `json:"signedIn"`
+	NeedsLogin   bool     `json:"needsLogin"`
+	NeedsProxy   bool     `json:"needsProxy"`
+	Capabilities []string `json:"capabilities,omitempty"`
+	IconURL      string   `json:"iconUrl,omitempty"`
+	IsPlugin     bool     `json:"isPlugin,omitempty"`
 }
 
 // Aspect is a card's shape.

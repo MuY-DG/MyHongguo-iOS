@@ -5,6 +5,8 @@ import android.content.Context
 import android.content.pm.ActivityInfo
 import android.content.pm.PackageManager
 import android.content.res.Configuration
+import android.graphics.Color
+import android.os.Build
 import android.os.Bundle
 import android.os.SystemClock
 import android.view.KeyEvent
@@ -14,9 +16,12 @@ import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.activity.viewModels
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
 import androidx.lifecycle.lifecycleScope
 import dev.margbug.mydouyin.tv.remote.KeyInput
 import dev.margbug.mydouyin.tv.remote.KeyPhase
+import dev.margbug.mydouyin.tv.remote.KeyRepeatFilter
 import dev.margbug.mydouyin.tv.remote.RemoteKey
 import dev.margbug.mydouyin.tv.ui.AppRoot
 import dev.margbug.mydouyin.tv.ui.AppViewModel
@@ -34,15 +39,16 @@ class MainActivity : ComponentActivity() {
     /** Key codes whose DOWN the state machine took; their UP must not reach Compose or onBackPressed. */
     private val swallowed = HashSet<Int>()
 
+    /** The MiTV 4 remote sends some presses twice: see [KeyRepeatFilter]. */
+    private val repeats = KeyRepeatFilter(DUP_WINDOW_MS)
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         if (isTv) {
             requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE
         } else {
-            window.clearFlags(WindowManager.LayoutParams.FLAG_FULLSCREEN)
-            @Suppress("DEPRECATION")
-            window.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE)
+            configureTouchEdgeToEdge()
         }
         setContent {
             CompositionLocalProvider(LocalIsTv provides isTv) {
@@ -64,6 +70,30 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    @Suppress("DEPRECATION")
+    private fun configureTouchEdgeToEdge() {
+        window.clearFlags(WindowManager.LayoutParams.FLAG_FULLSCREEN)
+        window.addFlags(WindowManager.LayoutParams.FLAG_DRAWS_SYSTEM_BAR_BACKGROUNDS)
+        WindowCompat.setDecorFitsSystemWindows(window, false)
+        window.statusBarColor = Color.TRANSPARENT
+        window.navigationBarColor = Color.TRANSPARENT
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            window.isStatusBarContrastEnforced = false
+            window.isNavigationBarContrastEnforced = false
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            window.attributes = window.attributes.apply {
+                layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+            }
+        }
+        WindowCompat.getInsetsController(window, window.decorView).apply {
+            isAppearanceLightStatusBars = false
+            isAppearanceLightNavigationBars = false
+            show(WindowInsetsCompat.Type.statusBars())
+        }
+        window.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE)
+    }
+
     /** Every key passes the remote state machine first; what it does not consume goes to Compose focus. */
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
         val code = event.keyCode
@@ -79,6 +109,8 @@ class MainActivity : ComponentActivity() {
             return super.dispatchKeyEvent(event)
         }
         val key = remoteKeyOf(code) ?: return super.dispatchKeyEvent(event)
+        if (event.action == KeyEvent.ACTION_DOWN && event.repeatCount == 0 && repeats.dropDown(code, event.eventTime)) return true
+        if (event.action == KeyEvent.ACTION_UP && repeats.dropUp(code, event.eventTime)) return true
         when (event.action) {
             KeyEvent.ACTION_DOWN -> {
                 val heldByStateMachine = event.repeatCount > 0 && code in swallowed
@@ -99,6 +131,11 @@ class MainActivity : ComponentActivity() {
     override fun onStart() {
         super.onStart()
         vm.onStart()
+    }
+
+    override fun onResume() {
+        super.onResume()
+        vm.onResumed()
     }
 
     override fun onStop() {
@@ -125,6 +162,9 @@ class MainActivity : ComponentActivity() {
             "menu" to KeyEvent.KEYCODE_MENU,
             "play_pause" to KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE,
         )
+
+        /** How soon after a release a second DOWN is this remote's duplicate of the same press. */
+        private const val DUP_WINDOW_MS = 50L
 
         fun remoteKeyOf(code: Int): RemoteKey? = when (code) {
             KeyEvent.KEYCODE_DPAD_UP -> RemoteKey.UP

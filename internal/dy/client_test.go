@@ -552,10 +552,10 @@ func (v verifyRT) RoundTrip(*http.Request) (*http.Response, error) {
 }
 
 // An answer held back for Douyin's verification is ErrVerify. Replies held
-// back before the page passed are ErrVerify without asking the page: its
-// hidden, 0x0 view would mount the captcha there, born with no size, and
-// fail it (#34). Once the page passed, the page is asked from then on, the
-// client not.
+// back from the client are asked of the page, which may have passed the
+// verification in a run before (#256): its answer comes without the
+// verification shown, and the page is asked from then on, the client not.
+// Held back in the page too, they are ErrVerify, for the app to show it.
 func TestVerifyHeldBack(t *testing.T) {
 	dir := t.TempDir()
 	t.Setenv("HOME", dir) // the guard material and cookies are the user's
@@ -566,16 +566,25 @@ func TestVerifyHeldBack(t *testing.T) {
 	if _, err := c.call("GET", "/aweme/v1/web/comment/list/", "", ""); !errors.Is(err, ErrVerify) {
 		t.Fatalf("call: %v", err)
 	}
+	if _, err := c.Replies("1", "2")(); !errors.Is(err, ErrVerify) {
+		t.Fatalf("held back, no page: %v", err)
+	}
 	w := &fakeWeb{replies: []string{reply(`{"status_code":0,"comments":[{"cid":"r1","text":"回复一"}],"cursor":1,"has_more":0}`)}}
 	c.SetWeb(w)
-	if _, err := c.Replies("1", "2")(); !errors.Is(err, ErrVerify) || len(w.scripts) != 0 {
-		t.Fatalf("held back, not passed yet: %v, the page asked %d times", err, len(w.scripts))
-	}
-	c.KeepReplyPage() // what the app does once the page passed
 	sent := n
 	rs, err := c.Replies("1", "2")()
-	if err != nil || len(rs) != 1 || rs[0].Text != "回复一" || n != sent || !strings.Contains(w.scripts[0], "/comment/list/reply/") {
-		t.Fatalf("passed in the page: %v %v, the client asked %d times more", rs, err, n-sent)
+	if err != nil || len(rs) != 1 || rs[0].Text != "回复一" || n != sent+1 || !strings.Contains(w.scripts[0], "/comment/list/reply/") {
+		t.Fatalf("passed in the page before: %v %v, the client asked %d times", rs, err, n-sent)
+	}
+	sent = n
+	if _, err := c.Replies("1", "3")(); err != nil || n != sent || len(w.scripts) != 2 {
+		t.Fatalf("next replies: %v, the client asked %d times, the page %d", err, n-sent, len(w.scripts))
+	}
+
+	c.ResetReplyPage()
+	w.replies, w.scripts = []string{`{"http":200,"text":"","verify":true}`}, nil
+	if _, err := c.Replies("1", "2")(); !errors.Is(err, ErrVerify) || len(w.scripts) != 1 {
+		t.Fatalf("held back in the page too: %v, the page asked %d times", err, len(w.scripts))
 	}
 }
 
@@ -660,6 +669,83 @@ func TestSearchLive(t *testing.T) {
 	}
 	if q := asked.URL.Query(); asked.URL.Path != "/aweme/v1/web/live/search/" || q.Get("search_channel") != "aweme_live" || q.Get("keyword") != "王者荣耀" {
 		t.Fatalf("asked %s", asked.URL)
+	}
+}
+
+// generalReply is 综合's first page in the shape recorded 2026-12-08: a card
+// of accounts, a video, a 合集 card of two, a 图文 post, related words.
+const generalReply = `{"status_code":0,"has_more":1,"cursor":10,"extra":{"logid":"L1"},"data":[
+	{"type":4,"user_list":[{"user_info":{"nickname":"庆余年官方"}}]},
+	{"type":1,"aweme_info":{"aweme_id":"1","desc":"一","video":{"play_addr":{"url_list":["https://x/aweme/v1/play/?1"]}}}},
+	{"type":16,"aweme_mix_info":{"mix_items":[
+		{"aweme_id":"2","desc":"二","video":{"play_addr":{"url_list":["https://x/aweme/v1/play/?2"]}}},
+		{"aweme_id":"3","desc":"三","video":{"play_addr":{"url_list":["https://x/aweme/v1/play/?3"]}}}]}},
+	{"type":1,"aweme_info":{"aweme_id":"4","aweme_type":68,"images":[{"url_list":["https://x/p.jpg"],"width":3,"height":4}]}},
+	{"type":6,"related_word_list":[{"related_word":"庆余年第二季"}]}]}`
+
+// 综合 lists its videos, those of its 合集 cards and its 图文 posts in order,
+// leaving its accounts and related words out (#358); the next page carries
+// the search_id the first gave.
+func TestSearchGeneral(t *testing.T) {
+	var asked []*http.Request
+	c := &Client{http: &http.Client{Transport: funcRT(func(r *http.Request) (*http.Response, error) {
+		asked = append(asked, r)
+		body := generalReply
+		if len(asked) > 1 {
+			body = `{"status_code":0,"has_more":0,"cursor":20,"data":[{"type":1,"aweme_info":{"aweme_id":"5","video":{"play_addr":{"url_list":["https://x/aweme/v1/play/?5"]}}}}]}`
+		}
+		return &http.Response{StatusCode: 200, Status: "200 OK", Body: io.NopCloser(strings.NewReader(body))}, nil
+	})}, signer: sign.New(ua)}
+	c.login.Store(&login{cookie: "sessionid=s"})
+	next := c.SearchGeneral("庆余年")
+	var ids []string
+	for range 3 {
+		vs, err := next()
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, v := range vs {
+			ids = append(ids, v.ID)
+		}
+	}
+	if fmt.Sprint(ids) != "[1 2 3 4 5]" || len(asked) != 2 {
+		t.Fatalf("got %v in %d requests", ids, len(asked))
+	}
+	q, q2 := asked[0].URL.Query(), asked[1].URL.Query()
+	if asked[0].URL.Path != generalSearchPath || q.Get("search_channel") != "aweme_general" || q.Get("keyword") != "庆余年" || q2.Get("offset") != "10" || q2.Get("search_id") != "L1" {
+		t.Fatalf("asked %s then %s", asked[0].URL, asked[1].URL)
+	}
+}
+
+// Held back on 综合's first page, those that cannot show the verification
+// get 视频's results; held back on a later page, 综合 is held back.
+func TestSearchGeneralElseVideos(t *testing.T) {
+	video := `{"status_code":0,"has_more":0,"cursor":10,"data":[{"aweme_info":{"aweme_id":"7","video":{"play_addr":{"url_list":["https://x/aweme/v1/play/?7"]}}}}]}`
+	generalHeld := true
+	var paths []string
+	c := &Client{http: &http.Client{Transport: funcRT(func(r *http.Request) (*http.Response, error) {
+		paths = append(paths, r.URL.Path)
+		body := video
+		if r.URL.Path == generalSearchPath {
+			body = generalReply
+			if generalHeld || r.URL.Query().Get("offset") != "0" {
+				body = searchHeld
+			}
+		}
+		return &http.Response{StatusCode: 200, Status: "200 OK", Body: io.NopCloser(strings.NewReader(body))}, nil
+	})}, signer: sign.New(ua)}
+	c.login.Store(&login{cookie: "sessionid=s"})
+	vs, err := c.SearchGeneralElseVideos("猫")()
+	if err != nil || len(vs) != 1 || vs[0].ID != "7" || fmt.Sprint(paths) != fmt.Sprint([]string{generalSearchPath, searchPath}) {
+		t.Fatalf("held back at first: %v %v, asked %v", vs, err, paths)
+	}
+	generalHeld, paths = false, nil
+	next := c.SearchGeneralElseVideos("猫")
+	if vs, err := next(); err != nil || len(vs) != 4 {
+		t.Fatalf("综合: %v %v", vs, err)
+	}
+	if _, err := next(); !errors.Is(err, ErrVerify) || slices.Contains(paths, searchPath) {
+		t.Fatalf("held back later: %v, asked %v", err, paths)
 	}
 }
 
@@ -826,10 +912,10 @@ func TestRepliesRecoverAfterCooldownAndReset(t *testing.T) {
 		t.Fatalf("after cooldown: rs=%+v err=%v direct=%d scripts=%d", rs, err, directCalls, len(w.scripts))
 	}
 
-	// Held back again past the cooldown: the page has to pass again first.
+	// Held back again past the cooldown: the page, which passed, answers (#256).
 	holdBack = true
-	if _, err := c.Replies("1", "2")(); !errors.Is(err, ErrVerify) || len(w.scripts) != 2 {
-		t.Fatalf("held back past the cooldown: %v, scripts=%d", err, len(w.scripts))
+	if rs, err := c.Replies("1", "2")(); err != nil || len(rs) != 1 || rs[0].Text != "网页回复" || len(w.scripts) != 3 {
+		t.Fatalf("held back past the cooldown: %+v %v, scripts=%d", rs, err, len(w.scripts))
 	}
 	holdBack = false
 	c.KeepReplyPage()

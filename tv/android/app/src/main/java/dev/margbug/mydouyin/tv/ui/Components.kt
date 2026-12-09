@@ -52,12 +52,15 @@ import androidx.compose.ui.input.pointer.PointerType
 import androidx.compose.ui.input.pointer.isPrimaryPressed
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.tv.material3.Border
 import androidx.tv.material3.ClickableSurfaceDefaults
+import androidx.tv.material3.Glow
 import androidx.tv.material3.MaterialTheme
 import androidx.tv.material3.Surface
 import androidx.tv.material3.Text
@@ -69,9 +72,12 @@ import com.google.zxing.qrcode.QRCodeWriter
 import com.google.zxing.qrcode.decoder.ErrorCorrectionLevel
 import dev.margbug.mydouyin.tv.core.Aspect
 import dev.margbug.mydouyin.tv.core.MediaCard
+import dev.margbug.mydouyin.tv.core.Mode
+import dev.margbug.mydouyin.tv.core.ModeInfo
 import dev.margbug.mydouyin.tv.ui.theme.LocalAccent
 import dev.margbug.mydouyin.tv.ui.theme.TvColors
 import dev.margbug.mydouyin.tv.ui.theme.TvDims
+import dev.margbug.mydouyin.tv.ui.theme.accentOf
 
 val LocalIsTv = staticCompositionLocalOf { true }
 
@@ -95,7 +101,7 @@ class PivotSpec(private val fraction: Float) : BringIntoViewSpec {
     }
 }
 
-/** The standard focusable TV surface: 1.06x scale, 2.5dp accent border and a soft accent glow. */
+/** The standard focusable TV surface: focused, it scales 1.06x, lightens and wears the white focus ring with a soft glow. */
 @Composable
 fun TvSurface(
     onClick: () -> Unit,
@@ -103,7 +109,7 @@ fun TvSurface(
     onLongClick: (() -> Unit)? = null,
     shape: RoundedCornerShape = RoundedCornerShape(10.dp),
     container: Color = TvColors.surface,
-    focusedContainer: Color = TvColors.surfaceHigh,
+    focusedContainer: Color = TvColors.focusFill,
     onFocus: ((Boolean) -> Unit)? = null,
     onPointerClick: (() -> Unit)? = null,
     content: @Composable BoxScope.() -> Unit,
@@ -142,9 +148,9 @@ fun TvSurface(
         scale = ClickableSurfaceDefaults.scale(focusedScale = TvDims.FOCUS_SCALE),
         border = ClickableSurfaceDefaults.border(
             border = if (hovered) Border(BorderStroke(2.dp, accent.copy(alpha = 0.75f)), shape = shape) else Border.None,
-            focusedBorder = Border(BorderStroke(TvDims.focusBorder, accent), shape = shape),
+            focusedBorder = Border(BorderStroke(TvDims.focusBorder, TvColors.focusRing), inset = TvDims.focusBorder, shape = shape),
         ),
-        glow = ClickableSurfaceDefaults.glow(),
+        glow = ClickableSurfaceDefaults.glow(focusedGlow = Glow(TvColors.focusRing.copy(alpha = 0.4f), 10.dp)),
         content = content,
     )
 }
@@ -207,6 +213,63 @@ fun Cover(url: String, modifier: Modifier = Modifier, contentScale: ContentScale
         filterQuality = FilterQuality.Low,
         modifier = modifier,
     )
+}
+
+/**
+ * Renders a built-in drawable icon when `mode.icon != 0`, or a monogram badge overlaid with
+ * Coil [AsyncImage] from `info.iconUrl` for runtime-installed plugins (`mode.icon == 0`).
+ */
+@Composable
+fun ModeIcon(
+    mode: Mode,
+    info: ModeInfo,
+    apiBaseUrl: String? = null,
+    modifier: Modifier = Modifier,
+) {
+    if (mode.icon != 0) {
+        Image(
+            painter = painterResource(mode.icon),
+            contentDescription = null,
+            modifier = modifier,
+        )
+        return
+    }
+    val accent = accentOf(mode, info)
+    val monogram = info.label.trim().take(1).ifEmpty { mode.id.take(1).uppercase() }
+    val resolvedUrl = remember(info.iconUrl, apiBaseUrl) {
+        val raw = info.iconUrl.trim()
+        when {
+            raw.isEmpty() -> ""
+            raw.startsWith("http://") || raw.startsWith("https://") -> raw
+            !apiBaseUrl.isNullOrBlank() -> "${apiBaseUrl.trimEnd('/')}/${raw.trimStart('/')}"
+            else -> ""
+        }
+    }
+    val loader = LocalImageLoader.current
+    Box(
+        modifier = modifier
+            .clip(RoundedCornerShape(8.dp))
+            .background(accent.copy(alpha = 0.28f)),
+        contentAlignment = Alignment.Center,
+    ) {
+        Text(
+            text = monogram,
+            style = MaterialTheme.typography.labelMedium,
+            fontWeight = FontWeight.Bold,
+            color = TvColors.text,
+            maxLines = 1,
+        )
+        if (resolvedUrl.isNotEmpty() && loader != null) {
+            AsyncImage(
+                model = resolvedUrl,
+                imageLoader = loader,
+                contentDescription = null,
+                contentScale = ContentScale.Fit,
+                filterQuality = FilterQuality.Low,
+                modifier = Modifier.fillMaxSize(),
+            )
+        }
+    }
 }
 
 /** Card widths that give 4 landscape or 6 portrait cards per row inside the safe area. */
@@ -302,7 +365,7 @@ fun PillButton(
         modifier = modifier,
         shape = RoundedCornerShape(50),
         container = if (selected) accent.copy(alpha = 0.28f) else TvColors.surface,
-        focusedContainer = if (selected) accent.copy(alpha = 0.5f) else TvColors.surfaceHigh,
+        focusedContainer = if (selected) accent.copy(alpha = 0.5f) else TvColors.focusFill,
         onFocus = onFocus,
     ) {
         Text(
@@ -372,19 +435,27 @@ private fun KeyHintLabel(keys: String, label: String) {
 
 /**
  * A QR code drawn with ZXing; dark modules on white so phones scan it from across the room.
- * A `data:image/...;base64,` [content] is already a QR image (Hongguo's login) and is shown as it is.
  */
 @Composable
 fun QrCode(content: String, size: Dp, modifier: Modifier = Modifier) {
-    val bitmap = remember(content) { dataImage(content) ?: qrBitmap(content, 480) }
+    val bitmap = remember(content) {
+        if (content.startsWith("data:image/")) dataImage(content) else qrBitmap(content, 480)
+    }
     Box(modifier.size(size).clip(RoundedCornerShape(12.dp)).background(Color.White).padding(10.dp)) {
         if (bitmap != null) Image(bitmap, null, Modifier.fillMaxSize(), filterQuality = FilterQuality.None)
     }
 }
 
-private fun dataImage(content: String): ImageBitmap? {
+internal fun decodeDataImageBase64(content: String): String? {
     if (!content.startsWith("data:image/")) return null
-    val bytes = runCatching { android.util.Base64.decode(content.substringAfter(","), android.util.Base64.DEFAULT) }.getOrNull() ?: return null
+    val comma = content.indexOf(',')
+    if (comma < 0) return null
+    return content.substring(comma + 1).trim().replace('-', '+').replace('_', '/').takeIf { it.isNotEmpty() }
+}
+
+private fun dataImage(content: String): ImageBitmap? {
+    val b64 = decodeDataImageBase64(content) ?: return null
+    val bytes = runCatching { android.util.Base64.decode(b64, android.util.Base64.DEFAULT) }.getOrNull() ?: return null
     return android.graphics.BitmapFactory.decodeByteArray(bytes, 0, bytes.size)?.asImageBitmap()
 }
 

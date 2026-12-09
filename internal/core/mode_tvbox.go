@@ -327,6 +327,9 @@ func tvboxErr(err error) error {
 		return err
 	case errors.Is(err, tvbox.ErrUnsupportedType3):
 		return ErrNeedCompanion(tvboxNeedCompanion)
+	case errors.Is(err, tvbox.ErrNeedInteraction):
+		return &Error{Status: http.StatusBadGateway, Code: "upstream", Action: ActionRetry,
+			Message: "片源要先扫码登录网盘或完成网页验证，这台设备上暂时做不了：请在电脑端 MyDouyin 打开 MyTV，二维码会在电脑上弹出，扫码授权后回来重试"}
 	case errors.Is(err, tvbox.ErrNeedWebSniff):
 		return ErrUnsupported("这条线路要网页嗅探才能播放，电视端暂不支持，请换一条线路")
 	case errors.Is(err, tvbox.ErrNoPlayableURL):
@@ -703,6 +706,29 @@ func (t *tvboxMode) diskFeed() FeedPage {
 
 // --- search, images, history ---
 
+func (t *tvboxMode) isPaired() bool {
+	return t.e != nil && t.e.paired != nil && t.e.paired()
+}
+
+func (t *tvboxMode) needSearchEngineErr() *Error {
+	if t.isPaired() {
+		return ErrNeedCompanion("这个订阅的站点需要安卓源引擎：请确认已配对的电脑在线且已在 MyTV 安装安卓源引擎")
+	}
+	return ErrNeedCompanion("这个订阅的站点需要安卓源引擎：请在左侧「桌面伴侣」配对开着客厅伴侣服务的电脑，或换用 CMS / T4 订阅")
+}
+
+func allSpiderSites(sites []tvbox.Site) bool {
+	if len(sites) == 0 {
+		return false
+	}
+	for _, s := range sites {
+		if s.Type != tvbox.SiteSpider {
+			return false
+		}
+	}
+	return true
+}
+
 func (t *tvboxMode) Search(ctx context.Context, q, cursor string) (SearchSection, error) {
 	if cursor != "" {
 		return SearchSection{}, nil
@@ -716,19 +742,30 @@ func (t *tvboxMode) Search(ctx context.Context, q, cursor string) (SearchSection
 	}
 	sites := t.searchSites(cfg)
 	if len(sites) == 0 {
+		if cfg.Diag.SkippedType3 > 0 {
+			return SearchSection{}, t.needSearchEngineErr()
+		}
 		return SearchSection{}, ErrUnsupported("这个订阅没有能搜索的站点")
 	}
 	_, _ = t.store.AddSearchHistory(q)
 	ctx, cancel := context.WithTimeout(ctx, tvboxSearchTimeout)
 	defer cancel()
+	hits := t.svc.SearchSites(ctx, sites, q, nil)
 	var out SearchSection
-	for _, h := range t.svc.SearchSites(ctx, sites, q, nil) {
+	succeeded := false
+	for _, h := range hits {
+		if h.Err == "" {
+			succeeded = true
+		}
 		site := tvbox.Site{Key: h.SiteKey, Name: h.SiteName}
 		for _, c := range t.vodCards(h.Items, site) {
 			if !strings.HasPrefix(c.ID, tvboxSearchPrefix) && c.Extra["folder"] == nil {
 				out.Items = append(out.Items, c)
 			}
 		}
+	}
+	if len(out.Items) == 0 && !succeeded && allSpiderSites(sites) && !t.svc.CompanionStatus().Running {
+		return SearchSection{}, t.needSearchEngineErr()
 	}
 	return out, nil
 }

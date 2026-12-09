@@ -123,6 +123,59 @@ func (c *Client) companion() *companion {
 	return c.comp
 }
 
+// LoopbackRelaySegment is where an external engine on another machine relays
+// its loopback URLs: <engine>/_loopback/<port>/<path>. It matches
+// companion.LoopbackSegment, the paired desktop's side.
+const LoopbackRelaySegment = "_loopback"
+
+// relayURL is where to send a request for u, a loopback http URL, when the
+// configured external engine runs on another machine: there a loopback URL
+// the engine handed out names that machine, not this one (#298). It is nil
+// for any other URL, or with a local or loopback engine.
+func (m *companion) relayURL(u *url.URL) *url.URL {
+	port, ok := loopbackPort(u)
+	if !ok {
+		return nil
+	}
+	m.mu.Lock()
+	base := m.externalURL
+	m.mu.Unlock()
+	b, err := url.Parse(base)
+	if base == "" || err != nil || isLoopbackHost(b.Hostname()) {
+		return nil
+	}
+	rel := LoopbackRelaySegment + "/" + port + u.EscapedPath()
+	if u.RawQuery != "" {
+		rel += "?" + u.RawQuery
+	}
+	out, err := url.Parse(strings.TrimRight(base, "/") + "/" + rel)
+	if err != nil {
+		return nil
+	}
+	return out
+}
+
+// LoopbackPort is the port of raw, a loopback http URL: an address a site or
+// engine handed out for a service on the machine the engine runs on. ok is
+// false for any other URL.
+func LoopbackPort(raw string) (port string, ok bool) {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil {
+		return "", false
+	}
+	return loopbackPort(u)
+}
+
+func loopbackPort(u *url.URL) (string, bool) {
+	if u == nil || u.Scheme != "http" || !isLoopbackHost(u.Hostname()) {
+		return "", false
+	}
+	if p := u.Port(); p != "" {
+		return p, true
+	}
+	return "80", true
+}
+
 // companionReady reports whether type-3 sites can run: an engine is installed
 // and either an external server or a local Java runtime is available.
 func (c *Client) companionReady() bool {
@@ -819,10 +872,16 @@ func spiderError(site Site, method string, rep spiderReply) error {
 		msg += "（" + d + "）"
 	}
 	if rep.Stage == "interaction" {
-		return fmt.Errorf("tvbox: %s 需要先完成交互操作（如扫码登录或网页验证）：%s", site.Name, msg)
+		return interactionError{fmt.Errorf("tvbox: %s 需要先完成交互操作（如扫码登录或网页验证）：%s", site.Name, msg)}
 	}
 	return fmt.Errorf("tvbox: %s 的 T3 爬虫 %s 失败：%s", site.Name, method, msg)
 }
+
+// interactionError is a spider that gave up waiting for the user: a QR code
+// to scan or a page to verify, which the engine's /ui/events shows.
+type interactionError struct{ error }
+
+func (interactionError) Is(target error) bool { return target == ErrNeedInteraction }
 
 func (c *Client) cancelSpider(base, rpcID string) {
 	ctx, cancel := context.WithTimeout(context.Background(), companionCancelWait)
@@ -871,6 +930,11 @@ func parseEnginePackage(data []byte, platform string) (enginePackage, error) {
 		return enginePackage{}, fmt.Errorf("tvbox: 安卓源引擎下载信息有误：%w", err)
 	}
 	p, ok := m.Packages[platform]
+	if !ok && platform == "windows-arm64" {
+		// Windows 11 ARM64 runs x64 Java through Prism when no native
+		// windows-arm64 engine archive is published yet.
+		p, ok = m.Packages["windows-amd64"]
+	}
 	if !ok {
 		return enginePackage{}, fmt.Errorf("tvbox: 暂时没有适用于 %s 的安卓源引擎安装包", platform)
 	}
@@ -1148,16 +1212,24 @@ func validateEngine(dir string) error {
 }
 
 func engineJavaMatchesPlatform(bin, name string) bool {
-	if !isExecutable(bin) {
+	return engineJavaMatches(bin, name, runtime.GOOS, runtime.GOARCH)
+}
+
+func engineJavaMatches(bin, name, goos, goarch string) bool {
+	if goos == "windows" {
+		if fi, err := os.Stat(bin); err != nil || fi.IsDir() {
+			return false
+		}
+	} else if !isExecutable(bin) {
 		return false
 	}
-	switch runtime.GOOS {
+	switch goos {
 	case "darwin":
 		if name != "java" {
 			return false
 		}
 		cpu := macho.CpuArm64
-		if runtime.GOARCH == "amd64" {
+		if goarch == "amd64" {
 			cpu = macho.CpuAmd64
 		}
 		if f, err := macho.Open(bin); err == nil {
@@ -1182,8 +1254,8 @@ func engineJavaMatchesPlatform(bin, name string) bool {
 			return false
 		}
 		defer f.Close()
-		return (runtime.GOARCH == "amd64" && f.Machine == pe.IMAGE_FILE_MACHINE_AMD64) ||
-			(runtime.GOARCH == "arm64" && f.Machine == pe.IMAGE_FILE_MACHINE_ARM64)
+		return (goarch == "amd64" && f.Machine == pe.IMAGE_FILE_MACHINE_AMD64) ||
+			(goarch == "arm64" && (f.Machine == pe.IMAGE_FILE_MACHINE_ARM64 || f.Machine == pe.IMAGE_FILE_MACHINE_AMD64))
 	default:
 		return name == "java"
 	}

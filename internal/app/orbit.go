@@ -3,7 +3,6 @@ package app
 import (
 	"fmt"
 	"math/rand/v2"
-	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -389,7 +388,19 @@ const (
 	// contentLeft is where a page's content starts, right of the dock at rest;
 	// the dock, opened, goes over it.
 	contentLeft = dockLeft + dockCollapsedW + 14
+	// dockAwayLeft is where it starts while the dock is away (pageLeft), and
+	// dockEdgeW the strip along the window's left edge that brings it back.
+	dockAwayLeft = float32(16)
+	dockEdgeW    = float32(10)
 )
+
+// dockAway reports whether 播放时隐藏侧栏 has the dock out of the way: a
+// video plays, and the page takes the room the dock had (#331).
+func (a *app) dockAway() bool { return a.dockAwayWhilePlaying && a.showsPlayer() }
+
+// pageLeft is where a page's content starts: right of the dock at rest, or
+// near the window's edge while the dock is away.
+func (a *app) pageLeft() float32 { return onOff(a.dockAway(), dockAwayLeft, contentLeft) }
 
 // orbitFrame is the area 引力场's covers are drawn for: the window's at its
 // usual size, less the dock at rest on the left and as much on the right. A
@@ -879,28 +890,60 @@ func (a *app) accountRow(c *ui.Context, tab, label string, icon *ui.SVG, value s
 	}
 }
 
+// windowTopControls renders the window-scoped controls (update pill, theme,
+// always-on-top, settings). In a horizontal split they stay at the window's
+// true top-right (inside the side pane's top bar, next to the OS caption
+// buttons) instead of crowding the main pane.
+func (a *app) windowTopControls(c *ui.Context, compact bool) {
+	if !compact {
+		a.updatePill(c)
+	}
+	themeIcon := onOff(pal.dark, iconSun, iconMoon)
+	themeLabel := onOff(pal.dark, "切换浅色主题", "切换深色主题")
+	if iconButton(c.Key("theme"), themeIcon, 16, pal.muted, themeLabel).Clicked() {
+		a.toggleOrbitTheme()
+	}
+	if a.pinButton(c).Clicked() {
+		a.toggleAlwaysOnTop()
+	}
+	ui.Box(c.Key("settings-wrap")).Children(func() {
+		if iconButton(c.Key("settings"), iconSettings, 16, onOff(a.settingsOpen, pal.strong, pal.muted), "设置").Clicked() {
+			a.settingsOpen = true
+		}
+		if a.upd.found != nil && (a.upd.dismissed || compact) && !a.upd.busy {
+			ui.Box(c).Absolute().Top(5).Right(5).Size(7, 7).Radius(4).Background(pal.accent).
+				HitTest(func(float32, float32, ui.Rect) bool { return false })
+		}
+	})
+}
+
 func (a *app) topRight(c *ui.Context) {
+	horizSplit := a.splitHorizontal()
 	right := float32(18)
-	if bar := c.TitleBar(); bar.Right > 0 {
-		right += bar.Right
-	} else if runtime.GOOS == "windows" || runtime.GOOS == "linux" {
-		right += 138 // three native caption buttons, 46 DIPs each
+	if !horizSplit {
+		right += windowTitleBarRight(c)
+	} else {
+		right = 14
 	}
 	row := ui.Row(c.Key("top-right")).Absolute().Top(11).Right(right).Gap(6).AlignItems(ui.Center).ZIndex(30)
+	w, _ := a.roomSize(c)
 	if b := row.Bounds(); b.W > 0 {
 		measured(c, &a.topRightX, b.X)
+	} else {
+		measured(c, &a.topRightX, w-right)
 	}
-	w, _ := a.roomSize(c)
 	nameW := onOff(w < 1100, float32(56), 100) // the search field's, in a narrow window
 	row.Children(func() {
-		a.updatePill(c)
-		themeIcon := onOff(pal.dark, iconSun, iconMoon)
-		themeLabel := onOff(pal.dark, "切换浅色主题", "切换深色主题")
-		if iconButton(c.Key("theme"), themeIcon, 16, pal.muted, themeLabel).Clicked() {
-			a.toggleOrbitTheme()
-		}
-		if a.pinButton(c).Clicked() {
-			a.toggleAlwaysOnTop()
+		if !horizSplit {
+			a.updatePill(c)
+			themeIcon := onOff(pal.dark, iconSun, iconMoon)
+			themeLabel := onOff(pal.dark, "切换浅色主题", "切换深色主题")
+			if iconButton(c.Key("theme"), themeIcon, 16, pal.muted, themeLabel).Clicked() {
+				a.toggleOrbitTheme()
+			}
+			if a.pinButton(c).Clicked() {
+				a.toggleAlwaysOnTop()
+			}
 		}
 		if a.mode == modeHongguo && a.hg != nil && a.hg.showsGrid() {
 			// Smaller cards, about twice the dramas to a screen (#199).
@@ -1054,16 +1097,26 @@ func (a *app) topRight(c *ui.Context) {
 			if btn.Clicked() {
 				a.tvOpenSubDialog()
 			}
+		} else if a.mode == modeFanqie && a.fq != nil {
+			a.fqTopRight(c)
+		} else if a.mode == modeLive && a.ml != nil {
+			a.liveTopRight(c)
+		} else if a.mode == modeXimalaya && a.xm != nil {
+			a.xmTopRight(c, nameW)
+		} else if a.mode.isPlugin() && a.activePlugin() != nil {
+			a.pluginTopRight(c, nameW)
 		}
-		ui.Box(c.Key("settings-wrap")).Children(func() {
-			if iconButton(c.Key("settings"), iconSettings, 16, onOff(a.settingsOpen, pal.strong, pal.muted), "设置").Clicked() {
-				a.settingsOpen = true
-			}
-			if a.upd.found != nil && a.upd.dismissed && !a.upd.busy {
-				ui.Box(c).Absolute().Top(5).Right(5).Size(7, 7).Radius(4).Background(pal.accent).
-					HitTest(func(float32, float32, ui.Rect) bool { return false })
-			}
-		})
+		if !horizSplit {
+			ui.Box(c.Key("settings-wrap")).Children(func() {
+				if iconButton(c.Key("settings"), iconSettings, 16, onOff(a.settingsOpen, pal.strong, pal.muted), "设置").Clicked() {
+					a.settingsOpen = true
+				}
+				if a.upd.found != nil && a.upd.dismissed && !a.upd.busy {
+					ui.Box(c).Absolute().Top(5).Right(5).Size(7, 7).Radius(4).Background(pal.accent).
+						HitTest(func(float32, float32, ui.Rect) bool { return false })
+				}
+			})
+		}
 	})
 }
 
@@ -1084,6 +1137,15 @@ func (a *app) dockFrame(c *ui.Context, key string, winH float32, rows, divs int)
 		Padding(8, 7).Gap(5).Radius(22).Clip().AlignItems(ui.Stretch).
 		Background(pal.dockTint).Border(1, pal.dockBorder).
 		InsetShadow(0, 1, 0, 0, pal.dockInset).Shadow(0, 16, 38, -8, pal.dockShadow).ZIndex(35)
+	if a.dockAway() {
+		// Away, it waits past the window's left edge: the pointer at that edge
+		// brings it out over the page, until it leaves the dock.
+		edge := ui.Box(c.Key(key + "-edge")).Absolute().Left(0).Top(topBarHeight).Bottom(0).ZIndex(34)
+		out := edge.Hovered() || dock.Hovered()
+		edge.Width(onOff(out, dockLeft+dockExpandedW, dockEdgeW))
+		shown := dock.AnimateTo("away", onOff(out, float32(1), 0), ui.Snappy)
+		dock.Translate(-(dockLeft+dockExpandedW+40)*(1-shown), 0)
+	}
 	if look.stacked {
 		return dock.Width(dockCollapsedW), look
 	}
@@ -1191,9 +1253,12 @@ func (a *app) dock(c *ui.Context, h float32) {
 		if a.drama != nil {
 			items = append(items, dockItem{key: "drama", icon: iconDrama, label: "短剧", page: a.drama})
 		}
+		if a.lv.page != nil { // the videos of folders here (#273)
+			items = append(items, dockItem{key: "div2", div: true}, dockItem{key: "local", icon: iconFolder, label: "本地", page: a.lv.page})
+		}
 	}
 
-	rows, divs := 1, 1 // 历史 and its divider
+	rows, divs := 2, 1 // 历史, 下载列表 and their divider
 	for _, it := range items {
 		if it.div {
 			divs++
@@ -1206,6 +1271,9 @@ func (a *app) dock(c *ui.Context, h float32) {
 	dock.Children(func() {
 		if dockRow(c, "dock:hist", iconHistory, "历史", a.hubUI.open, pal.strong, look, "") {
 			a.openHubHistory()
+		}
+		if dockRow(c, "dock:downloads", iconDownload, "下载列表", a.dl.open, pal.strong, look, "") {
+			a.dl.open = true
 		}
 		ui.Box(c.Key("div-hist")).Height(1).Margin(2, 10).Background(pal.hairline)
 		for _, it := range items {

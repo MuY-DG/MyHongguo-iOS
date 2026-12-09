@@ -59,7 +59,7 @@ type updates struct {
 // watchUpdates checks for a newer version now and every updateEvery, when
 // the build can update itself.
 func (a *app) watchUpdates() {
-	if !mygo.Updater.Enabled() {
+	if !mygo.Updater.Enabled() || strings.Contains(appVersion(), "-dev") {
 		return
 	}
 	mygo.Updater.SetHTTPClient(&http.Client{Transport: netproxy.WithReleaseMirror(mygonetproxy.Transport().Clone())})
@@ -132,10 +132,11 @@ func (a *app) installUpdate() {
 	}
 	u.busy, u.progress, u.err, u.dismissed = true, 0, "", false
 	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Minute)
-		defer cancel()
+		// No deadline over the whole install: on a slow network a download
+		// that keeps arriving may take longer than any fixed one (#286).
+		// mygo gives up on headers that do not come and on a body that stops.
 		shown := -1
-		err := r.install(ctx, func(done, total int64) {
+		err := r.install(context.Background(), func(done, total int64) {
 			if total <= 0 {
 				return
 			}

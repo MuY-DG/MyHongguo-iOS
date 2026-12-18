@@ -1,0 +1,76 @@
+name: Refresh SideStore CN Mirror
+
+on:
+  workflow_dispatch:
+    inputs:
+      cn_mirror_prefix:
+        description: "CN GitHub mirror prefix (e.g. https://gh-proxy.com/)"
+        type: string
+        default: ""
+
+permissions:
+  contents: write
+
+jobs:
+  refresh-mirror:
+    name: Regenerate apps-cn.json with mirror prefix
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout sidestore-source branch
+        uses: actions/checkout@v4
+        with:
+          ref: sidestore-source
+
+      - name: Regenerate apps-cn.json from apps.json
+        env:
+          REPO: ${{ github.repository }}
+          CN_MIRROR_PREFIX: ${{ inputs.cn_mirror_prefix || vars.CN_MIRROR_PREFIX || 'https://gh-proxy.com/' }}
+        run: |
+          set -euo pipefail
+          test -f apps.json
+          python3 - apps.json apps-cn.json <<'PY'
+          import copy
+          import json
+          import os
+          import pathlib
+          import sys
+
+          src = pathlib.Path(sys.argv[1])
+          dst = pathlib.Path(sys.argv[2])
+          repo = os.environ["REPO"]
+          cn_prefix = os.environ["CN_MIRROR_PREFIX"].strip()
+          if not cn_prefix:
+              raise SystemExit("CN_MIRROR_PREFIX must not be empty")
+          if not cn_prefix.endswith("/"):
+              cn_prefix += "/"
+
+          source = json.loads(src.read_text(encoding="utf-8"))
+          cn = copy.deepcopy(source)
+          cn["name"] = "MyHongguo (CN)"
+          cn["iconURL"] = cn_prefix + source["iconURL"]
+          cn["sourceURL"] = cn_prefix + f"https://raw.githubusercontent.com/{repo}/sidestore-source/apps-cn.json"
+          for app in cn.get("apps", []):
+              if app.get("iconURL"):
+                  app["iconURL"] = cn_prefix + app["iconURL"]
+              for v in app.get("versions", []):
+                  if v.get("downloadURL"):
+                      v["downloadURL"] = cn_prefix + v["downloadURL"]
+
+          dst.write_text(json.dumps(cn, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+          print(f"Generated apps-cn.json with prefix: {cn_prefix}")
+          PY
+
+      - name: Commit and push apps-cn.json
+        env:
+          CN_MIRROR_PREFIX: ${{ inputs.cn_mirror_prefix || vars.CN_MIRROR_PREFIX || 'https://gh-proxy.com/' }}
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add apps-cn.json
+          if ! git diff --cached --quiet; then
+            git commit -m "chore(sidestore): refresh apps-cn.json mirror (${CN_MIRROR_PREFIX})"
+            git push origin sidestore-source
+          else
+            echo "apps-cn.json already up to date."
+          fi

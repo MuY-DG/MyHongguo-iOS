@@ -15,6 +15,10 @@ on:
         description: "Release notes shown in GitHub Release and SideStore"
         type: string
         default: ""
+      cn_mirror_prefix:
+        description: "CN GitHub mirror prefix for apps-cn.json (empty = repo var CN_MIRROR_PREFIX or https://gh-proxy.com/)"
+        type: string
+        default: ""
   push:
     tags:
       - "ios-v*"
@@ -199,6 +203,7 @@ jobs:
           MIN_OS: ${{ steps.pkg.outputs.min_os }}
           IPA_SIZE: ${{ steps.pkg.outputs.ipa_size }}
           RELEASE_NOTES: ${{ steps.meta.outputs.notes }}
+          CN_MIRROR_PREFIX: ${{ inputs.cn_mirror_prefix || vars.CN_MIRROR_PREFIX || 'https://gh-proxy.com/' }}
         run: |
           set -euo pipefail
           SRC_DIR="$RUNNER_TEMP/sidestore-source"
@@ -214,7 +219,8 @@ jobs:
 
           cp ios/MyHongguo/MyHongguo/Assets.xcassets/AppIcon.appiconset/AppIcon.png "$SRC_DIR/icon.png"
 
-          python3 - "$SRC_DIR/apps.json" <<'PY'
+          python3 - "$SRC_DIR/apps.json" "$SRC_DIR/apps-cn.json" <<'PY'
+          import copy
           import datetime
           import json
           import os
@@ -222,6 +228,7 @@ jobs:
           import sys
 
           path = pathlib.Path(sys.argv[1])
+          cn_path = pathlib.Path(sys.argv[2])
           repo = os.environ["REPO"]
           owner = os.environ["OWNER"]
           release_tag = os.environ["RELEASE_TAG"]
@@ -232,10 +239,14 @@ jobs:
           min_os = os.environ["MIN_OS"]
           ipa_size = int(os.environ["IPA_SIZE"])
           notes = os.environ["RELEASE_NOTES"].strip()
+          cn_prefix = os.environ.get("CN_MIRROR_PREFIX", "https://gh-proxy.com/").strip()
+          if cn_prefix and not cn_prefix.endswith("/"):
+              cn_prefix += "/"
 
           now_iso = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
           icon_url = f"https://raw.githubusercontent.com/{repo}/sidestore-source/icon.png"
           source_url = f"https://raw.githubusercontent.com/{repo}/sidestore-source/apps.json"
+          cn_source_raw = f"https://raw.githubusercontent.com/{repo}/sidestore-source/apps-cn.json"
           download_url = f"https://github.com/{repo}/releases/download/{release_tag}/{ipa_name}"
 
           existing_versions = []
@@ -298,11 +309,22 @@ jobs:
           }
 
           path.write_text(json.dumps(source, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+
+          if cn_prefix:
+              cn_source = copy.deepcopy(source)
+              cn_source["name"] = "MyHongguo (CN)"
+              cn_source["iconURL"] = cn_prefix + icon_url
+              cn_source["sourceURL"] = cn_prefix + cn_source_raw
+              for app in cn_source["apps"]:
+                  app["iconURL"] = cn_prefix + app["iconURL"]
+                  for v in app["versions"]:
+                      v["downloadURL"] = cn_prefix + v["downloadURL"]
+              cn_path.write_text(json.dumps(cn_source, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
           PY
 
           git -C "$SRC_DIR" config user.name "github-actions[bot]"
           git -C "$SRC_DIR" config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git -C "$SRC_DIR" add apps.json icon.png
+          git -C "$SRC_DIR" add apps.json apps-cn.json icon.png
           if ! git -C "$SRC_DIR" diff --cached --quiet; then
             git -C "$SRC_DIR" commit -m "chore(sidestore): release MyHongguo ${SHORT_VER} (build ${BUILD_VER})"
             git -C "$SRC_DIR" push origin sidestore-source

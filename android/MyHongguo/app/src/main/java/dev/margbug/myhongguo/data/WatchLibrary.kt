@@ -27,7 +27,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.serialization.Serializable
-import kotlinx.serialization.encodeToString
+import kotlinx.serialization.builtins.ListSerializer
 import java.io.File
 
 @Serializable
@@ -457,7 +457,7 @@ class WatchLibrary(context: Context) {
         if (!storeFile.exists()) return
         runCatching {
             val text = storeFile.readText(Charsets.UTF_8)
-            val list = HongguoApi.json.decodeFromString<List<LocalWatchEntry>>(text)
+            val list = HongguoApi.json.decodeFromString(ListSerializer(LocalWatchEntry.serializer()), text)
             localEntries.clear()
             list.forEach { if (it.series.id.isNotEmpty()) localEntries[it.series.id] = it }
         }
@@ -467,8 +467,13 @@ class WatchLibrary(context: Context) {
         val snapshot = localEntries.values.toList()
         scope.launch(Dispatchers.IO) {
             runCatching {
-                val encoded = HongguoApi.json.encodeToString(snapshot)
-                storeFile.writeText(encoded, Charsets.UTF_8)
+                val encoded = HongguoApi.json.encodeToString(ListSerializer(LocalWatchEntry.serializer()), snapshot)
+                val tmp = File(storeFile.parentFile, "${storeFile.name}.tmp")
+                tmp.writeText(encoded, Charsets.UTF_8)
+                if (!tmp.renameTo(storeFile)) {
+                    storeFile.writeText(encoded, Charsets.UTF_8)
+                    tmp.delete()
+                }
             }
         }
     }

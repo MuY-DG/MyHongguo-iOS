@@ -12,17 +12,22 @@ import dev.margbug.myhongguo.model.MediaLeaseDTO
 import dev.margbug.myhongguo.model.ResponseEnvelope
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.KSerializer
 import kotlinx.serialization.builtins.ListSerializer
-import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.serializer
+import okhttp3.OkHttpClient
 import java.io.File
+import java.net.Proxy
 import java.security.MessageDigest
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 
 class HongguoException(message: String) : Exception(message)
@@ -55,6 +60,22 @@ object NativeBridge {
     external fun mediaGeneration(): Long
 }
 
+/**
+ * Dedicated OkHttpClient for talking to the in-process Go loopback media proxy
+ * (`127.0.0.1`). Explicitly sets Proxy.NO_PROXY so Wi-Fi/VPN proxies on the device
+ * never hijack local loopback requests.
+ */
+object MediaHttp {
+    val loopbackClient: OkHttpClient by lazy {
+        OkHttpClient.Builder()
+            .proxy(Proxy.NO_PROXY)
+            .connectTimeout(8, TimeUnit.SECONDS)
+            .readTimeout(30, TimeUnit.SECONDS)
+            .retryOnConnectionFailure(true)
+            .build()
+    }
+}
+
 class PlaybackLease(
     val id: String,
     val url: String,
@@ -62,13 +83,15 @@ class PlaybackLease(
     private val released = AtomicBoolean(false)
 
     fun release() {
-        if (released.compareAndSet(false, true) && id.isNotEmpty() && NativeBridge.loaded) {
-            NativeBridge.releaseMedia(id)
+        if (released.compareAndSet(false, true) && id.isNotEmpty()) {
+            HongguoApi.releaseMediaAsync(id)
         }
     }
 }
 
 object HongguoApi {
+    private val ioScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
     val json: Json = Json {
         ignoreUnknownKeys = true
         coerceInputValues = true
@@ -77,7 +100,14 @@ object HongguoApi {
     }
 
     @Volatile
-    private lateinit var profileDir: String
+    private var profileDir: String = ""
+
+    /**
+     * Test hook for JVM / Robolectric tests where libhgbridge.so is not loaded.
+     * Production builds leave this null.
+     */
+    @Volatile
+    internal var testCallOverride: (suspend (BridgeRequest) -> String)? = null
 
     fun init(context: Context) {
         val dir = File(context.filesDir, "MyHongguo")
@@ -86,11 +116,31 @@ object HongguoApi {
         PosterLoader.init(context)
     }
 
-    fun checkMediaAlive(): Boolean = if (NativeBridge.loaded) NativeBridge.checkMediaAlive() else true
-    fun resetMedia() {
-        if (NativeBridge.loaded) NativeBridge.resetMedia()
+    suspend fun checkMediaAliveAsync(): Boolean = withContext(Dispatchers.IO) {
+        if (NativeBridge.loaded) runCatching { NativeBridge.checkMediaAlive() }.getOrDefault(true) else true
     }
-    fun mediaGeneration(): Long = if (NativeBridge.loaded) NativeBridge.mediaGeneration() else 0L
+
+    fun releaseMediaAsync(id: String) {
+        if (id.isEmpty() || !NativeBridge.loaded) return
+        ioScope.launch {
+            runCatching { NativeBridge.releaseMedia(id) }
+        }
+    }
+
+    fun resetMediaAsync() {
+        if (!NativeBridge.loaded) return
+        ioScope.launch {
+            runCatching { NativeBridge.resetMedia() }
+        }
+    }
+
+    suspend fun resetMediaAndWait() = withContext(Dispatchers.IO) {
+        if (NativeBridge.loaded) {
+            runCatching { NativeBridge.resetMedia() }
+        }
+    }
+
+    fun mediaGeneration(): Long = if (NativeBridge.loaded) runCatching { NativeBridge.mediaGeneration() }.getOrDefault(0L) else 0L
 
     suspend inline fun <reified T> call(request: BridgeRequest): T {
         return callWithSerializer(request, serializer())
@@ -103,8 +153,9 @@ object HongguoApi {
     }
 
     suspend fun play(episode: Episode, quality: String): PlaybackLease {
-        val dto = call<MediaLeaseDTO>(
-            BridgeRequest(action = "play", episodeID = episode.id, quality = quality)
+        val dto = callWithSerializer(
+            BridgeRequest(action = "play", episodeID = episode.id, quality = quality),
+            MediaLeaseDTO.serializer(),
         )
         if (dto.id.isEmpty() || dto.url.isEmpty()) {
             throw HongguoException("未能获取播放地址")
@@ -122,10 +173,15 @@ object HongguoApi {
         request: BridgeRequest,
         valueSerializer: KSerializer<T>,
     ): ResponseEnvelope<T> {
+        testCallOverride?.let { override ->
+            val replyText = override(request)
+            val envSerializer = ResponseEnvelope.serializer(valueSerializer)
+            return json.decodeFromString(envSerializer, replyText)
+        }
         if (!NativeBridge.loaded) {
             throw HongguoException(NativeBridge.loadError ?: "内核未加载")
         }
-        val payload = json.encodeToString(request).toByteArray(Charsets.UTF_8)
+        val payload = json.encodeToString(BridgeRequest.serializer(), request).toByteArray(Charsets.UTF_8)
         val token = NativeBridge.newRequest()
         try {
             val replyBytes = withContext(Dispatchers.IO) {
@@ -181,6 +237,11 @@ object PosterLoader {
     fun cached(rawUrl: String): Bitmap? {
         if (rawUrl.isBlank()) return null
         return memoryCache.get(cacheKey(rawUrl))
+    }
+
+    suspend fun prewarm(rawUrl: String) {
+        if (rawUrl.isBlank() || cached(rawUrl) != null) return
+        runCatching { load(rawUrl) }
     }
 
     suspend fun load(rawUrl: String): Bitmap? {

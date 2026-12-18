@@ -6,6 +6,8 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.lazy.LazyListState
+import androidx.compose.foundation.lazy.grid.LazyGridState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.TrendingUp
@@ -24,6 +26,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -33,9 +36,11 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import dev.margbug.myhongguo.bridge.HongguoApi
 import dev.margbug.myhongguo.data.AppSettings
+import dev.margbug.myhongguo.data.AppStores
 import dev.margbug.myhongguo.data.WatchLibrary
 import dev.margbug.myhongguo.model.BridgeRequest
 import dev.margbug.myhongguo.model.Episode
@@ -69,7 +74,10 @@ private sealed interface NavRoute {
 fun MuYbabyApp(
     library: WatchLibrary,
     settings: AppSettings,
+    stores: AppStores? = null,
 ) {
+    val context = LocalContext.current
+    val resolvedStores = remember(stores, context) { stores ?: AppStores(context.applicationContext) }
     val scope = rememberCoroutineScope()
     var activeTab by remember { mutableStateOf(MainTab.HOME) }
     val backStack = remember { mutableStateListOf<NavRoute>() }
@@ -78,18 +86,53 @@ fun MuYbabyApp(
     var playbackError by remember { mutableStateOf<Pair<Series, String>?>(null) }
     var homeFullscreen by remember { mutableStateOf(false) }
 
+    // Preserve scroll positions across tab switches (matching iOS UITabBarController).
+    val browseGridStates = remember { mutableMapOf<String, LazyGridState>() }
+    val rankListStates = remember { mutableMapOf<String, LazyListState>() }
+    val libraryListState = remember { LazyListState() }
+
+    // Launch session restore + quiet background prewarming (mirrors iOS MyHongguoApp).
     LaunchedEffect(Unit) {
         library.restoreSession()
+    }
+    LaunchedEffect(resolvedStores) {
+        resolvedStores.rankings.prewarmAfterLaunch()
+    }
+    LaunchedEffect(resolvedStores) {
+        resolvedStores.browse.prewarmAfterLaunch()
+    }
+
+    // Reset account-scoped discovery cursors when signing in or signing out.
+    var observedAuthRev by remember { mutableIntStateOf(library.authRevision) }
+    LaunchedEffect(library.authRevision) {
+        if (library.authRevision != observedAuthRev) {
+            observedAuthRev = library.authRevision
+            resolvedStores.homeFeed.resetForAccountChange(clearDiskCache = true)
+            resolvedStores.browse.resetDiscoveryForAccountChange()
+        }
     }
 
     fun playSeries(series: Series) {
         if (standalonePlayer != null || loadingSeries != null) return
+        // Instant open if episodes are already cached in DetailStore.
+        val cachedEps = resolvedStores.detail.getEpisodes(series.id)
+        if (!cachedEps.isNullOrEmpty()) {
+            val savedEp = library.entry(series.id)?.episodeID
+            val initial = cachedEps.firstOrNull { it.id == savedEp } ?: cachedEps.first()
+            standalonePlayer = PlayerSelection(series = series, episodes = cachedEps, initial = initial)
+            return
+        }
+
         loadingSeries = series
         scope.launch {
             try {
                 val episodes = HongguoApi.items<Episode>(
                     BridgeRequest(action = "episodes", seriesID = series.id)
                 )
+                if (episodes.isNotEmpty()) {
+                    resolvedStores.detail.putEpisodes(series.id, episodes)
+                }
+                if (loadingSeries?.id != series.id) return@launch
                 val savedEp = library.entry(series.id)?.episodeID
                 val initial = episodes.firstOrNull { it.id == savedEp } ?: episodes.firstOrNull()
                 if (initial == null) {
@@ -103,9 +146,13 @@ fun MuYbabyApp(
                     standalonePlayer = PlayerSelection(series = series, episodes = episodes, initial = initial)
                 }
             } catch (e: Throwable) {
-                playbackError = series to (e.message ?: "无法播放该剧集")
+                if (loadingSeries?.id == series.id) {
+                    playbackError = series to (e.message ?: "无法播放该剧集")
+                }
             } finally {
-                loadingSeries = null
+                if (loadingSeries?.id == series.id) {
+                    loadingSeries = null
+                }
             }
         }
     }
@@ -181,6 +228,7 @@ fun MuYbabyApp(
                     when (activeTab) {
                         MainTab.HOME -> HomeFeedScreen(
                             active = homeActive,
+                            store = resolvedStores.homeFeed,
                             library = library,
                             settings = settings,
                             onOpenSearch = { pushRoute(NavRoute.Search()) },
@@ -189,11 +237,15 @@ fun MuYbabyApp(
                             onFullscreenChange = { homeFullscreen = it },
                         )
                         MainTab.BROWSE -> BrowseScreen(
+                            store = resolvedStores.browse,
+                            gridStates = browseGridStates,
                             onPlaySeries = ::playSeries,
                             onOpenDetail = { pushRoute(NavRoute.Detail(it)) },
                             onOpenSearch = { pushRoute(NavRoute.Search()) },
                         )
                         MainTab.RANK -> RankingsScreen(
+                            store = resolvedStores.rankings,
+                            listStates = rankListStates,
                             onPlaySeries = ::playSeries,
                             onOpenDetail = { pushRoute(NavRoute.Detail(it)) },
                             onOpenPerson = { id, name -> pushRoute(NavRoute.Person(id, name)) },
@@ -201,6 +253,7 @@ fun MuYbabyApp(
                         MainTab.MINE -> LibraryScreen(
                             library = library,
                             settings = settings,
+                            listState = libraryListState,
                             onPlaySeries = ::playSeries,
                             onOpenDetail = { pushRoute(NavRoute.Detail(it)) },
                             onOpenSearch = { pushRoute(NavRoute.Search()) },
@@ -216,6 +269,7 @@ fun MuYbabyApp(
                 when (route) {
                     is NavRoute.Detail -> DetailScreen(
                         seed = route.series,
+                        detailStore = resolvedStores.detail,
                         library = library,
                         onBack = ::popRoute,
                         onOpenPlayer = { sel -> standalonePlayer = sel },
@@ -230,6 +284,7 @@ fun MuYbabyApp(
                     )
                     is NavRoute.Search -> SearchScreen(
                         initialQuery = route.query,
+                        searchStore = resolvedStores.search,
                         onBack = ::popRoute,
                         onPlaySeries = ::playSeries,
                         onOpenDetail = { pushRoute(NavRoute.Detail(it)) },

@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -776,7 +777,8 @@ func playbackCandidates(pb hg.Playback, quality string, opts media.StreamOptions
 				URLs: audioURLs, InitRange: pb.AudioInitRange, IndexRange: pb.AudioIndexRange,
 				DecryptKey: opts.DecryptKey,
 			},
-			Duration: pb.Duration,
+			Duration:       pb.Duration,
+			ForceMuxedFMP4: runtime.GOOS == "android",
 		}
 		out = append(out, playbackCandidate{source: videoURLs[0], options: dash})
 	}

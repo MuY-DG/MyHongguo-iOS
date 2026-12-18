@@ -44,9 +44,9 @@ import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import dev.margbug.myhongguo.bridge.HongguoApi
+import dev.margbug.myhongguo.data.SearchStore
 import dev.margbug.myhongguo.model.BridgeRequest
 import dev.margbug.myhongguo.model.CursorPageDTO
-import dev.margbug.myhongguo.model.HotSearch
 import dev.margbug.myhongguo.model.Series
 import dev.margbug.myhongguo.ui.components.ChoicePillRow
 import dev.margbug.myhongguo.ui.components.EmptyBox
@@ -62,6 +62,7 @@ private val SEARCH_FILTERS = listOf("全部", "真人剧", "漫剧", "AI剧", "�
 @Composable
 fun SearchScreen(
     initialQuery: String = "",
+    searchStore: SearchStore,
     onBack: () -> Unit,
     onPlaySeries: (Series) -> Unit,
     onOpenDetail: (Series) -> Unit,
@@ -71,7 +72,7 @@ fun SearchScreen(
     var submittedQuery by remember { mutableStateOf(initialQuery) }
     var filter by remember { mutableStateOf("全部") }
 
-    var hotSearch by remember { mutableStateOf<HotSearch?>(null) }
+    val hotSearch = searchStore.hotSearch
     var suggestions by remember { mutableStateOf<List<String>>(emptyList()) }
 
     val results = remember { mutableStateListOf<Series>() }
@@ -81,9 +82,7 @@ fun SearchScreen(
     var error by remember { mutableStateOf<String?>(null) }
 
     LaunchedEffect(Unit) {
-        runCatching {
-            HongguoApi.call<HotSearch>(BridgeRequest(action = "hot"))
-        }.onSuccess { hotSearch = it }
+        searchStore.ensureHotLoaded()
     }
 
     LaunchedEffect(query) {

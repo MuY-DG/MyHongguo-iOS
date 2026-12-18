@@ -6,7 +6,7 @@ import android.content.Intent
 import android.content.pm.ActivityInfo
 import android.media.AudioManager
 import android.provider.Settings
-import android.view.ViewGroup
+import android.view.TextureView
 import android.view.WindowManager
 import androidx.activity.compose.BackHandler
 import androidx.annotation.OptIn
@@ -14,6 +14,7 @@ import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -83,7 +84,6 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableDoubleStateOf
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
-import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -92,14 +92,17 @@ import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Shadow
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.TextStyle
@@ -107,6 +110,7 @@ import androidx.compose.ui.text.drawText
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -117,17 +121,15 @@ import androidx.core.view.WindowInsetsControllerCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
-import androidx.media3.common.MediaItem
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.PlaybackParameters
 import androidx.media3.common.Player
 import androidx.media3.common.VideoSize
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.exoplayer.ExoPlayer
-import androidx.media3.ui.AspectRatioFrameLayout
-import androidx.media3.ui.PlayerView
 import dev.margbug.myhongguo.bridge.HongguoApi
 import dev.margbug.myhongguo.bridge.PlaybackLease
+import dev.margbug.myhongguo.bridge.PosterLoader
 import dev.margbug.myhongguo.data.AppSettings
 import dev.margbug.myhongguo.data.WatchLibrary
 import dev.margbug.myhongguo.model.BridgeRequest
@@ -140,9 +142,9 @@ import dev.margbug.myhongguo.model.Series
 import dev.margbug.myhongguo.ui.components.FailureBox
 import dev.margbug.myhongguo.ui.components.formatClock
 import dev.margbug.myhongguo.ui.theme.MuYbabyColors
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlin.math.abs
 import kotlin.math.roundToInt
@@ -173,7 +175,7 @@ fun PlayerScreen(
     val lifecycleOwner = LocalLifecycleOwner.current
     val scope = rememberCoroutineScope()
     val audioManager = remember(context) {
-        context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
+        context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
     }
 
     var currentSelection by remember(selection.id) { mutableStateOf(selection) }
@@ -189,8 +191,12 @@ fun PlayerScreen(
     var isPlaying by remember { mutableStateOf(false) }
     var isBuffering by remember { mutableStateOf(true) }
     var ready by remember { mutableStateOf(false) }
+    var renderedFirstFrame by remember { mutableStateOf(false) }
     var failure by remember { mutableStateOf<String?>(null) }
     var attempt by remember { mutableIntStateOf(0) }
+    var playerGeneration by remember { mutableIntStateOf(0) }
+    var decoderRecoveredForEp by remember { mutableStateOf<String?>(null) }
+    var networkRecoveredForEp by remember { mutableStateOf<String?>(null) }
 
     var positionSec by remember { mutableDoubleStateOf(0.0) }
     var durationSec by remember { mutableDoubleStateOf(currentEpisode.seconds.coerceAtLeast(0.0)) }
@@ -232,11 +238,10 @@ fun PlayerScreen(
     var toastJob by remember { mutableStateOf<Job?>(null) }
     var sleepJob by remember { mutableStateOf<Job?>(null) }
 
-    val exoPlayer = remember(context) {
-        ExoPlayer.Builder(context).build().apply {
-            playWhenReady = true
-        }
+    var lifecycleStarted by remember {
+        mutableStateOf(lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED))
     }
+    var exoPlayer by remember { mutableStateOf<ExoPlayer?>(null) }
 
     val selectedIndex = remember(currentSelection, currentEpisode) {
         currentSelection.episodes.indexOfFirst { it.id == currentEpisode.id }.coerceAtLeast(0)
@@ -249,6 +254,16 @@ fun PlayerScreen(
     val latestEpisode by rememberUpdatedState(currentEpisode)
     val latestSelection by rememberUpdatedState(currentSelection)
     val latestDuration by rememberUpdatedState(durationSec)
+    val latestPosition by rememberUpdatedState(positionSec)
+
+    // Preload series poster as dimmed placeholder before first video frame renders.
+    val coverUrl = currentSelection.series.coverURL
+    var coverBitmap by remember(coverUrl) { mutableStateOf(PosterLoader.cached(coverUrl)) }
+    LaunchedEffect(coverUrl) {
+        if (coverUrl.isNotBlank() && coverBitmap == null) {
+            coverBitmap = PosterLoader.load(coverUrl)
+        }
+    }
 
     fun showToast(msg: String) {
         toastJob?.cancel()
@@ -261,7 +276,8 @@ fun PlayerScreen(
 
     fun saveProgress(force: Boolean = true, finished: Boolean = false) {
         val ep = latestEpisode
-        val pos = (exoPlayer.currentPosition / 1000.0).coerceAtLeast(0.0)
+        val p = exoPlayer
+        val pos = if (p != null) (p.currentPosition / 1000.0).coerceAtLeast(0.0) else latestPosition
         val dur = if (latestDuration > 0.0) latestDuration else ep.seconds
         val normalized = if (dur > 0.0 && pos >= dur - 1.0) 0.0 else pos
         library.record(
@@ -309,18 +325,20 @@ fun PlayerScreen(
             scheduleControlsHide()
         }
         activity?.let { act ->
-            val landscape = enabled && videoRatio > 1.0f
-            act.requestedOrientation = if (landscape) {
-                ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
-            } else {
-                ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
-            }
-            val controller = WindowCompat.getInsetsController(act.window, act.window.decorView)
-            controller.systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
-            if (enabled) {
-                controller.hide(WindowInsetsCompat.Type.systemBars())
-            } else {
-                controller.show(WindowInsetsCompat.Type.systemBars())
+            runCatching {
+                val landscape = enabled && videoRatio > 1.0f
+                act.requestedOrientation = if (landscape) {
+                    ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+                } else {
+                    ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
+                }
+                val controller = WindowCompat.getInsetsController(act.window, act.window.decorView)
+                controller.systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+                if (enabled) {
+                    controller.hide(WindowInsetsCompat.Type.systemBars())
+                } else {
+                    controller.show(WindowInsetsCompat.Type.systemBars())
+                }
             }
         }
     }
@@ -334,18 +352,22 @@ fun PlayerScreen(
         lastSavedPos = positionSec
         wantsPlayback = true
         ready = false
+        renderedFirstFrame = false
         failure = null
+        decoderRecoveredForEp = null
+        networkRecoveredForEp = null
         activePanel = null
     }
 
     fun togglePlayback() {
         wantsPlayback = !wantsPlayback
+        val p = exoPlayer ?: return
         if (wantsPlayback) {
-            exoPlayer.playWhenReady = true
-            exoPlayer.play()
+            p.playWhenReady = true
+            p.play()
             if (fullscreen && controlsVisible) scheduleControlsHide()
         } else {
-            exoPlayer.pause()
+            p.pause()
             saveProgress(force = true)
         }
     }
@@ -353,7 +375,7 @@ fun PlayerScreen(
     fun seekToSec(targetSec: Double) {
         val clamped = targetSec.coerceIn(0.0, durationSec.coerceAtLeast(0.0))
         positionSec = clamped
-        exoPlayer.seekTo((clamped * 1000.0).toLong())
+        exoPlayer?.seekTo((clamped * 1000.0).toLong())
         saveProgress(force = true)
     }
 
@@ -361,19 +383,24 @@ fun PlayerScreen(
         val clamped = level.coerceIn(0.01f, 1f)
         brightnessLevel = clamped
         activity?.window?.let { win ->
-            val params = win.attributes
-            params.screenBrightness = clamped
-            win.attributes = params
+            runCatching {
+                val params = win.attributes
+                params.screenBrightness = clamped
+                win.attributes = params
+            }
         }
     }
 
     fun applyVolume(level: Float) {
         val clamped = level.coerceIn(0f, 1f)
         volumeLevel = clamped
-        val max = audioManager.getStreamMaxVolume(AudioManager.STREAM_MUSIC).coerceAtLeast(1)
-        val target = (clamped * max).roundToInt().coerceIn(0, max)
-        // Flag 0 updates system media volume silently without popping system volume HUD.
-        audioManager.setStreamVolume(AudioManager.STREAM_MUSIC, target, 0)
+        val am = audioManager ?: return
+        runCatching {
+            val max = am.getStreamMaxVolume(AudioManager.STREAM_MUSIC).coerceAtLeast(1)
+            val target = (clamped * max).roundToInt().coerceIn(0, max)
+            // Flag 0 updates system media volume silently without popping system volume HUD.
+            am.setStreamVolume(AudioManager.STREAM_MUSIC, target, 0)
+        }
     }
 
     fun loadDanmaku(startSec: Double, reset: Boolean) {
@@ -413,7 +440,11 @@ fun PlayerScreen(
         positionSec = library.savedPosition(selection.series.id, selection.initial.id)
         lastSavedPos = positionSec
         wantsPlayback = true
+        ready = false
+        renderedFirstFrame = false
         failure = null
+        decoderRecoveredForEp = null
+        networkRecoveredForEp = null
     }
 
     LaunchedEffect(scrubbing) {
@@ -423,26 +454,39 @@ fun PlayerScreen(
     // Keep screen awake during active playback.
     DisposableEffect(activity, isActive) {
         if (isActive) {
-            activity?.window?.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+            runCatching { activity?.window?.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON) }
         }
         onDispose {
-            activity?.window?.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+            runCatching { activity?.window?.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON) }
         }
     }
 
-    // Pause on lifecycle stop, restore on resume.
+    // Observe Activity lifecycle without blocking Main Thread on JNI socket probes.
     DisposableEffect(lifecycleOwner) {
         val observer = LifecycleEventObserver { _, event ->
             when (event) {
-                Lifecycle.Event.ON_PAUSE, Lifecycle.Event.ON_STOP -> {
-                    saveProgress(force = true)
-                    exoPlayer.pause()
+                Lifecycle.Event.ON_START -> {
+                    lifecycleStarted = true
                 }
                 Lifecycle.Event.ON_RESUME -> {
-                    HongguoApi.checkMediaAlive()
-                    if (latestIsActive && latestWantsPlayback && ready) {
-                        exoPlayer.play()
+                    lifecycleStarted = true
+                    scope.launch {
+                        val alive = HongguoApi.checkMediaAliveAsync()
+                        if (!alive && latestIsActive && latestWantsPlayback) {
+                            attempt += 1
+                        }
                     }
+                    if (latestIsActive && latestWantsPlayback && ready) {
+                        exoPlayer?.play()
+                    }
+                }
+                Lifecycle.Event.ON_PAUSE -> {
+                    saveProgress(force = true)
+                    exoPlayer?.pause()
+                }
+                Lifecycle.Event.ON_STOP -> {
+                    saveProgress(force = true)
+                    lifecycleStarted = false
                 }
                 else -> Unit
             }
@@ -453,94 +497,142 @@ fun PlayerScreen(
         }
     }
 
-    // Player listener for buffering, errors, video aspect ratio, and auto-advance.
-    DisposableEffect(exoPlayer) {
-        val listener = object : Player.Listener {
-            override fun onPlaybackStateChanged(state: Int) {
-                isBuffering = state == Player.STATE_BUFFERING
-                if (state == Player.STATE_READY) {
-                    ready = true
-                    val durMs = exoPlayer.duration
-                    if (durMs > 0) durationSec = durMs / 1000.0
-                } else if (state == Player.STATE_ENDED) {
-                    saveProgress(force = true, finished = true)
-                    val nxt = currentSelection.episodes.getOrNull(
-                        currentSelection.episodes.indexOfFirst { it.id == currentEpisode.id } + 1
-                    )
-                    if ((isFeed || settings.autoplay) && nxt != null) {
-                        switchToEpisode(nxt)
-                    } else if (!isFeed && settings.autoplay && settings.autoplayNextSeason) {
-                        val nextSeason = Season.nextAfter(currentSelection.series.id, seasons)?.first
-                        if (nextSeason != null && !nextSeason.isUpcoming) {
-                            scope.launch {
-                                runCatching {
-                                    val eps = HongguoApi.items<Episode>(
-                                        BridgeRequest(action = "episodes", seriesID = nextSeason.id)
-                                    )
-                                    if (eps.isNotEmpty()) {
-                                        currentSelection = PlayerSelection(
-                                            series = nextSeason.toSeries(),
-                                            episodes = eps,
-                                            initial = eps.first(),
-                                        )
-                                        currentEpisode = eps.first()
-                                        wantsPlayback = true
-                                        showToast("已自动连播下一季：${nextSeason.displayLabel(-1)}")
+    // Single-active-decoder discipline: hold ExoPlayer ONLY while active and in foreground.
+    // Releases hardware MediaCodec decoders immediately when covered by standalone player,
+    // switched to another tab, or backgrounded (prevents dual-decoder SoC crashes!).
+    val shouldOwnPlayer = isActive && lifecycleStarted
+    DisposableEffect(shouldOwnPlayer, playerGeneration) {
+        if (!shouldOwnPlayer) {
+            onDispose { }
+        } else {
+            val built = runCatching { buildMuYbabyExoPlayer(context) }.getOrElse { err ->
+                failure = "播放器初始化失败：${err.message ?: err.javaClass.simpleName}"
+                isBuffering = false
+                null
+            }
+            if (built == null) {
+                onDispose { }
+            } else {
+                val listener = object : Player.Listener {
+                    override fun onPlaybackStateChanged(state: Int) {
+                        isBuffering = state == Player.STATE_BUFFERING
+                        if (state == Player.STATE_READY) {
+                            ready = true
+                            val durMs = built.duration
+                            if (durMs > 0) durationSec = durMs / 1000.0
+                        } else if (state == Player.STATE_ENDED) {
+                            saveProgress(force = true, finished = true)
+                            val eps = latestSelection.episodes
+                            val curEp = latestEpisode
+                            val nxt = eps.getOrNull(eps.indexOfFirst { it.id == curEp.id } + 1)
+                            if ((isFeed || settings.autoplay) && nxt != null) {
+                                switchToEpisode(nxt)
+                            } else if (!isFeed && settings.autoplay && settings.autoplayNextSeason) {
+                                val nextSeason = Season.nextAfter(latestSelection.series.id, seasons)?.first
+                                if (nextSeason != null && !nextSeason.isUpcoming) {
+                                    scope.launch {
+                                        runCatching {
+                                            val nextEps = HongguoApi.items<Episode>(
+                                                BridgeRequest(action = "episodes", seriesID = nextSeason.id)
+                                            )
+                                            if (nextEps.isNotEmpty()) {
+                                                currentSelection = PlayerSelection(
+                                                    series = nextSeason.toSeries(),
+                                                    episodes = nextEps,
+                                                    initial = nextEps.first(),
+                                                )
+                                                currentEpisode = nextEps.first()
+                                                wantsPlayback = true
+                                                showToast("已自动连播下一季：${nextSeason.displayLabel(-1)}")
+                                            }
+                                        }
                                     }
+                                } else {
+                                    wantsPlayback = false
+                                    showToast("全剧播放完毕")
+                                }
+                            } else {
+                                wantsPlayback = false
+                            }
+                        }
+                    }
+
+                    override fun onIsPlayingChanged(playing: Boolean) {
+                        isPlaying = playing
+                    }
+
+                    override fun onRenderedFirstFrame() {
+                        renderedFirstFrame = true
+                    }
+
+                    override fun onVideoSizeChanged(videoSize: VideoSize) {
+                        resolveVideoAspectRatio(videoSize)?.let { videoRatio = it }
+                    }
+
+                    override fun onPlayerError(error: PlaybackException) {
+                        isBuffering = false
+                        val epKey = "${latestEpisode.id}:$quality"
+                        when {
+                            isDecoderRecoveryError(error) && decoderRecoveredForEp != epKey -> {
+                                decoderRecoveredForEp = epKey
+                                failure = null
+                                isBuffering = true
+                                playerGeneration += 1
+                            }
+                            isNetworkOrIoError(error) && networkRecoveredForEp != epKey -> {
+                                networkRecoveredForEp = epKey
+                                failure = null
+                                isBuffering = true
+                                scope.launch {
+                                    HongguoApi.resetMediaAndWait()
+                                    attempt += 1
                                 }
                             }
-                        } else {
-                            wantsPlayback = false
-                            showToast("全剧播放完毕")
+                            else -> {
+                                failure = "视频播放失败（${error.errorCodeName}），请重试"
+                            }
                         }
-                    } else {
-                        wantsPlayback = false
                     }
                 }
-            }
+                built.addListener(listener)
+                built.playbackParameters = PlaybackParameters(effectiveSpeed)
+                exoPlayer = built
 
-            override fun onIsPlayingChanged(playing: Boolean) {
-                isPlaying = playing
-            }
-
-            override fun onVideoSizeChanged(videoSize: VideoSize) {
-                if (videoSize.width > 0 && videoSize.height > 0) {
-                    videoRatio = videoSize.width.toFloat() / videoSize.height.toFloat()
+                onDispose {
+                    saveProgress(force = true)
+                    exoPlayer = null
+                    isPlaying = false
+                    ready = false
+                    renderedFirstFrame = false
+                    runCatching {
+                        built.removeListener(listener)
+                        built.clearVideoSurface()
+                        built.stop()
+                        built.release()
+                    }
+                    currentLease?.release()
+                    currentLease = null
                 }
             }
-
-            override fun onPlayerError(error: PlaybackException) {
-                isBuffering = false
-                failure = "视频播放失败，请重试"
-            }
         }
-        exoPlayer.addListener(listener)
+    }
+
+    // Final cleanup when leaving PlayerScreen completely.
+    DisposableEffect(Unit) {
         onDispose {
-            saveProgress(force = true)
             controlsHideJob?.cancel()
             adjustmentHideJob?.cancel()
             toastJob?.cancel()
             sleepJob?.cancel()
             if (fullscreen) setFullscreenMode(false)
-            exoPlayer.removeListener(listener)
-            exoPlayer.release()
-            currentLease?.release()
             prefetchedLease?.second?.release()
+            prefetchedLease = null
         }
     }
 
-    // Apply playback speed & active state.
-    LaunchedEffect(effectiveSpeed) {
-        exoPlayer.playbackParameters = PlaybackParameters(effectiveSpeed)
-    }
-
-    LaunchedEffect(isActive) {
-        if (!isActive) {
-            saveProgress(force = true)
-            exoPlayer.pause()
-        } else if (wantsPlayback && ready) {
-            exoPlayer.play()
-        }
+    // Apply playback speed dynamically.
+    LaunchedEffect(exoPlayer, effectiveSpeed) {
+        exoPlayer?.playbackParameters = PlaybackParameters(effectiveSpeed)
     }
 
     // Load seasons for standalone player.
@@ -552,18 +644,20 @@ fun PlayerScreen(
         }
     }
 
-    // Resolve and play episode through Go loopback proxy.
-    LaunchedEffect(currentEpisode.id, quality, attempt, isActive) {
-        if (!isActive) return@LaunchedEffect
+    // Resolve and play episode through Go loopback proxy with explicit MediaSource + Proxy.NO_PROXY OkHttp.
+    LaunchedEffect(exoPlayer, currentEpisode.id, quality, attempt) {
+        val player = exoPlayer ?: return@LaunchedEffect
         val ep = currentEpisode
-        val resumeSec = library.savedPosition(currentSelection.series.id, ep.id)
+        val resumeSec = if (positionSec > 1.0) positionSec else library.savedPosition(currentSelection.series.id, ep.id)
         ready = false
+        renderedFirstFrame = false
         isBuffering = true
         failure = null
         danmakuItems.clear()
         danmakuEpisodeId = null
         danmakuTotal = 0
 
+        var freshLease: PlaybackLease? = null
         try {
             val cacheKey = "${ep.id}:$quality"
             val lease = if (prefetchedLease?.first == cacheKey) {
@@ -571,32 +665,41 @@ fun PlayerScreen(
             } else {
                 HongguoApi.play(ep, quality)
             }
+            freshLease = lease
             val oldLease = currentLease
             currentLease = lease
-            exoPlayer.setMediaItem(MediaItem.fromUri(lease.url))
-            exoPlayer.prepare()
-            if (resumeSec > 1.0 && (ep.seconds <= 0 || resumeSec < ep.seconds - 2.0)) {
-                exoPlayer.seekTo((resumeSec * 1000.0).toLong())
-                positionSec = resumeSec
+            freshLease = null
+
+            val mediaSource = buildLoopbackMediaSource(lease.url)
+            val startPosMs = if (resumeSec > 1.0 && (ep.seconds <= 0 || resumeSec < ep.seconds - 2.0)) {
+                (resumeSec * 1000.0).toLong()
             } else {
-                positionSec = 0.0
+                0L
             }
-            exoPlayer.playWhenReady = wantsPlayback
+            positionSec = startPosMs / 1000.0
+            player.setMediaSource(mediaSource, startPosMs)
+            player.playbackParameters = PlaybackParameters(effectiveSpeed)
+            player.playWhenReady = wantsPlayback
+            player.prepare()
             oldLease?.release()
 
             if (settings.showDanmaku) {
                 loadDanmaku(positionSec, reset = true)
             }
+        } catch (ce: CancellationException) {
+            freshLease?.release()
+            throw ce
         } catch (e: Throwable) {
+            freshLease?.release()
             isBuffering = false
             failure = e.message ?: "无法解析播放地址"
         }
     }
 
     // Prefetch next episode lease once current episode is ready.
-    LaunchedEffect(ready, nextEpisode?.id, quality, isActive) {
+    LaunchedEffect(ready, nextEpisode?.id, quality, shouldOwnPlayer) {
         val nxt = nextEpisode ?: return@LaunchedEffect
-        if (!ready || !isActive) return@LaunchedEffect
+        if (!ready || !shouldOwnPlayer) return@LaunchedEffect
         val key = "${nxt.id}:$quality"
         if (prefetchedLease?.first == key) return@LaunchedEffect
         runCatching { HongguoApi.play(nxt, quality) }.onSuccess { lease ->
@@ -606,13 +709,14 @@ fun PlayerScreen(
     }
 
     // Periodic progress polling & checkpoint saving.
-    LaunchedEffect(exoPlayer, isActive) {
-        if (!isActive) return@LaunchedEffect
+    LaunchedEffect(exoPlayer, shouldOwnPlayer) {
+        val player = exoPlayer ?: return@LaunchedEffect
+        if (!shouldOwnPlayer) return@LaunchedEffect
         while (true) {
             if (ready && !scrubbing) {
-                val pos = (exoPlayer.currentPosition / 1000.0).coerceAtLeast(0.0)
+                val pos = (player.currentPosition / 1000.0).coerceAtLeast(0.0)
                 positionSec = pos
-                val dur = exoPlayer.duration
+                val dur = player.duration
                 if (dur > 0) durationSec = dur / 1000.0
                 if (abs(pos - lastSavedPos) >= 5.0) {
                     saveProgress(force = false)
@@ -648,40 +752,47 @@ fun PlayerScreen(
             .fillMaxSize()
             .background(if (fullscreen && videoRatio > 1f) Color.Black else MuYbabyColors.PortraitBackdrop)
     ) {
-        val widthPx = with(density) { maxWidth.toPx() }
-        val heightPx = with(density) { maxHeight.toPx() }
+        val widthPx = with(density) { maxWidth.toPx() }.coerceAtLeast(1f)
+        val heightPx = with(density) { maxHeight.toPx() }.coerceAtLeast(1f)
         val isLandscape = maxWidth > maxHeight
         val isWideVideo = videoRatio > 1.05f
         val displayPos = if (scrubbing) scrubTargetSec else positionSec
         val totalEpisodes = maxOf(currentSelection.series.episodeCount, currentSelection.episodes.size)
         val statusText = if (currentSelection.series.releaseStatus == 3) "更新至${totalEpisodes}集" else "全${totalEpisodes}集"
 
-        // 1. Video surface
+        // 1. Video stage: direct hardware-accelerated TextureView (zero PlayerView XML bloat/crashes)
+        val stageRatio = (maxWidth.value / maxHeight.value.coerceAtLeast(1f)).coerceAtLeast(0.1f)
+        val zoomFill = isFeed && fullscreen
+        val (videoW, videoH) = computeSurfaceSize(
+            stageWidth = maxWidth,
+            stageHeight = maxHeight,
+            stageRatio = stageRatio,
+            videoRatio = videoRatio,
+            zoomFill = zoomFill,
+        )
+
         Box(
             modifier = Modifier
                 .fillMaxSize()
-                .offset { IntOffset(0, verticalSwipeOffset.roundToInt()) }
+                .offset { IntOffset(0, verticalSwipeOffset.roundToInt()) },
+            contentAlignment = Alignment.Center,
         ) {
-            AndroidView(
-                factory = { ctx ->
-                    PlayerView(ctx).apply {
-                        useController = false
-                        layoutParams = ViewGroup.LayoutParams(
-                            ViewGroup.LayoutParams.MATCH_PARENT,
-                            ViewGroup.LayoutParams.MATCH_PARENT,
-                        )
-                        player = exoPlayer
-                    }
-                },
-                update = { view ->
-                    view.player = exoPlayer
-                    view.resizeMode = if (isFeed && fullscreen) {
-                        AspectRatioFrameLayout.RESIZE_MODE_ZOOM
-                    } else {
-                        AspectRatioFrameLayout.RESIZE_MODE_FIT
-                    }
-                },
-                modifier = Modifier.fillMaxSize(),
+            // Subtle poster backdrop while video frame is loading
+            val poster = coverBitmap
+            if (!renderedFirstFrame && poster != null) {
+                Image(
+                    bitmap = poster.asImageBitmap(),
+                    contentDescription = null,
+                    contentScale = ContentScale.Crop,
+                    modifier = Modifier
+                        .size(videoW, videoH)
+                        .alpha(0.38f),
+                )
+            }
+
+            VideoTextureSurface(
+                player = exoPlayer,
+                modifier = Modifier.size(videoW, videoH),
             )
         }
 
@@ -747,7 +858,7 @@ fun PlayerScreen(
                 .pointerInput(holdingSpeed) {
                     if (!holdingSpeed) return@pointerInput
                     awaitEachGesture {
-                        val down = awaitFirstDown(requireUnconsumed = false)
+                        awaitFirstDown(requireUnconsumed = false)
                         do {
                             val event = awaitPointerEvent()
                         } while (event.changes.any { it.pressed })
@@ -796,7 +907,12 @@ fun PlayerScreen(
                                                         saveProgress(force = true)
                                                         currentSelection = next
                                                         currentEpisode = next.initial
+                                                        positionSec = 0.0
+                                                        durationSec = next.initial.seconds.coerceAtLeast(0.0)
                                                         wantsPlayback = true
+                                                        ready = false
+                                                        renderedFirstFrame = false
+                                                        failure = null
                                                     }
                                                 } finally {
                                                     switchingFeed = false
@@ -824,7 +940,6 @@ fun PlayerScreen(
                             if (mode == 0 && (abs(totalDx) > 14f || abs(totalDy) > 14f)) {
                                 if (abs(totalDx) > abs(totalDy)) {
                                     if (isLandscape && ready && durationSec > 0.0) {
-                                        // Landscape horizontal drag seeks cleanly.
                                         mode = 1
                                         controlsVisible = false
                                     } else {
@@ -904,7 +1019,6 @@ fun PlayerScreen(
                     .clickable(onClick = { togglePlayback() }),
                 contentAlignment = Alignment.Center,
             ) {
-                // Subtle shadow layer + crisp pure-white large rounded icon (zero circular background)
                 val icon = if (wantsPlayback) Icons.Rounded.Pause else Icons.Rounded.PlayArrow
                 val iconSize = if (isLandscape) 56.dp else 44.dp
                 Icon(
@@ -936,8 +1050,12 @@ fun PlayerScreen(
                 FailureBox(
                     message = failure ?: "视频播放失败",
                     onRetry = {
-                        HongguoApi.resetMedia()
-                        attempt += 1
+                        decoderRecoveredForEp = null
+                        networkRecoveredForEp = null
+                        scope.launch {
+                            HongguoApi.resetMediaAndWait()
+                            attempt += 1
+                        }
                     },
                     dark = true,
                 )
@@ -1149,7 +1267,7 @@ fun PlayerScreen(
                 }
             }
 
-            // Landscape bottom bar (with drag-only progress bar)
+            // Landscape bottom bar (with relative drag-only progress bar)
             AnimatedVisibility(
                 visible = controlsVisible && !controlsLocked && activePanel == null,
                 enter = fadeIn(),
@@ -1179,7 +1297,8 @@ fun PlayerScreen(
                             ready = ready,
                             activeColor = Color.White.copy(alpha = 0.9f),
                             scrubbing = scrubbing,
-                            onScrubStart = {
+                            onScrubStart = { startPos ->
+                                scrubTargetSec = startPos
                                 scrubbing = true
                                 controlsHideJob?.cancel()
                             },
@@ -1356,7 +1475,6 @@ fun PlayerScreen(
                     verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
                     if (scrubbing) {
-                        // Clean centered scrubbing time readout while dragging progress bar
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
@@ -1484,7 +1602,6 @@ fun PlayerScreen(
                         }
 
                         if (isFeed) {
-                            // "观看完整剧情" bar
                             Row(
                                 modifier = Modifier
                                     .fillMaxWidth()
@@ -1492,7 +1609,7 @@ fun PlayerScreen(
                                     .background(Color.White.copy(alpha = 0.12f))
                                     .clickable {
                                         saveProgress(force = true)
-                                        exoPlayer.pause()
+                                        exoPlayer?.pause()
                                         onOpenFullStory?.invoke(
                                             currentSelection.copy(initial = currentEpisode)
                                         )
@@ -1520,14 +1637,17 @@ fun PlayerScreen(
                         }
                     }
 
-                    // Drag-only progress bar (never seeks on tap!)
+                    // Relative drag-only progress bar (never jumps on touch or tap!)
                     DragOnlyProgressBar(
                         positionSec = displayPos,
                         durationSec = durationSec,
                         ready = ready,
                         activeColor = if (scrubbing) Color.White.copy(alpha = 0.82f) else MuYbabyColors.Mint,
                         scrubbing = scrubbing,
-                        onScrubStart = { scrubbing = true },
+                        onScrubStart = { startPos ->
+                            scrubTargetSec = startPos
+                            scrubbing = true
+                        },
                         onScrubChange = { scrubTargetSec = it },
                         onScrubEnd = { target ->
                             scrubbing = false
@@ -1679,7 +1799,7 @@ fun PlayerScreen(
                                     sleepJob = scope.launch {
                                         delay(mins * 60_000L)
                                         wantsPlayback = false
-                                        exoPlayer.pause()
+                                        exoPlayer?.pause()
                                         saveProgress(force = true)
                                         sleepMinutes = null
                                     }
@@ -1697,8 +1817,65 @@ fun PlayerScreen(
 }
 
 /**
- * Progress bar that strictly forbids tap-to-seek.
- * Requires horizontal drag past 8dp threshold to enter scrubbing state and seek on release.
+ * Lightweight zero-XML TextureView bound directly to Media3 ExoPlayer.
+ * Translates smoothly with Compose offset during vertical feed swiping without
+ * SurfaceView punching holes or PlayerView inflating unused controller layouts.
+ */
+@Composable
+private fun VideoTextureSurface(
+    player: Player?,
+    modifier: Modifier = Modifier,
+) {
+    AndroidView(
+        factory = { ctx ->
+            TextureView(ctx).apply {
+                isOpaque = false
+            }
+        },
+        modifier = modifier,
+        onRelease = { view ->
+            (view.tag as? Player)?.clearVideoTextureView(view)
+            view.tag = null
+        },
+        update = { view ->
+            val previous = view.tag as? Player
+            if (previous !== player) {
+                previous?.clearVideoTextureView(view)
+                player?.setVideoTextureView(view)
+                view.tag = player
+            }
+        },
+    )
+}
+
+internal fun computeSurfaceSize(
+    stageWidth: Dp,
+    stageHeight: Dp,
+    stageRatio: Float,
+    videoRatio: Float,
+    zoomFill: Boolean,
+): Pair<Dp, Dp> {
+    val safeVideo = videoRatio.takeIf { it.isFinite() && it > 0.1f } ?: (9f / 16f)
+    return if (zoomFill) {
+        if (safeVideo > stageRatio) {
+            (stageHeight * safeVideo) to stageHeight
+        } else {
+            stageWidth to (stageWidth / safeVideo)
+        }
+    } else {
+        if (safeVideo > stageRatio) {
+            stageWidth to (stageWidth / safeVideo)
+        } else {
+            (stageHeight * safeVideo) to stageHeight
+        }
+    }
+}
+
+/**
+ * Progress bar that strictly forbids tap-to-seek and uses RELATIVE scrubbing:
+ * - Tapping anywhere on the track does nothing.
+ * - Dragging past 8dp enters scrubbing mode anchored at the CURRENT playback position
+ *   (never jumping to where the finger touched), then advances/rewinds relatively.
  */
 @Composable
 private fun DragOnlyProgressBar(
@@ -1707,13 +1884,14 @@ private fun DragOnlyProgressBar(
     ready: Boolean,
     activeColor: Color,
     scrubbing: Boolean,
-    onScrubStart: () -> Unit,
+    onScrubStart: (Double) -> Unit,
     onScrubChange: (Double) -> Unit,
     onScrubEnd: (Double) -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val density = LocalDensity.current
     val dragThresholdPx = with(density) { 8.dp.toPx() }
+    val latestPosition by rememberUpdatedState(positionSec)
     val latestDuration by rememberUpdatedState(durationSec)
     val latestReady by rememberUpdatedState(ready)
 
@@ -1728,36 +1906,47 @@ private fun DragOnlyProgressBar(
                 var engaged = false
                 var cumulativeDx = 0f
                 var lastX = 0f
-                val widthPx = size.width.toFloat().coerceAtLeast(1f)
+                var currentScrubSec = 0.0
 
                 detectHorizontalDragGestures(
                     onDragStart = { offset ->
                         engaged = false
                         cumulativeDx = 0f
                         lastX = offset.x
+                        currentScrubSec = latestPosition.coerceIn(0.0, latestDuration.coerceAtLeast(0.0))
                     },
                     onHorizontalDrag = { change, dragAmount ->
                         if (!latestReady || latestDuration <= 0.0) return@detectHorizontalDragGestures
                         cumulativeDx += dragAmount
-                        lastX = change.position.x
+                        val widthPx = size.width.toFloat().coerceAtLeast(1f)
                         if (!engaged) {
                             if (abs(cumulativeDx) < dragThresholdPx) return@detectHorizontalDragGestures
                             engaged = true
-                            onScrubStart()
+                            lastX = change.position.x
+                            currentScrubSec = latestPosition.coerceIn(0.0, latestDuration)
+                            onScrubStart(currentScrubSec)
+                            change.consume()
+                            return@detectHorizontalDragGestures
                         }
                         change.consume()
-                        val fraction = (lastX / widthPx).coerceIn(0f, 1f)
-                        onScrubChange(latestDuration * fraction)
+                        val deltaX = change.position.x - lastX
+                        lastX = change.position.x
+                        currentScrubSec = computeRelativeScrubPosition(
+                            currentSec = currentScrubSec,
+                            deltaX = deltaX,
+                            widthPx = widthPx,
+                            durationSec = latestDuration,
+                        )
+                        onScrubChange(currentScrubSec)
                     },
                     onDragEnd = {
                         if (engaged && latestDuration > 0.0) {
-                            val fraction = (lastX / widthPx).coerceIn(0f, 1f)
-                            onScrubEnd(latestDuration * fraction)
+                            onScrubEnd(currentScrubSec)
                         }
                         engaged = false
                     },
                     onDragCancel = {
-                        if (engaged) onScrubEnd(positionSec)
+                        if (engaged) onScrubEnd(latestPosition)
                         engaged = false
                     },
                 )
@@ -1869,7 +2058,6 @@ private fun VerticalCapsuleSlider(
             },
         contentAlignment = Alignment.Center,
     ) {
-        // Bottom-to-top fill
         Box(
             modifier = Modifier
                 .align(Alignment.BottomCenter)
@@ -1877,7 +2065,6 @@ private fun VerticalCapsuleSlider(
                 .fillMaxHeight(clamped)
                 .background(Color(0xCCF2F2F5)),
         )
-        // Centered white icon with subtle shadow for contrast across all fill levels
         Icon(
             imageVector = icon,
             contentDescription = null,
@@ -1943,7 +2130,11 @@ private fun EpisodeSelectorSheet(
 ) {
     val groupSize = 50
     val groupCount = ((episodes.size + groupSize - 1) / groupSize).coerceAtLeast(1)
-    var selectedGroup by remember { mutableIntStateOf(0) }
+    val initialGroup = remember(currentEpisodeId, episodes) {
+        val idx = episodes.indexOfFirst { it.id == currentEpisodeId }.coerceAtLeast(0)
+        (idx / groupSize).coerceIn(0, groupCount - 1)
+    }
+    var selectedGroup by remember(initialGroup) { mutableIntStateOf(initialGroup) }
 
     Column(modifier = Modifier.fillMaxSize(), verticalArrangement = Arrangement.spacedBy(10.dp)) {
         Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
@@ -2071,18 +2262,10 @@ private fun OptionsPanelSheet(
             Icon(Icons.Rounded.Close, contentDescription = "关闭", tint = Color.White, modifier = Modifier.clickable(onClick = onClose))
         }
         LazyColumn(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-            item {
-                OptionRow("倍速选择", onClick = onOpenSpeed)
-            }
-            item {
-                OptionRow("清晰度选择", onClick = onOpenQuality)
-            }
-            item {
-                OptionRow(if (cleanMode) "退出清屏" else "清屏播放", onClick = onToggleClean)
-            }
-            item {
-                OptionRow("定时关闭", value = sleepMinutes?.let { "$it 分钟" } ?: "关闭", onClick = onOpenSleep)
-            }
+            item { OptionRow("倍速选择", onClick = onOpenSpeed) }
+            item { OptionRow("清晰度选择", onClick = onOpenQuality) }
+            item { OptionRow(if (cleanMode) "退出清屏" else "清屏播放", onClick = onToggleClean) }
+            item { OptionRow("定时关闭", value = sleepMinutes?.let { "$it 分钟" } ?: "关闭", onClick = onOpenSleep) }
             item {
                 Row(
                     modifier = Modifier
@@ -2228,14 +2411,17 @@ private fun volumeIcon(level: Float): ImageVector = when {
     else -> Icons.Rounded.VolumeUp
 }
 
-private fun readMediaVolume(audioManager: AudioManager): Float {
-    val max = audioManager.getStreamMaxVolume(AudioManager.STREAM_MUSIC).coerceAtLeast(1)
-    val cur = audioManager.getStreamVolume(AudioManager.STREAM_MUSIC)
-    return (cur.toFloat() / max.toFloat()).coerceIn(0f, 1f)
+private fun readMediaVolume(audioManager: AudioManager?): Float {
+    val am = audioManager ?: return 0.5f
+    return runCatching {
+        val max = am.getStreamMaxVolume(AudioManager.STREAM_MUSIC).coerceAtLeast(1)
+        val cur = am.getStreamVolume(AudioManager.STREAM_MUSIC)
+        (cur.toFloat() / max.toFloat()).coerceIn(0f, 1f)
+    }.getOrDefault(0.5f)
 }
 
 private fun readInitialBrightness(activity: Activity?, context: Context): Float {
-    val winVal = activity?.window?.attributes?.screenBrightness ?: -1f
+    val winVal = runCatching { activity?.window?.attributes?.screenBrightness }.getOrNull() ?: -1f
     if (winVal in 0f..1f) return winVal
     val sysVal = runCatching {
         Settings.System.getInt(context.contentResolver, Settings.System.SCREEN_BRIGHTNESS) / 255f

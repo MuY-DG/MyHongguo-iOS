@@ -20,7 +20,6 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
@@ -53,6 +52,8 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import dev.margbug.myhongguo.bridge.HongguoApi
+import dev.margbug.myhongguo.data.DetailStore
+import dev.margbug.myhongguo.data.SeriesDetailBundle
 import dev.margbug.myhongguo.data.WatchLibrary
 import dev.margbug.myhongguo.model.BridgeRequest
 import dev.margbug.myhongguo.model.Comment
@@ -76,6 +77,7 @@ import kotlinx.coroutines.launch
 @Composable
 fun DetailScreen(
     seed: Series,
+    detailStore: DetailStore,
     library: WatchLibrary,
     onBack: () -> Unit,
     onOpenPlayer: (PlayerSelection) -> Unit,
@@ -83,17 +85,32 @@ fun DetailScreen(
 ) {
     val scope = rememberCoroutineScope()
     var activeSeriesId by remember(seed.id) { mutableStateOf(seed.id) }
-    var detail by remember(seed.id) { mutableStateOf(seed) }
-    var episodes by remember(seed.id) { mutableStateOf<List<Episode>>(emptyList()) }
-    var seasons by remember(seed.id) { mutableStateOf<List<Season>>(emptyList()) }
-    var related by remember(seed.id) { mutableStateOf<List<Series>>(emptyList()) }
-    var reviews by remember(seed.id) { mutableStateOf<List<Comment>>(emptyList()) }
-    var loading by remember(seed.id) { mutableStateOf(true) }
+    val initialCached = remember(seed.id) { detailStore.getBundle(seed.id) }
+
+    var detail by remember(seed.id) { mutableStateOf(initialCached?.series ?: seed) }
+    var episodes by remember(seed.id) { mutableStateOf(initialCached?.episodes ?: emptyList()) }
+    var seasons by remember(seed.id) { mutableStateOf(initialCached?.seasons ?: emptyList()) }
+    var related by remember(seed.id) { mutableStateOf(initialCached?.related ?: emptyList()) }
+    var reviews by remember(seed.id) { mutableStateOf(initialCached?.reviews ?: emptyList()) }
+    var loading by remember(seed.id) { mutableStateOf(initialCached == null) }
     var error by remember(seed.id) { mutableStateOf<String?>(null) }
     var reserveMsg by remember { mutableStateOf<String?>(null) }
     var epGroup by remember(activeSeriesId) { mutableIntStateOf(0) }
+    var reloadNonce by remember { mutableIntStateOf(0) }
 
-    LaunchedEffect(activeSeriesId) {
+    LaunchedEffect(activeSeriesId, reloadNonce) {
+        val cached = if (reloadNonce == 0) detailStore.getBundle(activeSeriesId) else null
+        if (cached != null) {
+            detail = cached.series
+            episodes = cached.episodes
+            seasons = cached.seasons
+            related = cached.related
+            reviews = cached.reviews
+            loading = false
+            error = null
+            return@LaunchedEffect
+        }
+
         loading = true
         error = null
         try {
@@ -115,13 +132,29 @@ fun DetailScreen(
                 }.getOrDefault(emptyList())
             }
 
-            sDef.await()?.let { if (it.id.isNotEmpty()) detail = it }
-            episodes = eDef.await()
-            seasons = seaDef.await()
-            related = relDef.await()
-            reviews = revDef.await()
-            if (episodes.isEmpty() && !detail.isUpcoming) {
-                error = if (library.hasWatched(detail.id)) "MuYbaby 暂未获取到这部剧的剧集列表" else "暂无可播放的剧集"
+            val resolvedSeries = sDef.await()?.takeIf { it.id.isNotEmpty() } ?: detail
+            val resolvedEps = eDef.await()
+            val resolvedSeasons = seaDef.await()
+            val resolvedRelated = relDef.await()
+            val resolvedReviews = revDef.await()
+
+            detail = resolvedSeries
+            episodes = resolvedEps
+            seasons = resolvedSeasons
+            related = resolvedRelated
+            reviews = resolvedReviews
+
+            detailStore.putBundle(
+                SeriesDetailBundle(
+                    series = resolvedSeries,
+                    episodes = resolvedEps,
+                    seasons = resolvedSeasons,
+                    related = resolvedRelated,
+                    reviews = resolvedReviews,
+                )
+            )
+            if (resolvedEps.isEmpty() && !resolvedSeries.isUpcoming) {
+                error = if (library.hasWatched(resolvedSeries.id)) "MuYbaby 暂未获取到这部剧的剧集列表" else "暂无可播放的剧集"
             }
         } catch (e: Throwable) {
             error = e.message ?: "加载剧集详情失败"
@@ -291,7 +324,12 @@ fun DetailScreen(
                     ChoicePillRow(
                         items = seasons.mapIndexed { idx, s -> s.id to s.displayLabel(idx) },
                         selectedId = activeSeriesId,
-                        onSelect = { activeSeriesId = it },
+                        onSelect = {
+                            if (it != activeSeriesId) {
+                                activeSeriesId = it
+                                reloadNonce = 0
+                            }
+                        },
                         tint = accent,
                     )
                 }
@@ -313,7 +351,7 @@ fun DetailScreen(
                         CircularProgressIndicator(color = accent)
                     }
                     error != null -> FailureBox(message = error ?: "加载失败", onRetry = {
-                        activeSeriesId = detail.id
+                        reloadNonce += 1
                     })
                     episodes.isEmpty() -> EmptyBox(if (detail.isUpcoming) "暂未上线" else "暂无剧集")
                     else -> {

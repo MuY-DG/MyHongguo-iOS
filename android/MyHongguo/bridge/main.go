@@ -51,6 +51,8 @@ import "C"
 
 import (
 	"fmt"
+	"os"
+	"path/filepath"
 	"runtime/debug"
 	"sync"
 	"unsafe"
@@ -63,12 +65,27 @@ import (
 var (
 	runtimeBridge hgbridge.Runtime
 	tuneOnce      sync.Once
+	crashOnce     sync.Once
 )
 
 func tuneRuntime() {
 	tuneOnce.Do(func() {
-		debug.SetGCPercent(40)
-		debug.SetMemoryLimit(160 << 20)
+		debug.SetGCPercent(30)
+		debug.SetMemoryLimit(128 << 20)
+	})
+}
+
+func setupCrashOutput(dir string) {
+	if dir == "" {
+		return
+	}
+	crashOnce.Do(func() {
+		_ = os.MkdirAll(dir, 0o700)
+		if f, err := os.OpenFile(filepath.Join(dir, "crash.log"), os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o600); err == nil {
+			_ = debug.SetCrashOutput(f, debug.CrashOptions{})
+			_ = f.Close()
+			debug.SetTraceback("all")
+		}
 	})
 }
 
@@ -96,29 +113,30 @@ func javaBytes(env *C.JNIEnv, data []byte) C.jbyteArray {
 }
 
 //export Java_dev_margbug_myhongguo_bridge_NativeBridge_newRequest
-func Java_dev_margbug_myhongguo_bridge_NativeBridge_newRequest(env *C.JNIEnv, cls C.jclass) C.jlong {
+func Java_dev_margbug_myhongguo_bridge_NativeBridge_newRequest(env *C.JNIEnv, this C.jobject) C.jlong {
 	tuneRuntime()
 	return C.jlong(runtimeBridge.NewRequest())
 }
 
 //export Java_dev_margbug_myhongguo_bridge_NativeBridge_cancel
-func Java_dev_margbug_myhongguo_bridge_NativeBridge_cancel(env *C.JNIEnv, cls C.jclass, token C.jlong) {
+func Java_dev_margbug_myhongguo_bridge_NativeBridge_cancel(env *C.JNIEnv, this C.jobject, token C.jlong) {
 	if token > 0 {
 		runtimeBridge.Cancel(uint64(token))
 	}
 }
 
 //export Java_dev_margbug_myhongguo_bridge_NativeBridge_deleteRequest
-func Java_dev_margbug_myhongguo_bridge_NativeBridge_deleteRequest(env *C.JNIEnv, cls C.jclass, token C.jlong) {
+func Java_dev_margbug_myhongguo_bridge_NativeBridge_deleteRequest(env *C.JNIEnv, this C.jobject, token C.jlong) {
 	if token > 0 {
 		runtimeBridge.DeleteRequest(uint64(token))
 	}
 }
 
 //export Java_dev_margbug_myhongguo_bridge_NativeBridge_call
-func Java_dev_margbug_myhongguo_bridge_NativeBridge_call(env *C.JNIEnv, cls C.jclass, token C.jlong, directory C.jstring, input C.jbyteArray) C.jbyteArray {
+func Java_dev_margbug_myhongguo_bridge_NativeBridge_call(env *C.JNIEnv, this C.jobject, token C.jlong, directory C.jstring, input C.jbyteArray) C.jbyteArray {
 	tuneRuntime()
 	dir := goString(env, directory)
+	setupCrashOutput(dir)
 	reqBytes := goBytes(env, input)
 	reply := safeCall(uint64(token), dir, reqBytes)
 	return javaBytes(env, reply)
@@ -134,17 +152,17 @@ func safeCall(token uint64, dir string, reqBytes []byte) (reply []byte) {
 }
 
 //export Java_dev_margbug_myhongguo_bridge_NativeBridge_releaseMedia
-func Java_dev_margbug_myhongguo_bridge_NativeBridge_releaseMedia(env *C.JNIEnv, cls C.jclass, id C.jstring) {
+func Java_dev_margbug_myhongguo_bridge_NativeBridge_releaseMedia(env *C.JNIEnv, this C.jobject, id C.jstring) {
 	runtimeBridge.ReleaseMedia(goString(env, id))
 }
 
 //export Java_dev_margbug_myhongguo_bridge_NativeBridge_resetMedia
-func Java_dev_margbug_myhongguo_bridge_NativeBridge_resetMedia(env *C.JNIEnv, cls C.jclass) {
+func Java_dev_margbug_myhongguo_bridge_NativeBridge_resetMedia(env *C.JNIEnv, this C.jobject) {
 	runtimeBridge.ResetMedia()
 }
 
 //export Java_dev_margbug_myhongguo_bridge_NativeBridge_checkMediaAlive
-func Java_dev_margbug_myhongguo_bridge_NativeBridge_checkMediaAlive(env *C.JNIEnv, cls C.jclass) C.jboolean {
+func Java_dev_margbug_myhongguo_bridge_NativeBridge_checkMediaAlive(env *C.JNIEnv, this C.jobject) C.jboolean {
 	if runtimeBridge.CheckMediaAlive() {
 		return C.JNI_TRUE
 	}
@@ -152,7 +170,7 @@ func Java_dev_margbug_myhongguo_bridge_NativeBridge_checkMediaAlive(env *C.JNIEn
 }
 
 //export Java_dev_margbug_myhongguo_bridge_NativeBridge_mediaGeneration
-func Java_dev_margbug_myhongguo_bridge_NativeBridge_mediaGeneration(env *C.JNIEnv, cls C.jclass) C.jlong {
+func Java_dev_margbug_myhongguo_bridge_NativeBridge_mediaGeneration(env *C.JNIEnv, this C.jobject) C.jlong {
 	return C.jlong(runtimeBridge.MediaGeneration())
 }
 

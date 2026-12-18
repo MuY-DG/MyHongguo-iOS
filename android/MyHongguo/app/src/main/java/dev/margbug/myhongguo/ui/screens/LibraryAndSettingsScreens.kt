@@ -21,6 +21,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBars
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -58,6 +59,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import dev.margbug.myhongguo.bridge.HongguoApi
 import dev.margbug.myhongguo.data.AppSettings
+import dev.margbug.myhongguo.data.CrashReporter
 import dev.margbug.myhongguo.data.WatchLibrary
 import dev.margbug.myhongguo.model.BridgeRequest
 import dev.margbug.myhongguo.model.Series
@@ -72,6 +74,7 @@ import kotlinx.coroutines.launch
 fun LibraryScreen(
     library: WatchLibrary,
     settings: AppSettings,
+    listState: LazyListState = remember { LazyListState() },
     onPlaySeries: (Series) -> Unit,
     onOpenDetail: (Series) -> Unit,
     onOpenSearch: () -> Unit,
@@ -224,6 +227,7 @@ fun LibraryScreen(
 
         // List content
         LazyColumn(
+            state = listState,
             modifier = Modifier.weight(1f),
             contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp),
@@ -306,11 +310,14 @@ fun SettingsScreen(
     onBack: () -> Unit,
     onOpenLogin: () -> Unit,
 ) {
+    val context = LocalContext.current
     val scope = rememberCoroutineScope()
     var confirmLogout by remember { mutableStateOf(false) }
     var confirmReset by remember { mutableStateOf(false) }
     var accountMsg by remember { mutableStateOf<String?>(null) }
     var resetMsg by remember { mutableStateOf<String?>(null) }
+    var crashLog by remember { mutableStateOf(CrashReporter.readLatestCrash(context)) }
+    var crashCopied by remember { mutableStateOf(false) }
 
     val statusTop = WindowInsets.statusBars.asPaddingValues().calculateTopPadding()
 
@@ -414,6 +421,37 @@ fun SettingsScreen(
                         Text("重置匿名设备")
                     }
                     resetMsg?.let { Text(it, fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant) }
+                }
+            }
+
+            // Optional crash diagnostics card (only shown if a previous crash log was captured)
+            crashLog?.let { logText ->
+                item {
+                    SettingsCard(
+                        title = "诊断日志",
+                        footer = "检测到上次异常退出记录，可复制用于定位问题。",
+                    ) {
+                        Text(
+                            text = logText.lines().take(8).joinToString("\n"),
+                            fontSize = 11.sp,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                        Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                            OutlinedButton(onClick = {
+                                val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                                cm.setPrimaryClip(ClipData.newPlainText("MuYbaby Crash Log", logText))
+                                crashCopied = true
+                            }) {
+                                Text(if (crashCopied) "已复制" else "复制日志")
+                            }
+                            OutlinedButton(onClick = {
+                                CrashReporter.clear(context)
+                                crashLog = null
+                            }) {
+                                Text("清除")
+                            }
+                        }
+                    }
                 }
             }
         }

@@ -1,6 +1,9 @@
 package dev.margbug.myhongguo
 
+import androidx.compose.ui.unit.dp
 import dev.margbug.myhongguo.bridge.HongguoApi
+import dev.margbug.myhongguo.data.CachedFeedSelection
+import dev.margbug.myhongguo.data.LocalWatchEntry
 import dev.margbug.myhongguo.model.AccountStateDTO
 import dev.margbug.myhongguo.model.BridgeRequest
 import dev.margbug.myhongguo.model.CloudReservationsDTO
@@ -10,6 +13,11 @@ import dev.margbug.myhongguo.model.MediaLeaseDTO
 import dev.margbug.myhongguo.model.ResponseEnvelope
 import dev.margbug.myhongguo.model.Series
 import dev.margbug.myhongguo.ui.components.formatClock
+import dev.margbug.myhongguo.ui.player.StreamKind
+import dev.margbug.myhongguo.ui.player.computeRelativeScrubPosition
+import dev.margbug.myhongguo.ui.player.computeSurfaceSize
+import dev.margbug.myhongguo.ui.player.detectStreamKind
+import kotlinx.serialization.builtins.ListSerializer
 import kotlinx.serialization.encodeToString
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -102,5 +110,66 @@ class ModelsAndContractTest {
         assertEquals("第3集", ep.shortLabel)
         assertEquals("1:35", formatClock(ep.seconds))
         assertEquals("00:01:35", formatClock(ep.seconds, showHours = true))
+    }
+
+    @Test
+    fun relativeScrubbingAdvancesAndRewindsWithoutJumpingToTouchX() {
+        // Current playback is at 20s of a 100s episode on a 300px bar.
+        // Zero movement keeps current position (never jumps to touch X).
+        assertEquals(20.0, computeRelativeScrubPosition(20.0, 0f, 300f, 100.0), 0.001)
+        // Dragging right by 10% of bar width (+30px) advances by +10s.
+        assertEquals(30.0, computeRelativeScrubPosition(20.0, 30f, 300f, 100.0), 0.001)
+        // Dragging left by 15% (-45px) rewinds by -15s.
+        assertEquals(5.0, computeRelativeScrubPosition(20.0, -45f, 300f, 100.0), 0.001)
+        // Clamps cleanly at 0 and duration, and responds immediately when reversing.
+        val atZero = computeRelativeScrubPosition(5.0, -150f, 300f, 100.0)
+        assertEquals(0.0, atZero, 0.001)
+        assertEquals(10.0, computeRelativeScrubPosition(atZero, 30f, 300f, 100.0), 0.001)
+        assertEquals(100.0, computeRelativeScrubPosition(90.0, 120f, 300f, 100.0), 0.001)
+    }
+
+    @Test
+    fun detectsLoopbackStreamKindsAndSurfaceSizing() {
+        assertEquals(StreamKind.HLS, detectStreamKind("http://127.0.0.1:41234/s/abc/stream.m3u8"))
+        assertEquals(StreamKind.DASH, detectStreamKind("http://127.0.0.1:41234/s/abc/manifest.mpd?t=1"))
+        assertEquals(StreamKind.PROGRESSIVE, detectStreamKind("http://127.0.0.1:41234/s/abc/video.mp4"))
+
+        // 16:9 landscape video inside 400x800 portrait stage (FIT) -> width=400dp, height=225dp
+        val (fitW, fitH) = computeSurfaceSize(400.dp, 800.dp, 0.5f, 16f / 9f, zoomFill = false)
+        assertEquals(400f, fitW.value, 0.5f)
+        assertEquals(225f, fitH.value, 0.5f)
+
+        // 9:16 portrait video inside 400x800 portrait stage (ZOOM) -> fills height 800dp, width=450dp
+        val (zoomW, zoomH) = computeSurfaceSize(400.dp, 800.dp, 0.5f, 9f / 16f, zoomFill = true)
+        assertEquals(450f, zoomW.value, 0.5f)
+        assertEquals(800f, zoomH.value, 0.5f)
+    }
+
+    @Test
+    fun localWatchEntryAndFeedCacheSerializeWithExplicitSerializers() {
+        val series = Series(id = "s9", title = "缓存测试剧", episodeCount = 24, contentType = 1004)
+        val ep = Episode(id = "e1", index = 1, title = "第1集", duration = 60_000_000_000L)
+
+        val entries = listOf(
+            LocalWatchEntry(
+                series = series,
+                episodeID = ep.id,
+                episodeIndex = 1,
+                positions = mapOf(ep.id to 12.5),
+                favorite = true,
+                updatedAtMs = 123456L,
+            )
+        )
+        val encodedEntries = json.encodeToString(ListSerializer(LocalWatchEntry.serializer()), entries)
+        val decodedEntries = json.decodeFromString(ListSerializer(LocalWatchEntry.serializer()), encodedEntries)
+        assertEquals(1, decodedEntries.size)
+        assertEquals("s9", decodedEntries.first().series.id)
+        assertEquals(12.5, decodedEntries.first().positions["e1"] ?: 0.0, 0.001)
+
+        val cached = CachedFeedSelection(storedAtMs = 999L, series = series, episodes = listOf(ep))
+        val encodedCache = json.encodeToString(CachedFeedSelection.serializer(), cached)
+        val decodedCache = json.decodeFromString(CachedFeedSelection.serializer(), encodedCache)
+        assertEquals("s9", decodedCache.series.id)
+        assertEquals(1, decodedCache.episodes.size)
     }
 }

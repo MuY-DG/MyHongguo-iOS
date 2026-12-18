@@ -64,6 +64,7 @@ struct PlayerScreen: View {
     @GestureState private var dragging = false
     @State private var gesture: PlaybackGesture?
     @State private var dragPosition: Double?
+    @State private var barScrubLastX: CGFloat?
     @State private var feedBarScrubbing = false
     @State private var portraitBarScrubbing = false
     @State private var landscapeBarScrubbing = false
@@ -1098,15 +1099,18 @@ struct PlayerScreen: View {
                         guard abs(value.translation.width) >= 8,
                               abs(value.translation.width) >= abs(value.translation.height) else { return }
                         landscapeBarScrubbing = true
+                        fullscreenControlsTask?.cancel()
+                        _ = beginRelativeBarScrub(at: value.location.x)
                         UISelectionFeedbackGenerator().selectionChanged()
+                    } else {
+                        fullscreenControlsTask?.cancel()
+                        _ = advanceRelativeBarScrub(to: value.location.x, width: width)
                     }
-                    fullscreenControlsTask?.cancel()
-                    dragPosition = duration * max(0, min(1, value.location.x / width))
                 }
                 .onEnded { value in
                     if landscapeBarScrubbing {
                         if ready, duration > 0, width > 0 {
-                            let target = duration * max(0, min(1, value.location.x / width))
+                            let target = advanceRelativeBarScrub(to: value.location.x, width: width)
                             seek(to: target)
                         } else if let target = dragPosition {
                             seek(to: target)
@@ -1115,6 +1119,7 @@ struct PlayerScreen: View {
                     }
                     landscapeBarScrubbing = false
                     dragPosition = nil
+                    barScrubLastX = nil
                 })
             .onTapGesture {
                 // Swallow tap on progress track so tapping never seeks.
@@ -1567,14 +1572,16 @@ struct PlayerScreen: View {
                 DragGesture(minimumDistance: 8)
                     .onChanged { value in
                         guard !preview, ready, duration > 0, width > 0 else { return }
+                        let target: Double
                         if !feedBarScrubbing {
                             guard abs(value.translation.width) >= 8,
                                   abs(value.translation.width) >= abs(value.translation.height) else { return }
                             feedBarScrubbing = true
+                            target = beginRelativeBarScrub(at: value.location.x)
                             UISelectionFeedbackGenerator().selectionChanged()
+                        } else {
+                            target = advanceRelativeBarScrub(to: value.location.x, width: width)
                         }
-                        let target = duration * max(0, min(1, value.location.x / width))
-                        dragPosition = target
                         requestScrubThumbnail(at: target)
                     }
                     .onEnded { value in
@@ -1582,7 +1589,7 @@ struct PlayerScreen: View {
                         if feedBarScrubbing {
                             feedDraggedAt = Date()
                             if ready, duration > 0, width > 0 {
-                                let target = duration * max(0, min(1, value.location.x / width))
+                                let target = advanceRelativeBarScrub(to: value.location.x, width: width)
                                 seek(to: target)
                             } else if let target = dragPosition {
                                 seek(to: target)
@@ -1590,6 +1597,7 @@ struct PlayerScreen: View {
                         }
                         feedBarScrubbing = false
                         dragPosition = nil
+                        barScrubLastX = nil
                         clearScrubThumbnail()
                     }
             )
@@ -1633,22 +1641,25 @@ struct PlayerScreen: View {
                 DragGesture(minimumDistance: 8)
                     .onChanged { value in
                         guard !preview, ready, duration > 0, width > 0 else { return }
+                        let target: Double
                         if !portraitBarScrubbing {
                             guard abs(value.translation.width) >= 8,
                                   abs(value.translation.width) >= abs(value.translation.height) else { return }
                             portraitBarScrubbing = true
+                            if fullscreen { fullscreenControlsTask?.cancel() }
+                            target = beginRelativeBarScrub(at: value.location.x)
                             UISelectionFeedbackGenerator().selectionChanged()
+                        } else {
+                            if fullscreen { fullscreenControlsTask?.cancel() }
+                            target = advanceRelativeBarScrub(to: value.location.x, width: width)
                         }
-                        if fullscreen { fullscreenControlsTask?.cancel() }
-                        let target = duration * max(0, min(1, value.location.x / width))
-                        dragPosition = target
                         showFeedback(.seek(target))
                     }
                     .onEnded { value in
                         guard !preview else { return }
                         if portraitBarScrubbing {
                             if ready, duration > 0, width > 0 {
-                                let target = duration * max(0, min(1, value.location.x / width))
+                                let target = advanceRelativeBarScrub(to: value.location.x, width: width)
                                 seek(to: target)
                             } else if let target = dragPosition {
                                 seek(to: target)
@@ -1657,6 +1668,7 @@ struct PlayerScreen: View {
                         }
                         portraitBarScrubbing = false
                         dragPosition = nil
+                        barScrubLastX = nil
                         dismissFeedback()
                     }
             )
@@ -1673,6 +1685,23 @@ struct PlayerScreen: View {
             if direction == .increment { seek(to: position + 10) }
             else if direction == .decrement { seek(to: position - 10) }
         }
+    }
+
+    private func beginRelativeBarScrub(at locationX: CGFloat) -> Double {
+        barScrubLastX = locationX
+        let start = min(duration, max(0, position))
+        dragPosition = start
+        return start
+    }
+
+    private func advanceRelativeBarScrub(to locationX: CGFloat, width: CGFloat) -> Double {
+        let base = dragPosition ?? min(duration, max(0, position))
+        guard duration > 0, width > 0 else { return base }
+        let deltaX = barScrubLastX.map { locationX - $0 } ?? 0
+        barScrubLastX = locationX
+        let target = min(duration, max(0, base + Double(deltaX / width) * duration))
+        dragPosition = target
+        return target
     }
 
     private func requestScrubThumbnail(at seconds: Double) {
@@ -2523,6 +2552,7 @@ struct PlayerScreen: View {
         if case .episodes = gesture, fullscreen { scheduleFullscreenControlsHide() }
         gesture = nil
         dragPosition = nil
+        barScrubLastX = nil
         feedBarScrubbing = false
         portraitBarScrubbing = false
         landscapeBarScrubbing = false
@@ -2815,6 +2845,7 @@ struct PlayerScreen: View {
         feedBarScrubbing = false
         portraitBarScrubbing = false
         landscapeBarScrubbing = false
+        barScrubLastX = nil
         clearLandscapeAdjustment()
         dragPosition = nil
         clearScrubThumbnail()
@@ -3176,6 +3207,7 @@ struct PlayerScreen: View {
         feedBarScrubbing = false
         portraitBarScrubbing = false
         landscapeBarScrubbing = false
+        barScrubLastX = nil
         clearLandscapeAdjustment()
         clearScrubThumbnail()
         if let timeObserver { player.removeTimeObserver(timeObserver) }

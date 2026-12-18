@@ -238,8 +238,7 @@ fun RankingsScreen(
                     Column(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .clip(RoundedCornerShape(topStart = 22.dp, topEnd = 22.dp))
-                            .background(sheetBg)
+                            .background(sheetBg, RoundedCornerShape(topStart = 22.dp, topEnd = 22.dp))
                             .padding(start = 16.dp, end = 16.dp, top = 16.dp, bottom = 10.dp),
                         verticalArrangement = Arrangement.spacedBy(12.dp),
                     ) {
@@ -461,8 +460,7 @@ private fun RankRow(
                         .align(Alignment.TopStart)
                         .widthIn(min = 22.dp)
                         .heightIn(min = 20.dp)
-                        .clip(RoundedCornerShape(topStart = 9.dp, bottomEnd = 8.dp))
-                        .background(badgeBrush)
+                        .background(badgeBrush, RoundedCornerShape(topStart = 9.dp, bottomEnd = 8.dp))
                         .padding(horizontal = if (item.position >= 10) 5.dp else 7.dp, vertical = 2.dp),
                     contentAlignment = Alignment.Center,
                 ) {

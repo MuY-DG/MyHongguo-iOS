@@ -2190,11 +2190,11 @@ fun PlayerScreen(
                                     .fillMaxHeight(sheetHeightFrac)
                             }
                         )
-                        .clip(
+                        .background(
+                            sheetBg,
                             if (isLandscape) RoundedCornerShape(topStart = 24.dp, bottomStart = 24.dp)
-                            else RoundedCornerShape(topStart = 18.dp, topEnd = 18.dp)
+                            else RoundedCornerShape(topStart = 18.dp, topEnd = 18.dp),
                         )
-                        .background(sheetBg)
                         .clickable(
                             interactionSource = remember { MutableInteractionSource() },
                             indication = null,

@@ -7,7 +7,6 @@ import androidx.activity.ComponentActivity
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
-import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.test.assertHeightIsEqualTo
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
@@ -15,10 +14,7 @@ import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
-import androidx.compose.ui.test.onRoot
 import androidx.compose.ui.test.performClick
-import androidx.compose.ui.test.performSemanticsAction
-import androidx.compose.ui.test.printToString
 import androidx.compose.ui.unit.dp
 import dev.margbug.myhongguo.bridge.HongguoApi
 import dev.margbug.myhongguo.data.AppSettings
@@ -40,10 +36,8 @@ import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
-import org.robolectric.Shadows
 import org.robolectric.annotation.Config
 import java.util.concurrent.CopyOnWriteArrayList
-import java.util.concurrent.TimeUnit
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [34], qualifiers = "w390dp-h844dp-port-xhdpi")
@@ -273,51 +267,8 @@ class PlayerAndCachingUiTest {
         // Switching to 收藏 (empty) shows the iOS empty-state CTA button.
         composeRule.onNodeWithText("收藏").performClick()
         composeRule.waitForIdle()
-        try {
-            composeRule.onNodeWithText("暂无收藏剧集").assertIsDisplayed()
-            composeRule.onNodeWithText("找短剧").assertIsDisplayed()
-        } catch (err: AssertionError) {
-            // Probe 1: Does advancing ShadowLooper + mainClock let a delayed click fire?
-            Shadows.shadowOf(android.os.Looper.getMainLooper()).idleFor(300, TimeUnit.MILLISECONDS)
-            composeRule.mainClock.advanceTimeBy(300)
-            composeRule.waitForIdle()
-            val afterIdle300 = runCatching {
-                composeRule.onNodeWithText("暂无收藏剧集").assertIsDisplayed()
-                true
-            }.getOrDefault(false)
-
-            // Probe 2: Does performClick work on a button OUTSIDE LazyColumn (dark mode toggle)?
-            val beforeDark = settings.appearance
-            composeRule.onNodeWithContentDescription("切换到深色模式").performClick()
-            composeRule.waitForIdle()
-            val afterDark = settings.appearance
-
-            // Probe 3: Does performClick work on a button INSIDE LazyColumn item 0 (立即登录)?
-            composeRule.onNodeWithText("立即登录").performClick()
-            composeRule.waitForIdle()
-            val loginOpened = runCatching {
-                composeRule.onNodeWithText("发现更多精彩短剧").assertIsDisplayed()
-                true
-            }.getOrDefault(false)
-
-            // Probe 4: Inspect Android View hierarchy from decorView
-            val views = buildString {
-                fun dump(v: View, indent: String) {
-                    append("$indent${v.javaClass.simpleName} [${v.left},${v.top},${v.right},${v.bottom}] vis=${v.visibility}\n")
-                    if (v is ViewGroup) {
-                        for (i in 0 until v.childCount) dump(v.getChildAt(i), "$indent  ")
-                    }
-                }
-                composeRule.runOnIdle { dump(composeRule.activity.window.decorView, "") }
-            }
-
-            throw AssertionError(
-                "${err.message}\n" +
-                    "PROBES: afterIdle300=$afterIdle300, darkToggle=$beforeDark->$afterDark, loginOpened=$loginOpened\n" +
-                    "VIEWS:\n$views",
-                err,
-            )
-        }
+        composeRule.onNodeWithText("暂无收藏剧集").assertIsDisplayed()
+        composeRule.onNodeWithText("找短剧").assertIsDisplayed()
 
         // Switch back to 剧场 -> must reuse cached items with ZERO extra discover calls!
         composeRule.onNodeWithText("剧场").performClick()

@@ -406,8 +406,7 @@ fun LibraryScreen(
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .clip(RoundedCornerShape(topStart = 22.dp, topEnd = 22.dp))
-                        .background(sheetBg)
+                        .background(sheetBg, RoundedCornerShape(topStart = 22.dp, topEnd = 22.dp))
                         .padding(start = 16.dp, end = 16.dp, top = 16.dp, bottom = 14.dp),
                     verticalArrangement = Arrangement.spacedBy(12.dp),
                 ) {

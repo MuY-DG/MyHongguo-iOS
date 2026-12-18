@@ -240,8 +240,10 @@ fun DetailScreen(
                     Column(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .clip(RoundedCornerShape(22.dp))
-                            .background(MaterialTheme.colorScheme.onSurface.copy(alpha = if (dark) 0.065f else 0.048f))
+                            .background(
+                                MaterialTheme.colorScheme.onSurface.copy(alpha = if (dark) 0.065f else 0.048f),
+                                RoundedCornerShape(22.dp),
+                            )
                             .padding(14.dp),
                         verticalArrangement = Arrangement.spacedBy(14.dp),
                     ) {
@@ -701,8 +703,10 @@ fun SeriesCommentsOverlay(
             modifier = Modifier
                 .fillMaxWidth()
                 .fillMaxHeight(0.76f)
-                .clip(RoundedCornerShape(topStart = 20.dp, topEnd = 20.dp))
-                .background(if (dark) MuYbabyColors.DarkPage else Color.White)
+                .background(
+                    if (dark) MuYbabyColors.DarkPage else Color.White,
+                    RoundedCornerShape(topStart = 20.dp, topEnd = 20.dp),
+                )
                 .clickable(enabled = false) {}
                 .padding(bottom = navBottom),
         ) {

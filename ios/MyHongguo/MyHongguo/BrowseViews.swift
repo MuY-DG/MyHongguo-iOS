@@ -1403,7 +1403,7 @@ struct RankingsView: View {
                 Text("《")
                     .font(.system(size: 26, weight: .bold))
                     .foregroundStyle(.primary.opacity(0.65))
-                Text("红果\(boardName)")
+                Text("MuYbaby \(boardName)")
                     .font(.system(size: 26, weight: .heavy))
                     .foregroundStyle(.primary)
                 Text("》")
@@ -2112,7 +2112,7 @@ struct LibraryView: View {
 
                     VStack(alignment: .leading, spacing: 5) {
                         Button { showingAccount = true } label: {
-                            Text(library.account?.displayName ?? "红果账号")
+                            Text(library.account?.displayName ?? "MuYbaby 账号")
                                 .font(.system(size: 22, weight: .bold))
                                 .lineLimit(1)
                         }
@@ -2127,7 +2127,7 @@ struct LibraryView: View {
                                 }
                             } label: {
                                 HStack(spacing: 4) {
-                                    Text("红果号：\(number)")
+                                    Text("MuYbaby 号：\(number)")
                                     Image(systemName: copiedID ? "checkmark" : "doc.on.doc")
                                         .font(.system(size: 11))
                                     if copiedID { Text("已复制") }
@@ -2175,10 +2175,10 @@ struct LibraryView: View {
             } else {
                 HStack(alignment: .center, spacing: 12) {
                     VStack(alignment: .leading, spacing: 5) {
-                        Text("免费短剧 尽在红果")
+                        Text("免费短剧 尽在 MuYbaby")
                             .font(.system(size: 22, weight: .bold))
                             .foregroundStyle(.primary)
-                        Text("欢迎来到红果短剧")
+                        Text("欢迎来到 MuYbaby")
                             .font(.system(size: 14))
                             .foregroundStyle(.secondary)
                     }
@@ -2765,7 +2765,7 @@ struct SettingsView: View {
                                 .foregroundStyle(HongguoStyle.coral)
                         }
                         VStack(alignment: .leading, spacing: 3) {
-                            Text(library.account?.displayName ?? "红果账号").font(.subheadline.weight(.semibold))
+                            Text(library.account?.displayName ?? "MuYbaby 账号").font(.subheadline.weight(.semibold))
                             Text(library.cloudSummary).font(.caption).foregroundStyle(.secondary)
                         }
                     }
@@ -2779,19 +2779,19 @@ struct SettingsView: View {
                         }
                     }
                     .disabled(library.cloudSyncing)
-                    Button("退出红果账号", role: .destructive) { confirmLogout = true }
+                    Button("退出 MuYbaby 账号", role: .destructive) { confirmLogout = true }
                 } else {
                     Button {
                         showingLogin = true
                     } label: {
-                        Label("登录红果账号", systemImage: "person.crop.circle.badge.plus")
+                        Label("登录 MuYbaby 账号", systemImage: "person.crop.circle.badge.plus")
                     }
                 }
                 if let msg = accountMessage ?? library.cloudError {
                     Text(msg).font(.footnote).foregroundStyle(.secondary)
                 }
             } header: {
-                Text("红果账号")
+                Text("MuYbaby 账号")
             } footer: {
                 Text("支持手机号短信网页登录与扫码登录，同步云端追剧、观看进度与预约。")
             }
@@ -2818,7 +2818,7 @@ struct SettingsView: View {
             } footer: {
                 Text("多季短剧播完本季最后一集时，自动连播下一季第 1 集（刷剧时不切换）。")
             }
-            Section("红果短剧") {
+            Section("MuYbaby") {
                 Button("重置匿名设备", role: .destructive) { resetting = true }
                 if let resetResult { Text(resetResult).font(.footnote).foregroundStyle(.secondary) }
             }
@@ -2827,13 +2827,13 @@ struct SettingsView: View {
         .fullScreenCover(isPresented: $showingLogin) {
             HongguoLoginSheet().environmentObject(library)
         }
-        .confirmationDialog("退出红果账号", isPresented: $confirmLogout, titleVisibility: .visible) {
+        .confirmationDialog("退出 MuYbaby 账号", isPresented: $confirmLogout, titleVisibility: .visible) {
             Button("退出登录", role: .destructive) {
                 Task {
                     if let err = await library.logout() {
                         accountMessage = "退出失败：\(err)"
                     } else {
-                        accountMessage = "已退出红果账号"
+                        accountMessage = "已退出 MuYbaby 账号"
                     }
                 }
             }

@@ -1,5 +1,6 @@
 import AVFoundation
 import AVKit
+import MediaPlayer
 import SwiftUI
 import UIKit
 
@@ -64,6 +65,8 @@ struct PlayerScreen: View {
     @State private var gesture: PlaybackGesture?
     @State private var dragPosition: Double?
     @State private var feedBarScrubbing = false
+    @State private var portraitBarScrubbing = false
+    @State private var landscapeBarScrubbing = false
     @State private var scrubThumbnail: CGImage?
     @State private var scrubPreviewTask: Task<Void, Never>?
     @State private var lastScrubBucket = -1
@@ -106,6 +109,10 @@ struct PlayerScreen: View {
     @GestureState private var drawerDrag: CGFloat = 0
     @State private var controlsLocked = false
     @State private var landscapeAdjustment: LandscapeAdjustment?
+    @State private var landscapeAdjustmentTask: Task<Void, Never>?
+    @State private var adjustmentDragging = false
+    @State private var landscapeBrightness: Double = 0.5
+    @StateObject private var systemVolume = SystemVolumeController()
     private enum LandscapeAdjustment: Equatable { case brightness, volume }
     @State private var showingDetails = false
     @State private var pendingRelated: Series?
@@ -277,7 +284,7 @@ struct PlayerScreen: View {
             return displayedItem == nil ? 1 : 2
         }
         let showsCenter = ready && !loading &&
-            (fullscreenLandscape ? (!wantsPlayback || landscapePlaybackFlash) : portraitPause) &&
+            (fullscreenLandscape ? (!wantsPlayback || landscapePlaybackFlash || fullscreenControlsVisible) : portraitPause) &&
             gesture == nil && feedback == nil && speedHold == nil && panel == nil
         if ready && wantsPlayback && !streaming && !showsCenter {
             return 2
@@ -680,7 +687,7 @@ struct PlayerScreen: View {
     private func playbackCanvas(size: CGSize, insets: EdgeInsets) -> some View {
         let landscape = size.width > size.height
         let showsCenterPlayback = ready && failure == nil && !loading &&
-            (landscape ? (!wantsPlayback || landscapePlaybackFlash) : portraitPause) && gesture == nil && feedback == nil &&
+            (landscape ? (!wantsPlayback || landscapePlaybackFlash || fullscreenControlsVisible) : portraitPause) && gesture == nil && feedback == nil &&
             speedHold == nil && pagingTo == nil && pageOffset == 0 && panel == nil
         let waitingFrameAspect = !ready ? firstFrame(for: episode).map { CGFloat($0.width) / CGFloat($0.height) } : nil
         let rect = videoRect(in: size, insets: insets, landscape: landscape, aspect: waitingFrameAspect)
@@ -772,6 +779,14 @@ struct PlayerScreen: View {
             }
 
             if activeDrawer == nil { speedOverlay(size: size, insets: insets) }
+
+            if isActive && fullscreenLandscape {
+                HiddenSystemVolumeHost(controller: systemVolume)
+                    .frame(width: 1, height: 1)
+                    .opacity(0.01)
+                    .allowsHitTesting(false)
+                    .accessibilityHidden(true)
+            }
 
             if let activeDrawer {
                 drawerLayer(activeDrawer, size: size, insets: insets, landscape: landscape)
@@ -935,37 +950,42 @@ struct PlayerScreen: View {
                 .padding(.top, max(2, insets.top))
                 .transition(.opacity)
             }
-            if visible || controlsLocked {
+            if visible || controlsLocked || landscapeAdjustment != nil {
                 HStack(alignment: .center, spacing: 10) {
-                    if visible { landscapeLevelButton(.brightness) }
+                    if !controlsLocked && landscapeAdjustment == .brightness {
+                        landscapeVerticalCapsule(.brightness)
+                            .transition(.opacity.combined(with: .scale(scale: 0.94)))
+                    } else if visible {
+                        landscapeLevelButton(.brightness)
+                    }
                     Spacer()
-                    VStack(spacing: 6) {
-                        Button {
-                            controlsLocked.toggle()
-                            landscapeAdjustment = nil
-                            if controlsLocked { setFullscreenControlsVisible(false) }
-                            else { setFullscreenControlsVisible(true) }
-                        } label: {
-                            Image(systemName: controlsLocked ? "lock" : "lock.open")
-                                .frame(width: 36, height: 36)
-                                .background(.black.opacity(0.32), in: RoundedRectangle(cornerRadius: 9))
-                                .frame(width: 44, height: 44)
-                                .contentShape(Rectangle())
+                    if !controlsLocked && landscapeAdjustment == .volume {
+                        landscapeVerticalCapsule(.volume)
+                            .transition(.opacity.combined(with: .scale(scale: 0.94)))
+                    } else if visible || controlsLocked {
+                        VStack(spacing: 8) {
+                            Button {
+                                controlsLocked.toggle()
+                                clearLandscapeAdjustment()
+                                if controlsLocked { setFullscreenControlsVisible(false) }
+                                else { setFullscreenControlsVisible(true) }
+                            } label: {
+                                Image(systemName: controlsLocked ? "lock" : "lock.open")
+                                    .font(.system(size: 16, weight: .medium))
+                                    .frame(width: 38, height: 38)
+                                    .background(.black.opacity(0.38), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                                    .frame(width: 44, height: 44)
+                                    .contentShape(Rectangle())
+                            }
+                            .accessibilityLabel(controlsLocked ? "解锁屏幕" : "锁定屏幕")
+                            if visible { landscapeLevelButton(.volume) }
                         }
-                        .accessibilityLabel(controlsLocked ? "解锁屏幕" : "锁定屏幕")
-                        if visible { landscapeLevelButton(.volume) }
                     }
                 }
                 .buttonStyle(.plain)
                 .padding(.leading, left)
                 .padding(.trailing, right)
-            }
-            if visible, let adjustment = landscapeAdjustment {
-                landscapeLevelSlider(adjustment)
-                    .frame(width: 172)
-                    .padding(12)
-                    .background(.black.opacity(0.68), in: RoundedRectangle(cornerRadius: 12))
-                    .transition(.opacity)
+                .animation(reduceMotion ? nil : .easeInOut(duration: 0.18), value: landscapeAdjustment)
             }
         }
         .font(.system(size: 14, weight: .medium))
@@ -1061,27 +1081,46 @@ struct PlayerScreen: View {
         GeometryReader { geometry in
             let width = geometry.size.width
             let fraction = duration > 0 ? max(0, min(1, (dragPosition ?? position) / duration)) : 0
+            let trackHeight: CGFloat = landscapeBarScrubbing ? 4 : 2
+            let thumbSize: CGFloat = landscapeBarScrubbing ? 11 : 5
             ZStack(alignment: .leading) {
-                Capsule().fill(.white.opacity(0.32)).frame(height: 2)
-                Capsule().fill(.white.opacity(0.86)).frame(width: width * fraction, height: 2)
-                Circle().fill(.white).frame(width: 5, height: 5)
-                    .offset(x: max(0, min(width - 5, width * fraction - 2.5)))
+                Capsule().fill(.white.opacity(0.32)).frame(height: trackHeight)
+                Capsule().fill(.white.opacity(0.88)).frame(width: width * fraction, height: trackHeight)
+                Circle().fill(.white).frame(width: thumbSize, height: thumbSize)
+                    .offset(x: max(0, min(width - thumbSize, width * fraction - thumbSize / 2)))
             }
             .frame(height: geometry.size.height)
             .contentShape(Rectangle())
-            .highPriorityGesture(DragGesture(minimumDistance: 0)
+            .highPriorityGesture(DragGesture(minimumDistance: 8)
                 .onChanged { value in
                     guard ready, duration > 0, width > 0 else { return }
+                    if !landscapeBarScrubbing {
+                        guard abs(value.translation.width) >= 8,
+                              abs(value.translation.width) >= abs(value.translation.height) else { return }
+                        landscapeBarScrubbing = true
+                        UISelectionFeedbackGenerator().selectionChanged()
+                    }
                     fullscreenControlsTask?.cancel()
                     dragPosition = duration * max(0, min(1, value.location.x / width))
                 }
-                .onEnded { _ in
-                    if let target = dragPosition { seek(to: target) }
+                .onEnded { value in
+                    if landscapeBarScrubbing {
+                        if ready, duration > 0, width > 0 {
+                            let target = duration * max(0, min(1, value.location.x / width))
+                            seek(to: target)
+                        } else if let target = dragPosition {
+                            seek(to: target)
+                        }
+                        scheduleFullscreenControlsHide()
+                    }
+                    landscapeBarScrubbing = false
                     dragPosition = nil
-                    scheduleFullscreenControlsHide()
                 })
+            .onTapGesture {
+                // Swallow tap on progress track so tapping never seeks.
+            }
         }
-        .frame(height: 24)
+        .frame(height: 28)
         .onGeometryChange(for: CGRect.self) { $0.frame(in: .named("player")) } action: {
             landscapeProgressFrame = $0
         }
@@ -1114,31 +1153,91 @@ struct PlayerScreen: View {
 
     private func landscapeLevelButton(_ kind: LandscapeAdjustment) -> some View {
         Button {
-            landscapeAdjustment = landscapeAdjustment == kind ? nil : kind
-            if landscapeAdjustment == nil { scheduleFullscreenControlsHide() }
-            else { fullscreenControlsTask?.cancel() }
+            toggleLandscapeAdjustment(kind)
         } label: {
             Image(systemName: kind == .brightness ? "sun.max" : "speaker.wave.2")
-                .frame(width: 36, height: 36)
-                .background(.black.opacity(0.32), in: RoundedRectangle(cornerRadius: 9))
+                .font(.system(size: 16, weight: .medium))
+                .frame(width: 38, height: 38)
+                .background(.black.opacity(0.38), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
                 .frame(width: 44, height: 44)
                 .contentShape(Rectangle())
         }
         .accessibilityLabel(kind == .brightness ? "亮度" : "音量")
     }
 
-    private func landscapeLevelSlider(_ kind: LandscapeAdjustment) -> some View {
-        VStack(alignment: .leading, spacing: 4) {
-            Text(kind == .brightness ? "亮度" : "音量")
-            Slider(value: Binding(get: {
-                kind == .brightness ? Double(UIScreen.mainForPlayback?.brightness ?? 0.5) : Double(player.volume)
-            }, set: { value in
-                if kind == .brightness { UIScreen.mainForPlayback?.brightness = value }
-                else { player.volume = Float(value) }
-            }), in: 0...1)
-            .tint(.white)
-            .accessibilityLabel(kind == .brightness ? "亮度" : "音量")
+    private func toggleLandscapeAdjustment(_ kind: LandscapeAdjustment) {
+        if landscapeAdjustment == kind {
+            clearLandscapeAdjustment()
+            scheduleFullscreenControlsHide()
+            return
         }
+        if kind == .brightness {
+            landscapeBrightness = Double(UIScreen.mainForPlayback?.brightness ?? CGFloat(landscapeBrightness))
+        } else {
+            systemVolume.refresh()
+        }
+        fullscreenControlsTask?.cancel()
+        landscapeAdjustment = kind
+        scheduleLandscapeAdjustmentHide(delay: .milliseconds(2600))
+    }
+
+    private func clearLandscapeAdjustment() {
+        landscapeAdjustmentTask?.cancel()
+        landscapeAdjustmentTask = nil
+        adjustmentDragging = false
+        landscapeAdjustment = nil
+    }
+
+    private func scheduleLandscapeAdjustmentHide(delay: Duration = .milliseconds(1400)) {
+        landscapeAdjustmentTask?.cancel()
+        landscapeAdjustmentTask = Task { @MainActor in
+            do { try await Task.sleep(for: delay) } catch { return }
+            guard !Task.isCancelled, !adjustmentDragging else { return }
+            if case .brightness = gesture { return }
+            if case .volume = gesture { return }
+            withAnimation(reduceMotion ? nil : .easeOut(duration: 0.22)) {
+                landscapeAdjustment = nil
+            }
+            if fullscreenControlsVisible {
+                scheduleFullscreenControlsHide()
+            }
+        }
+    }
+
+    private func landscapeVerticalCapsule(_ kind: LandscapeAdjustment) -> some View {
+        let value = kind == .brightness ? landscapeBrightness : Double(systemVolume.volume)
+        let iconName: String = {
+            if kind == .brightness {
+                return value < 0.25 ? "sun.min.fill" : "sun.max.fill"
+            }
+            if value <= 0.001 { return "speaker.slash.fill" }
+            if value < 0.35 { return "speaker.wave.1.fill" }
+            if value < 0.70 { return "speaker.wave.2.fill" }
+            return "speaker.wave.3.fill"
+        }()
+        return LandscapeVerticalCapsuleSlider(
+            value: value,
+            iconName: iconName,
+            label: kind == .brightness ? "亮度" : "音量",
+            onBegin: {
+                adjustmentDragging = true
+                landscapeAdjustmentTask?.cancel()
+                fullscreenControlsTask?.cancel()
+            },
+            onChange: { updated in
+                if kind == .brightness {
+                    landscapeBrightness = updated
+                    UIScreen.mainForPlayback?.brightness = CGFloat(updated)
+                } else {
+                    player.volume = 1
+                    systemVolume.setVolume(Float(updated))
+                }
+            },
+            onEnd: {
+                adjustmentDragging = false
+                scheduleLandscapeAdjustmentHide(delay: .milliseconds(1400))
+            }
+        )
     }
 
     private func portraitFullscreenHeader(insets: EdgeInsets) -> some View {
@@ -1167,6 +1266,10 @@ struct PlayerScreen: View {
             Spacer(minLength: 0)
             VStack(spacing: 9) {
                 episodeActions(labels)
+                portraitProgressBar(labels, preview: false)
+                    .onGeometryChange(for: CGRect.self) { $0.frame(in: .named("player")) } action: {
+                        portraitProgressFrame = $0
+                    }
                 fullscreenPlaybackRow(labels, landscape: false)
             }
             .padding(.bottom, insets.bottom + 4)
@@ -1394,7 +1497,7 @@ struct PlayerScreen: View {
                         if !clean { episodeActions(labels) }
                         if !clean { playbackRail(labels) }
                     }
-                    progressLine(labels)
+                    portraitProgressBar(labels, preview: preview)
                         .onGeometryChange(for: CGRect.self) { $0.frame(in: .named("player")) } action: {
                             if !preview { portraitProgressFrame = $0 }
                         }
@@ -1461,10 +1564,12 @@ struct PlayerScreen: View {
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
             .contentShape(Rectangle())
             .highPriorityGesture(
-                DragGesture(minimumDistance: 0)
+                DragGesture(minimumDistance: 8)
                     .onChanged { value in
                         guard !preview, ready, duration > 0, width > 0 else { return }
                         if !feedBarScrubbing {
+                            guard abs(value.translation.width) >= 8,
+                                  abs(value.translation.width) >= abs(value.translation.height) else { return }
                             feedBarScrubbing = true
                             UISelectionFeedbackGenerator().selectionChanged()
                         }
@@ -1474,21 +1579,93 @@ struct PlayerScreen: View {
                     }
                     .onEnded { value in
                         guard !preview else { return }
-                        feedDraggedAt = Date()
-                        if ready, duration > 0, width > 0 {
-                            let target = duration * max(0, min(1, value.location.x / width))
-                            seek(to: target)
-                        } else if let target = dragPosition {
-                            seek(to: target)
+                        if feedBarScrubbing {
+                            feedDraggedAt = Date()
+                            if ready, duration > 0, width > 0 {
+                                let target = duration * max(0, min(1, value.location.x / width))
+                                seek(to: target)
+                            } else if let target = dragPosition {
+                                seek(to: target)
+                            }
                         }
                         feedBarScrubbing = false
                         dragPosition = nil
                         clearScrubThumbnail()
                     }
             )
+            .onTapGesture {
+                // Swallow tap on progress track so tapping never seeks or pauses.
+            }
             .animation(reduceMotion ? nil : .spring(duration: 0.18), value: scrubbing)
         }
         .frame(height: 34)
+        .accessibilityElement()
+        .accessibilityLabel("播放进度")
+        .accessibilityValue("\(clock(elapsed)) / \(clock(total))")
+        .accessibilityAdjustableAction { direction in
+            if direction == .increment { seek(to: position + 10) }
+            else if direction == .decrement { seek(to: position - 10) }
+        }
+    }
+
+    private func portraitProgressBar(_ labels: PageLabels, preview: Bool) -> some View {
+        let elapsed = labels.elapsed
+        let total = labels.duration
+        let scrubbing = portraitBarScrubbing && !preview
+        return GeometryReader { geometry in
+            let width = geometry.size.width
+            let fraction = total > 0 ? max(0, min(1, elapsed / total)) : 0
+            let trackHeight: CGFloat = scrubbing ? 6 : 3
+            let thumbSize: CGFloat = scrubbing ? 12 : 5
+            ZStack(alignment: .leading) {
+                Capsule().fill(.white.opacity(0.24)).frame(height: trackHeight)
+                Capsule().fill(scrubbing ? .white.opacity(0.85) : mint)
+                    .frame(width: max(0, width * fraction), height: trackHeight)
+                if scrubbing || fraction > 0 {
+                    Circle().fill(.white).frame(width: thumbSize, height: thumbSize)
+                        .shadow(color: .black.opacity(scrubbing ? 0.35 : 0), radius: 2)
+                        .offset(x: max(0, min(width - thumbSize, width * fraction - thumbSize / 2)))
+                }
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
+            .contentShape(Rectangle())
+            .highPriorityGesture(
+                DragGesture(minimumDistance: 8)
+                    .onChanged { value in
+                        guard !preview, ready, duration > 0, width > 0 else { return }
+                        if !portraitBarScrubbing {
+                            guard abs(value.translation.width) >= 8,
+                                  abs(value.translation.width) >= abs(value.translation.height) else { return }
+                            portraitBarScrubbing = true
+                            UISelectionFeedbackGenerator().selectionChanged()
+                        }
+                        if fullscreen { fullscreenControlsTask?.cancel() }
+                        let target = duration * max(0, min(1, value.location.x / width))
+                        dragPosition = target
+                        showFeedback(.seek(target))
+                    }
+                    .onEnded { value in
+                        guard !preview else { return }
+                        if portraitBarScrubbing {
+                            if ready, duration > 0, width > 0 {
+                                let target = duration * max(0, min(1, value.location.x / width))
+                                seek(to: target)
+                            } else if let target = dragPosition {
+                                seek(to: target)
+                            }
+                            if fullscreen { scheduleFullscreenControlsHide() }
+                        }
+                        portraitBarScrubbing = false
+                        dragPosition = nil
+                        dismissFeedback()
+                    }
+            )
+            .onTapGesture {
+                // Swallow tap on progress track so tapping never seeks or pauses.
+            }
+            .animation(reduceMotion ? nil : .spring(duration: 0.16), value: scrubbing)
+        }
+        .frame(height: 26)
         .accessibilityElement()
         .accessibilityLabel("播放进度")
         .accessibilityValue("\(clock(elapsed)) / \(clock(total))")
@@ -1890,9 +2067,10 @@ struct PlayerScreen: View {
             let leftEdge = landscape ? max(side, videoRect.minX + 45) : side
             let rightEdge = landscape ? max(side, size.width - videoRect.maxX + 45) : side
             return ready && wantsPlayback && foreground && !controlsLocked && panel == nil &&
-                gesture == nil && !feedBarScrubbing && dragPosition == nil &&
+                gesture == nil && !feedBarScrubbing && !portraitBarScrubbing && !landscapeBarScrubbing &&
+                !adjustmentDragging && dragPosition == nil &&
                 pagingTo == nil && feedTurnID == nil && pageOffset == 0 &&
-                !(isFeed && !fullscreen && portraitProgressFrame.insetBy(dx: -16, dy: -20).contains(point)) &&
+                !(!landscape && portraitProgressFrame.insetBy(dx: -16, dy: -20).contains(point)) &&
                 (point.x < max(leftEdge, insets.leading + 24) ||
                  point.x > size.width - max(rightEdge, insets.trailing + 24))
         } onPress: { state, point in
@@ -1909,7 +2087,7 @@ struct PlayerScreen: View {
                         .onEnded { tap in
                             guard gesture == nil, speedHold == nil, panel == nil, !controlsLocked else { return }
                             if landscapeAdjustment != nil {
-                                landscapeAdjustment = nil
+                                clearLandscapeAdjustment()
                                 scheduleFullscreenControlsHide()
                                 return
                             }
@@ -2127,35 +2305,58 @@ struct PlayerScreen: View {
 
     private func updateDrag(_ drag: DragGesture.Value, size: CGSize, insets: EdgeInsets) {
         guard pagingTo == nil, feedTurnID == nil, foreground, speedHold == nil, panel == nil,
-              !controlsLocked, landscapeAdjustment == nil, !showingDetails else { return }
+              !controlsLocked, !adjustmentDragging, !showingDetails else { return }
+        if gesture == nil && landscapeAdjustment != nil { return }
         let x = drag.translation.width
         let y = drag.translation.height
-        if size.width > size.height, fullscreenControlsVisible,
-           landscapeProgressFrame.contains(drag.startLocation) { return }
-        if isFeed && !fullscreen && (feedBarScrubbing || portraitProgressFrame.insetBy(dx: -12, dy: -16).contains(drag.startLocation)) {
+        let landscape = size.width > size.height
+        if landscape, fullscreenControlsVisible,
+           (landscapeBarScrubbing || landscapeProgressFrame.contains(drag.startLocation)) { return }
+        if !landscape && (feedBarScrubbing || portraitBarScrubbing || portraitProgressFrame.insetBy(dx: -12, dy: -16).contains(drag.startLocation)) {
             return
         }
         if gesture == nil {
             if abs(x) > abs(y) {
-                if !isFeed, !fullscreen, size.width < size.height,
-                   !portraitProgressFrame.insetBy(dx: -16, dy: -24).contains(drag.startLocation) {
-                    gesture = .back
+                if !landscape {
+                    if !isFeed, !fullscreen,
+                       !portraitProgressFrame.insetBy(dx: -16, dy: -24).contains(drag.startLocation) {
+                        gesture = .back
+                    }
                     return
                 }
                 guard ready, duration > 0 else { return }
                 gesture = .seek(position)
                 if fullscreen { setFullscreenControlsVisible(false) }
             } else {
-                let edge = min(68, max(44, size.width * 0.13))
-                if isFeed && !fullscreen {
-                    gesture = .episodes
-                } else if drag.startLocation.x < max(edge, insets.leading + 24),
-                   let screen = UIScreen.mainForPlayback {
-                    gesture = .brightness(screen.brightness)
-                } else if drag.startLocation.x > size.width - max(edge, insets.trailing + 24) {
-                    gesture = .volume(player.volume)
+                if landscape {
+                    let sideZone = size.width * 0.30
+                    if drag.startLocation.x < sideZone {
+                        let current = UIScreen.mainForPlayback?.brightness ?? CGFloat(landscapeBrightness)
+                        landscapeBrightness = Double(current)
+                        landscapeAdjustmentTask?.cancel()
+                        landscapeAdjustment = .brightness
+                        gesture = .brightness(current)
+                    } else if drag.startLocation.x > size.width - sideZone {
+                        systemVolume.refresh()
+                        landscapeAdjustmentTask?.cancel()
+                        landscapeAdjustment = .volume
+                        gesture = .volume(systemVolume.volume)
+                    } else {
+                        gesture = .episodes
+                    }
                 } else {
-                    gesture = .episodes
+                    let edge = min(68, max(44, size.width * 0.13))
+                    if isFeed && !fullscreen {
+                        gesture = .episodes
+                    } else if drag.startLocation.x < max(edge, insets.leading + 24),
+                       let screen = UIScreen.mainForPlayback {
+                        gesture = .brightness(screen.brightness)
+                    } else if drag.startLocation.x > size.width - max(edge, insets.trailing + 24) {
+                        systemVolume.refresh()
+                        gesture = .volume(systemVolume.volume)
+                    } else {
+                        gesture = .episodes
+                    }
                 }
             }
         }
@@ -2179,19 +2380,21 @@ struct PlayerScreen: View {
         case .seek(let start):
             let seconds = min(duration, max(0, start + x / size.width * min(duration, 120)))
             dragPosition = seconds
-            if isFeed && !fullscreen {
-                requestScrubThumbnail(at: seconds)
-            } else {
-                showFeedback(.seek(seconds))
-            }
+            showFeedback(.seek(seconds))
         case .brightness(let start):
             let level = min(1, max(0, start - y / (size.height * 0.55)))
+            landscapeBrightness = Double(level)
             UIScreen.mainForPlayback?.brightness = level
-            showFeedback(.level("sun.max.fill", Float(level)))
+            if !landscape {
+                showFeedback(.level("sun.max.fill", Float(level)))
+            }
         case .volume(let start):
             let level = min(1, max(0, start - Float(y / (size.height * 0.55))))
-            player.volume = level
-            showFeedback(.level("speaker.wave.2.fill", level))
+            player.volume = 1
+            systemVolume.setVolume(level)
+            if !landscape {
+                showFeedback(.level("speaker.wave.2.fill", level))
+            }
         case nil:
             break
         }
@@ -2215,6 +2418,10 @@ struct PlayerScreen: View {
             leavePlayback()
         case .seek:
             if let target = dragPosition { seek(to: target) }
+        case .brightness, .volume:
+            if size.width > size.height && landscapeAdjustment != nil {
+                scheduleLandscapeAdjustmentHide(delay: .milliseconds(1200))
+            }
         case .episodes:
             if fullscreen { scheduleFullscreenControlsHide() }
             let travel = drag.translation.height
@@ -2308,11 +2515,21 @@ struct PlayerScreen: View {
     }
 
     private func cancelDrag() {
+        let wasLevel: Bool
+        switch gesture {
+        case .brightness, .volume: wasLevel = true
+        default: wasLevel = false
+        }
         if case .episodes = gesture, fullscreen { scheduleFullscreenControlsHide() }
         gesture = nil
         dragPosition = nil
         feedBarScrubbing = false
+        portraitBarScrubbing = false
+        landscapeBarScrubbing = false
         clearScrubThumbnail()
+        if wasLevel && landscapeAdjustment != nil {
+            scheduleLandscapeAdjustmentHide(delay: .milliseconds(900))
+        }
         settlePage()
         dismissFeedback()
     }
@@ -2368,12 +2585,16 @@ struct PlayerScreen: View {
     private func centerPlaybackButton(landscape: Bool) -> some View {
         Button {
             togglePlayback(landscape: landscape)
+            if landscape && wantsPlayback && fullscreenControlsVisible {
+                scheduleFullscreenControlsHide()
+            }
         } label: {
             Image(systemName: wantsPlayback ? "pause.fill" : "play.fill")
-                .font(.system(size: landscape ? 25 : 34, weight: .semibold))
-                .frame(width: 64, height: 64)
-                .background(.black.opacity(landscape ? 0.63 : 0), in: Circle())
-                .contentShape(Circle())
+                .font(.system(size: landscape ? 52 : 38, weight: .bold, design: .rounded))
+                .foregroundStyle(.white)
+                .shadow(color: .black.opacity(0.45), radius: 8, x: 0, y: 2)
+                .frame(width: 84, height: 84)
+                .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .accessibilityLabel(wantsPlayback ? "暂停" : "播放")
@@ -2469,7 +2690,7 @@ struct PlayerScreen: View {
         speedLockFlash = nil
         if !enabled {
             controlsLocked = false
-            landscapeAdjustment = nil
+            clearLandscapeAdjustment()
         }
         if speedHold != nil {
             speedHold = nil
@@ -2499,10 +2720,13 @@ struct PlayerScreen: View {
 
     private func scheduleFullscreenControlsHide() {
         fullscreenControlsTask?.cancel()
-        guard fullscreen, fullscreenControlsVisible, panel == nil, !UIAccessibility.isVoiceOverRunning else { return }
+        guard fullscreen, fullscreenControlsVisible, panel == nil,
+              !adjustmentDragging, !landscapeBarScrubbing, !portraitBarScrubbing,
+              !UIAccessibility.isVoiceOverRunning else { return }
         fullscreenControlsTask = Task { @MainActor in
             do { try await Task.sleep(for: .seconds(2.7)) } catch { return }
-            guard !Task.isCancelled, fullscreen, panel == nil else { return }
+            guard !Task.isCancelled, fullscreen, panel == nil,
+                  !adjustmentDragging, !landscapeBarScrubbing, !portraitBarScrubbing else { return }
             setFullscreenControlsVisible(false)
         }
     }
@@ -2549,6 +2773,9 @@ struct PlayerScreen: View {
     private func pauseForHidden() {
         speedHold = nil
         feedBarScrubbing = false
+        portraitBarScrubbing = false
+        landscapeBarScrubbing = false
+        clearLandscapeAdjustment()
         clearScrubThumbnail()
         onSpeedHoldChange?(false)
         onScrubbingChange?(false)
@@ -2586,6 +2813,9 @@ struct PlayerScreen: View {
         save()
         discardItem()
         feedBarScrubbing = false
+        portraitBarScrubbing = false
+        landscapeBarScrubbing = false
+        clearLandscapeAdjustment()
         dragPosition = nil
         clearScrubThumbnail()
         danmakuTask?.cancel()
@@ -2800,6 +3030,9 @@ struct PlayerScreen: View {
         } else {
             speedHold = nil
             feedBarScrubbing = false
+            portraitBarScrubbing = false
+            landscapeBarScrubbing = false
+            clearLandscapeAdjustment()
             clearScrubThumbnail()
             onSpeedHoldChange?(false)
             onScrubbingChange?(false)
@@ -2941,6 +3174,9 @@ struct PlayerScreen: View {
         onSpeedHoldChange?(false)
         onScrubbingChange?(false)
         feedBarScrubbing = false
+        portraitBarScrubbing = false
+        landscapeBarScrubbing = false
+        clearLandscapeAdjustment()
         clearScrubThumbnail()
         if let timeObserver { player.removeTimeObserver(timeObserver) }
         timeObserver = nil
@@ -2956,6 +3192,7 @@ struct PlayerScreen: View {
         bullets.clear()
         feedbackTask?.cancel()
         landscapePlaybackTask?.cancel()
+        landscapeAdjustmentTask?.cancel()
         fullscreenControlsTask?.cancel()
         speedLockTask?.cancel()
         sleepTask?.cancel()
@@ -3285,6 +3522,139 @@ private struct DanmakuOverlay: View {
         }
         return low
     }
+}
+
+private struct LandscapeVerticalCapsuleSlider: View {
+    let value: Double
+    let iconName: String
+    let label: String
+    let onBegin: () -> Void
+    let onChange: (Double) -> Void
+    let onEnd: () -> Void
+
+    @State private var dragging = false
+    private let capsuleWidth: CGFloat = 44
+    private let capsuleHeight: CGFloat = 196
+    private let cornerRadius: CGFloat = 14
+
+    var body: some View {
+        let clamped = max(0, min(1, value))
+        let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+        ZStack {
+            shape
+                .fill(.ultraThinMaterial)
+                .overlay(shape.fill(.black.opacity(0.42)))
+
+            VStack(spacing: 0) {
+                Spacer(minLength: 0)
+                Rectangle()
+                    .fill(Color(white: 0.94).opacity(0.72))
+                    .frame(height: capsuleHeight * clamped)
+            }
+            .clipShape(shape)
+
+            Image(systemName: iconName)
+                .font(.system(size: 19, weight: .semibold))
+                .foregroundStyle(.white)
+                .shadow(color: .black.opacity(0.45), radius: 3, x: 0, y: 1)
+        }
+        .frame(width: capsuleWidth, height: capsuleHeight)
+        .clipShape(shape)
+        .overlay(
+            shape.strokeBorder(.white.opacity(0.18), lineWidth: 0.6)
+        )
+        .shadow(color: .black.opacity(0.35), radius: 10, x: 0, y: 4)
+        .contentShape(shape)
+        .highPriorityGesture(
+            DragGesture(minimumDistance: 0)
+                .onChanged { gesture in
+                    if !dragging {
+                        dragging = true
+                        onBegin()
+                    }
+                    let next = 1.0 - Double(gesture.location.y / capsuleHeight)
+                    onChange(max(0, min(1, next)))
+                }
+                .onEnded { gesture in
+                    let next = 1.0 - Double(gesture.location.y / capsuleHeight)
+                    onChange(max(0, min(1, next)))
+                    dragging = false
+                    onEnd()
+                }
+        )
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(label)
+        .accessibilityValue(clamped.formatted(.percent.precision(.fractionLength(0))))
+        .accessibilityAdjustableAction { direction in
+            onBegin()
+            let delta = direction == .increment ? 0.08 : -0.08
+            onChange(max(0, min(1, clamped + delta)))
+            onEnd()
+        }
+    }
+}
+
+@MainActor
+private final class SystemVolumeController: NSObject, ObservableObject {
+    @Published private(set) var volume: Float = AVAudioSession.sharedInstance().outputVolume
+
+    let volumeView: MPVolumeView
+    private var outputObservation: NSKeyValueObservation?
+
+    override init() {
+        volumeView = MPVolumeView(frame: CGRect(x: -1000, y: -1000, width: 1, height: 1))
+        volumeView.alpha = 0.01
+        volumeView.isUserInteractionEnabled = false
+        volumeView.clipsToBounds = true
+        super.init()
+        let session = AVAudioSession.sharedInstance()
+        outputObservation = session.observe(\.outputVolume, options: [.initial, .new]) { [weak self] audio, _ in
+            let current = audio.outputVolume
+            Task { @MainActor [weak self] in
+                self?.volume = max(0, min(1, current))
+            }
+        }
+    }
+
+    func refresh() {
+        volume = max(0, min(1, AVAudioSession.sharedInstance().outputVolume))
+    }
+
+    func setVolume(_ level: Float) {
+        let clamped = max(0, min(1, level))
+        volume = clamped
+        if let slider = volumeSlider(in: volumeView) {
+            slider.value = clamped
+            slider.sendActions(for: .touchUpInside)
+        }
+    }
+
+    private func volumeSlider(in root: UIView) -> UISlider? {
+        for subview in root.subviews {
+            if let slider = subview as? UISlider { return slider }
+            if let nested = volumeSlider(in: subview) { return nested }
+        }
+        return nil
+    }
+}
+
+private struct HiddenSystemVolumeHost: UIViewRepresentable {
+    let controller: SystemVolumeController
+
+    func makeUIView(context: Context) -> UIView {
+        let container = UIView(frame: CGRect(x: 0, y: 0, width: 1, height: 1))
+        container.isUserInteractionEnabled = false
+        container.backgroundColor = .clear
+        let volumeView = controller.volumeView
+        if volumeView.superview !== container {
+            volumeView.removeFromSuperview()
+            volumeView.frame = CGRect(x: 0, y: 0, width: 1, height: 1)
+            container.addSubview(volumeView)
+        }
+        return container
+    }
+
+    func updateUIView(_ uiView: UIView, context: Context) {}
 }
 
 private func clock(_ seconds: Double, showHours: Bool = false) -> String {

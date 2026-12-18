@@ -341,7 +341,7 @@ struct HongguoAccount: Codable, Equatable, Sendable {
         avatarURL = try c.decodeIfPresent(String.self, forKey: .avatarURL) ?? ""
     }
 
-    var displayName: String { name.isEmpty ? "红果账号" : name }
+    var displayName: String { name.isEmpty ? "MuYbaby 账号" : name }
 }
 
 struct AccountStateDTO: Decodable, Sendable {
@@ -964,7 +964,7 @@ final class WatchLibrary: ObservableObject {
     }
 
     func reserve(_ series: Series) async throws {
-        guard signedIn else { throw HongguoError(message: "请先登录红果账号") }
+        guard signedIn else { throw HongguoError(message: "请先登录 MuYbaby 账号") }
         guard !series.id.isEmpty, !reservingIDs.contains(series.id) else { return }
         reservingIDs.insert(series.id)
         defer { reservingIDs.remove(series.id) }

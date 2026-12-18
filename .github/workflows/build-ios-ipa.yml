@@ -95,7 +95,7 @@ jobs:
           if [[ -n "${INPUT_NOTES:-}" ]]; then
             NOTES="$INPUT_NOTES"
           else
-            NOTES="MyHongguo iOS ${APP_VER} (build ${BUILD_NUM}, ${SHORT_SHA}): ${COMMIT_MSG}"
+            NOTES="MuYbaby iOS ${APP_VER} (build ${BUILD_NUM}, ${SHORT_SHA}): ${COMMIT_MSG}"
           fi
 
           {
@@ -181,7 +181,7 @@ jobs:
           CN_MIRROR_PREFIX: ${{ inputs.cn_mirror_prefix || vars.CN_MIRROR_PREFIX || 'https://gh-proxy.com/' }}
         run: |
           set -euo pipefail
-          TITLE="MyHongguo iOS v${APP_VERSION} (build ${BUILD_NUMBER})"
+          TITLE="MuYbaby iOS v${APP_VERSION} (build ${BUILD_NUMBER})"
           NOTES_FILE="$RUNNER_TEMP/release-notes.md"
           python3 - "$NOTES_FILE" <<'PY'
           import os
@@ -335,9 +335,9 @@ jobs:
           versions = versions[:20]
 
           source = {
-              "name": "MyHongguo",
-              "subtitle": "红果短剧 iPhone 原生客户端",
-              "description": "MyHongguo 独立 iPhone 客户端自构建源（基于 MyDouyin 红果核心）。",
+              "name": "MuYbaby",
+              "subtitle": "MuYbaby iPhone 原生客户端",
+              "description": "MuYbaby 独立 iPhone 客户端自构建源。",
               "iconURL": icon_url,
               "website": f"https://github.com/{repo}",
               "sourceURL": source_url,
@@ -345,11 +345,11 @@ jobs:
               "featuredApps": [bundle_id],
               "apps": [
                   {
-                      "name": "MyHongguo",
+                      "name": "MuYbaby",
                       "bundleIdentifier": bundle_id,
                       "developerName": owner,
-                      "subtitle": "红果短剧与漫剧 iPhone 客户端",
-                      "localizedDescription": "独立的红果短剧 iPhone 应用（最低支持 iOS 17），采用 SwiftUI 与 AVPlayer，复用 MyDouyin Go 红果客户端核心与本机回环媒体代理。",
+                      "subtitle": "MuYbaby 短剧与漫剧 iPhone 客户端",
+                      "localizedDescription": "独立的 MuYbaby 短剧与漫剧 iPhone 应用（最低支持 iOS 17），采用 SwiftUI 与 AVPlayer，支持刷剧、发现、榜单、搜索、弹幕与云端同步。",
                       "iconURL": icon_url,
                       "tintColor": "#E53935",
                       "category": "entertainment",
@@ -367,7 +367,7 @@ jobs:
 
           if cn_prefix:
               cn_source = copy.deepcopy(source)
-              cn_source["name"] = "MyHongguo (CN)"
+              cn_source["name"] = "MuYbaby (CN)"
               cn_source["iconURL"] = cn_prefix + icon_url
               cn_source["sourceURL"] = cn_prefix + cn_source_raw
               for app in cn_source["apps"]:
@@ -381,6 +381,6 @@ jobs:
           git -C "$SRC_DIR" config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git -C "$SRC_DIR" add apps.json apps-cn.json icon.png
           if ! git -C "$SRC_DIR" diff --cached --quiet; then
-            git -C "$SRC_DIR" commit -m "chore(sidestore): release MyHongguo ${SHORT_VER} (build ${BUILD_VER})"
+            git -C "$SRC_DIR" commit -m "chore(sidestore): release MuYbaby ${SHORT_VER} (build ${BUILD_VER})"
             git -C "$SRC_DIR" push origin sidestore-source
           fi

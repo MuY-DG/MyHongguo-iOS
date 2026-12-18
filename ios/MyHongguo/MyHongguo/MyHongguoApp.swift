@@ -151,7 +151,7 @@ struct MyHongguoApp: App {
             guard let initial = episodes.first(where: { $0.id == savedEpisode }) ?? episodes.first else {
                 let message = (series.releaseStatus == 1 && !library.hasWatched(series.id))
                     ? "暂未上线"
-                    : "红果没有返回这部剧的剧集列表"
+                    : "MuYbaby 暂未获取到这部剧的剧集列表"
                 throw HongguoError(message: message)
             }
             loadingSeries = nil

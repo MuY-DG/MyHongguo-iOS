@@ -46,7 +46,7 @@ jobs:
 
           source = json.loads(src.read_text(encoding="utf-8"))
           cn = copy.deepcopy(source)
-          cn["name"] = "MyHongguo (CN)"
+          cn["name"] = "MuYbaby (CN)"
           cn["iconURL"] = cn_prefix + source["iconURL"]
           cn["sourceURL"] = cn_prefix + f"https://raw.githubusercontent.com/{repo}/sidestore-source/apps-cn.json"
           for app in cn.get("apps", []):

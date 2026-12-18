@@ -160,7 +160,7 @@ private struct WebLoginSheet: View {
 
     @Environment(\.dismiss) private var dismiss
     @State private var reloadToken = UUID()
-    @State private var status = "正在加载红果官网登录页…"
+    @State private var status = "正在加载 MuYbaby 登录页…"
     @State private var errorMessage: String?
     @State private var verifying = false
     @State private var failedFingerprint: String?
@@ -440,7 +440,7 @@ private struct OfficialLoginWebView: UIViewRepresentable {
             }
             guard url.scheme == "https", let host = url.host?.lowercased(), Self.isAllowedHost(host) else {
                 if navigationAction.targetFrame?.isMainFrame == true {
-                    onError("请使用红果官网提供的手机号或验证码方式登录")
+                    onError("请使用页面提供的手机号或验证码方式登录")
                 }
                 decisionHandler(.cancel)
                 return
@@ -450,7 +450,7 @@ private struct OfficialLoginWebView: UIViewRepresentable {
 
         func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
             onError(nil)
-            onStatus("正在加载红果官网…")
+            onStatus("正在加载登录页…")
         }
 
         func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
@@ -601,7 +601,7 @@ private struct QRLoginPane: View {
         if let data = Data(base64Encoded: code.imageBase64) {
             qrImage = UIImage(data: data)
         }
-        status = "请使用红果短剧 App 扫码登录"
+        status = "请使用手机端扫码登录"
 
         while !Task.isCancelled {
             do {
@@ -623,9 +623,9 @@ private struct QRLoginPane: View {
             guard !Task.isCancelled else { return }
             switch poll.status {
             case "waiting":
-                status = "请使用红果短剧 App 扫码登录"
+                status = "请使用手机端扫码登录"
             case "scanned":
-                status = "已扫码，请在手机红果 App 上确认登录"
+                status = "已扫码，请在手机端确认登录"
             case "refreshed":
                 if let raw = poll.imageBase64, let data = Data(base64Encoded: raw) {
                     qrImage = UIImage(data: data)
@@ -684,7 +684,7 @@ struct AccountDetailSheet: View {
                                 .foregroundStyle(HongguoStyle.coral)
                         }
                         VStack(alignment: .leading, spacing: 4) {
-                            Text(library.account?.displayName ?? "红果账号")
+                            Text(library.account?.displayName ?? "MuYbaby 账号")
                                 .font(.headline)
                             Text(library.cloudSummary)
                                 .font(.caption)
@@ -723,14 +723,14 @@ struct AccountDetailSheet: View {
                     }
                 }
             }
-            .navigationTitle("红果账号")
+            .navigationTitle("MuYbaby 账号")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("关闭") { dismiss() }
                 }
             }
-            .confirmationDialog("退出红果账号", isPresented: $confirmLogout, titleVisibility: .visible) {
+            .confirmationDialog("退出 MuYbaby 账号", isPresented: $confirmLogout, titleVisibility: .visible) {
                 Button("退出登录", role: .destructive) {
                     Task {
                         let err = await library.logout()

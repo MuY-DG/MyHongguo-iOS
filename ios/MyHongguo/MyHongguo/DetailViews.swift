@@ -206,7 +206,7 @@ struct DetailView: View {
         do {
             episodes = try await collection
             if episodes.isEmpty {
-                problem = library.hasWatched(series.id) ? "红果没有返回这部剧的剧集列表" : "暂无可播放的剧集"
+                problem = library.hasWatched(series.id) ? "MuYbaby 暂未获取到这部剧的剧集列表" : "暂无可播放的剧集"
             }
         } catch {
             if !Task.isCancelled { problem = error.localizedDescription }

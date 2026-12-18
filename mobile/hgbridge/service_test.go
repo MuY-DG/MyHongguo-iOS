@@ -1,8 +1,9 @@
-package main
+package hgbridge
 
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
 	"net/http"
@@ -30,7 +31,7 @@ func (s playbackService) ResolvePlayback(context.Context, string) (hg.Playback, 
 func (s playbackService) MediaClient() *http.Client { return s.client }
 
 func TestMediaLeaseUsesBackupAndRecoversAfterProxyReset(t *testing.T) {
-	video, err := os.ReadFile("../../../testdata/silent.mp4")
+	video, err := os.ReadFile("../../testdata/silent.mp4")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -43,20 +44,20 @@ func TestMediaLeaseUsesBackupAndRecoversAfterProxyReset(t *testing.T) {
 	}))
 	defer upstream.Close()
 
-	s := service{client: playbackService{
+	s := Service{client: playbackService{
 		client: upstream.Client(),
 		playback: hg.Playback{Streams: []hg.Stream{
 			{URL: upstream.URL + "/primary.mp4", BackupURL: upstream.URL + "/backup.mp4"},
 		}},
 	}}
-	t.Cleanup(s.resetMedia)
+	t.Cleanup(s.ResetMedia)
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	lease, err := s.play(ctx, "episode", "auto")
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer s.release(lease.ID)
+	defer s.ReleaseMedia(lease.ID)
 
 	if lease.ID == "" || !strings.HasPrefix(lease.URL, "http://127.0.0.1:") {
 		t.Fatalf("invalid media lease: %+v", lease)
@@ -76,7 +77,7 @@ func TestMediaLeaseUsesBackupAndRecoversAfterProxyReset(t *testing.T) {
 		t.Fatalf("unexpected read through backup: HTTP %d, %d bytes, %v", res.StatusCode, len(body), err)
 	}
 
-	s.release(lease.ID)
+	s.ReleaseMedia(lease.ID)
 	res, err = upstream.Client().Do(req)
 	if err != nil {
 		t.Fatal(err)
@@ -86,21 +87,21 @@ func TestMediaLeaseUsesBackupAndRecoversAfterProxyReset(t *testing.T) {
 		t.Fatalf("released route returned HTTP %d", res.StatusCode)
 	}
 
-	// A suspended app can still have an AVPlayer holding a URL from the old listener.
+	// A suspended app can still have a player holding a URL from the old listener.
 	old, err := s.play(ctx, "episode", "auto")
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer s.release(old.ID)
-	if !s.checkMediaAlive() {
+	defer s.ReleaseMedia(old.ID)
+	if !s.CheckMediaAlive() {
 		t.Fatal("active loopback listener reported dead")
 	}
-	genBefore := s.proxy.Generation()
-	s.resetMedia()
-	if s.proxy.Generation() <= genBefore {
-		t.Fatal("resetMedia did not advance proxy generation")
+	genBefore := s.MediaGeneration()
+	s.ResetMedia()
+	if s.MediaGeneration() <= genBefore {
+		t.Fatal("ResetMedia did not advance proxy generation")
 	}
-	if !s.checkMediaAlive() {
+	if !s.CheckMediaAlive() {
 		t.Fatal("idle loopback proxy should report alive when no listener is open")
 	}
 	if res, err := upstream.Client().Get(old.URL); err == nil {
@@ -112,8 +113,8 @@ func TestMediaLeaseUsesBackupAndRecoversAfterProxyReset(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer s.release(fresh.ID)
-	s.release(old.ID)
+	defer s.ReleaseMedia(fresh.ID)
+	s.ReleaseMedia(old.ID)
 	res, err = upstream.Client().Get(fresh.URL)
 	if err != nil {
 		t.Fatal(err)
@@ -128,9 +129,46 @@ func TestMediaLeaseUsesBackupAndRecoversAfterProxyReset(t *testing.T) {
 func TestCallHonorsCancelledRequest(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	s := service{} // A canceled call must not enter the upstream client.
-	if _, err := s.call(ctx, request{Action: "discover"}); !errors.Is(err, context.Canceled) {
+	s := Service{} // A canceled call must not enter the upstream client.
+	if _, err := s.Call(ctx, Request{Action: "discover"}); !errors.Is(err, context.Canceled) {
 		t.Fatalf("canceled request returned %v", err)
+	}
+}
+
+func TestRuntimeLifecycleAndCancellation(t *testing.T) {
+	var rt Runtime
+	if rt.Initialized() {
+		t.Fatal("expected uninitialized runtime")
+	}
+	// Safe no-ops before init.
+	rt.ReleaseMedia("1")
+	rt.ResetMedia()
+	if !rt.CheckMediaAlive() {
+		t.Fatal("uninitialized runtime should report alive")
+	}
+	if rt.MediaGeneration() != 0 {
+		t.Fatalf("expected generation 0, got %d", rt.MediaGeneration())
+	}
+
+	token := rt.NewRequest()
+	rt.Cancel(token)
+	dir := t.TempDir()
+	raw := rt.CallJSON(token, dir, []byte(`{"action":"discover"}`))
+	rt.DeleteRequest(token)
+
+	var env Response
+	if err := json.Unmarshal(raw, &env); err != nil {
+		t.Fatalf("invalid json response %q: %v", string(raw), err)
+	}
+	if env.Error == "" {
+		t.Fatalf("expected cancellation error, got %+v", env)
+	}
+
+	// Deleted token should also fail immediately with cancellation.
+	rawDeleted := rt.CallJSON(token, dir, []byte(`{"action":"discover"}`))
+	var envDeleted Response
+	if err := json.Unmarshal(rawDeleted, &envDeleted); err != nil || envDeleted.Error == "" {
+		t.Fatalf("expected error for deleted token, got %q", string(rawDeleted))
 	}
 }
 
@@ -163,13 +201,6 @@ func TestPlaybackCandidatesPreserveSplitRenditions(t *testing.T) {
 	}
 }
 
-func TestReleaseBeforeServiceInitializationIsSafe(t *testing.T) {
-	if runtimeService.service.Load() != nil {
-		t.Fatal("expected an uninitialized service")
-	}
-	HGReleaseMedia(nil)
-}
-
 type fakeCatalogService struct {
 	hg.Service
 	searchFilter  hg.SearchFilter
@@ -196,7 +227,7 @@ func (f *fakeCatalogService) GetSeriesBatch(context.Context, []string) ([]hg.Ser
 
 func TestSearchFilterMapping(t *testing.T) {
 	fake := &fakeCatalogService{}
-	s := service{client: fake}
+	s := Service{client: fake}
 	cases := []struct {
 		in   string
 		want hg.SearchFilter
@@ -213,7 +244,7 @@ func TestSearchFilterMapping(t *testing.T) {
 		{string(hg.SearchFilm), hg.SearchFilm},
 	}
 	for _, tc := range cases {
-		if _, err := s.call(context.Background(), request{Action: "search", Query: "修仙", Filter: tc.in}); err != nil {
+		if _, err := s.Call(context.Background(), Request{Action: "search", Query: "修仙", Filter: tc.in}); err != nil {
 			t.Fatalf("search(%q): %v", tc.in, err)
 		}
 		if fake.searchFilter != tc.want {
@@ -237,9 +268,9 @@ func TestFeedDiscoverStrictlySeparatesLiveActionAndComic(t *testing.T) {
 			{ID: "4", Title: "待上线", ContentType: hg.ContentTypeMotionComic, ReleaseStatus: hg.ReleaseUpcoming},
 		},
 	}
-	s := service{client: fake}
+	s := Service{client: fake}
 
-	gotComic, err := s.call(context.Background(), request{Action: "feed_discover", Channel: "漫剧", Scope: "漫剧"})
+	gotComic, err := s.Call(context.Background(), Request{Action: "feed_discover", Channel: "漫剧", Scope: "漫剧"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -248,7 +279,7 @@ func TestFeedDiscoverStrictlySeparatesLiveActionAndComic(t *testing.T) {
 		t.Fatalf("comic scope items = %+v, want only id 2", comicPage.Items)
 	}
 
-	gotLive, err := s.call(context.Background(), request{Action: "feed_discover", Channel: "真人剧", Scope: "真人剧"})
+	gotLive, err := s.Call(context.Background(), Request{Action: "feed_discover", Channel: "真人剧", Scope: "真人剧"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -257,7 +288,7 @@ func TestFeedDiscoverStrictlySeparatesLiveActionAndComic(t *testing.T) {
 		t.Fatalf("live scope items = %+v, want only id 1", livePage.Items)
 	}
 
-	gotAll, err := s.call(context.Background(), request{Action: "feed_discover", Channel: "推荐", Scope: ""})
+	gotAll, err := s.Call(context.Background(), Request{Action: "feed_discover", Channel: "推荐", Scope: ""})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -274,9 +305,9 @@ func TestSeriesBatchAction(t *testing.T) {
 			{ID: "2", Title: "剧B", CoverURL: "https://example.test/b.jpg"},
 		},
 	}
-	s := service{client: fake}
+	s := Service{client: fake}
 
-	empty, err := s.call(context.Background(), request{Action: "series_batch"})
+	empty, err := s.Call(context.Background(), Request{Action: "series_batch"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -284,7 +315,7 @@ func TestSeriesBatchAction(t *testing.T) {
 		t.Fatalf("expected empty batch result, got %+v", empty)
 	}
 
-	got, err := s.call(context.Background(), request{Action: "series_batch", SeriesIDs: []string{"1", "2"}})
+	got, err := s.Call(context.Background(), Request{Action: "series_batch", SeriesIDs: []string{"1", "2"}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -319,15 +350,15 @@ func TestMergeFeedSeriesPreservesMetadataAndFollowCount(t *testing.T) {
 }
 
 type fakeAccountClient struct {
-	loggedIn        bool
-	account         hg.Account
-	uploaded        hg.CloudProgress
-	cookies         map[string]string
-	historyPages    map[int]hg.CloudHistoryPage
-	favs            []hg.CloudFavorite
-	deletedResvIDs  []string
-	deletedOnline   bool
-	reportCooldown  time.Duration
+	loggedIn       bool
+	account        hg.Account
+	uploaded       hg.CloudProgress
+	cookies        map[string]string
+	historyPages   map[int]hg.CloudHistoryPage
+	favs           []hg.CloudFavorite
+	deletedResvIDs []string
+	deletedOnline  bool
+	reportCooldown time.Duration
 }
 
 func (f *fakeAccountClient) LoggedIn() bool             { return f.loggedIn }
@@ -407,10 +438,10 @@ func TestAccountAndCloudBridgeActions(t *testing.T) {
 			},
 		},
 	}
-	s := service{account: acct}
+	s := Service{account: acct}
 	ctx := context.Background()
 
-	acc, err := s.call(ctx, request{Action: "web_login_complete", Cookies: map[string]string{"sessionid": "abc"}})
+	acc, err := s.Call(ctx, Request{Action: "web_login_complete", Cookies: map[string]string{"sessionid": "abc"}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -418,16 +449,16 @@ func TestAccountAndCloudBridgeActions(t *testing.T) {
 		t.Fatalf("unexpected web login result: %+v", acc)
 	}
 
-	histRaw, err := s.call(ctx, request{Action: "cloud_history"})
+	histRaw, err := s.Call(ctx, Request{Action: "cloud_history"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	hist := histRaw.([]cloudProgressDTO)
+	hist := histRaw.([]CloudProgressDTO)
 	if len(hist) != 2 || hist[0].Series.ID != "s1" || hist[0].EpisodeIndex != 3 || hist[1].Series.ID != "s2" {
 		t.Fatalf("unexpected merged cloud history: %+v", hist)
 	}
 
-	if _, err := s.call(ctx, request{
+	if _, err := s.Call(ctx, Request{
 		Action: "cloud_upload_progress", SeriesID: "s1", EpisodeID: "e3",
 		EpisodeIndex: 3, PositionMS: 12500, DurationMS: 60000, ContentType: hg.ContentTypePUGC,
 	}); err != nil {
@@ -437,44 +468,44 @@ func TestAccountAndCloudBridgeActions(t *testing.T) {
 		t.Fatalf("unexpected uploaded progress: %+v", acct.uploaded)
 	}
 
-	favsRaw, err := s.call(ctx, request{Action: "cloud_set_favorite", SeriesID: "s9", Add: true})
+	favsRaw, err := s.Call(ctx, Request{Action: "cloud_set_favorite", SeriesID: "s9", Add: true})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(favsRaw.([]cloudFavoriteDTO)) != 1 {
+	if len(favsRaw.([]CloudFavoriteDTO)) != 1 {
 		t.Fatalf("unexpected favorites: %+v", favsRaw)
 	}
 
-	resvRaw, err := s.call(ctx, request{Action: "cloud_reservations"})
+	resvRaw, err := s.Call(ctx, Request{Action: "cloud_reservations"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	resv := resvRaw.(cloudReservationsDTO)
+	resv := resvRaw.(CloudReservationsDTO)
 	if len(resv.Upcoming) != 1 || resv.Upcoming[0].ItemID != "up-item-1" || len(resv.Online) != 1 || resv.Online[0].ItemID != "on-item-1" {
 		t.Fatalf("unexpected reservations: %+v", resv)
 	}
 
-	delRaw, err := s.call(ctx, request{Action: "cloud_delete_reservations", ItemIDs: []string{"up-item-1"}, Online: false})
+	delRaw, err := s.Call(ctx, Request{Action: "cloud_delete_reservations", ItemIDs: []string{"up-item-1"}, Online: false})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(delRaw.([]cloudReservationDTO)) != 0 || !slices.Equal(acct.deletedResvIDs, []string{"up-item-1"}) || acct.deletedOnline {
+	if len(delRaw.([]CloudReservationDTO)) != 0 || !slices.Equal(acct.deletedResvIDs, []string{"up-item-1"}) || acct.deletedOnline {
 		t.Fatalf("unexpected delete reservation result: %+v, deleted=%v online=%v", delRaw, acct.deletedResvIDs, acct.deletedOnline)
 	}
 
 	acct.reportCooldown = 4500 * time.Millisecond
-	stateRaw, err := s.call(ctx, request{Action: "account_state"})
+	stateRaw, err := s.Call(ctx, Request{Action: "account_state"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	state := stateRaw.(accountStateDTO)
+	state := stateRaw.(AccountStateDTO)
 	if !state.SignedIn || state.ReportCooldownSec != 5 {
 		t.Fatalf("unexpected account state with cooldown: %+v", state)
 	}
 }
 
 func TestPlayRejectsByteVC2OnlyStreams(t *testing.T) {
-	s := service{client: playbackService{
+	s := Service{client: playbackService{
 		playback: hg.Playback{Streams: []hg.Stream{
 			{URL: "https://example.test/vvc.mp4", Codec: "bytevc2"},
 		}},

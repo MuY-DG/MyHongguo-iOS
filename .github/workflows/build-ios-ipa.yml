@@ -52,7 +52,7 @@ jobs:
           xcodebuild -showsdks
 
       - name: Run Go bridge unit tests
-        run: go test -count=1 ./ios/MyHongguo/Bridge/...
+        run: go test -count=1 ./mobile/hgbridge/... ./ios/MyHongguo/Bridge/...
 
       - name: Resolve version and release metadata
         id: meta

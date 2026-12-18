@@ -1,9 +1,10 @@
-package main
+package hgbridge
 
 import (
 	"cmp"
 	"context"
 	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -17,7 +18,8 @@ import (
 	"douyin/internal/media"
 )
 
-type request struct {
+// Request is the platform-agnostic JSON request envelope shared by iOS and Android bridges.
+type Request struct {
 	Action       string
 	Query        string
 	Channel      string
@@ -50,6 +52,12 @@ type request struct {
 	ContentType  int
 }
 
+// Response is the JSON reply envelope returned to native mobile clients.
+type Response struct {
+	Value any    `json:"value,omitempty"`
+	Error string `json:"error,omitempty"`
+}
+
 type accountClient interface {
 	LoggedIn() bool
 	CurrentAccount() hg.Account
@@ -70,7 +78,8 @@ type accountClient interface {
 	ReportCooldownRemaining() time.Duration
 }
 
-type service struct {
+// Service owns the Hongguo API client, account sync client, and loopback media proxy.
+type Service struct {
 	client  hg.Service
 	account accountClient
 	proxy   media.LoopbackProxy
@@ -78,7 +87,8 @@ type service struct {
 	routes  sync.Map
 }
 
-func newService(directory string) (*service, error) {
+// NewService creates a Service backed by profile data stored in directory.
+func NewService(directory string) (*Service, error) {
 	if err := os.MkdirAll(directory, 0700); err != nil {
 		return nil, err
 	}
@@ -86,13 +96,135 @@ func newService(directory string) (*service, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &service{
+	return &Service{
 		client:  client,
 		account: hg.NewAccountService(client),
 	}, nil
 }
 
-func (s *service) call(ctx context.Context, r request) (any, error) {
+// TimeoutForAction returns the request timeout appropriate for a bridge action.
+func TimeoutForAction(action string) time.Duration {
+	if action == "cloud_history" {
+		return 40 * time.Second
+	}
+	return 25 * time.Second
+}
+
+// EncodeResponse serializes a bridge response envelope to JSON UTF-8 bytes.
+func EncodeResponse(value any, err error) []byte {
+	result := Response{Value: value}
+	if err != nil {
+		result = Response{Error: hg.ClassifyError(err).Message}
+	}
+	data, marshalErr := json.Marshal(result)
+	if marshalErr != nil {
+		return []byte(`{"error":"无法读取服务响应"}`)
+	}
+	return data
+}
+
+type requestContext struct {
+	ctx    context.Context
+	cancel context.CancelFunc
+}
+
+// Runtime manages singleton Service initialization and cancellable native request tokens.
+type Runtime struct {
+	once     sync.Once
+	service  atomic.Pointer[Service]
+	initErr  error
+	nextReq  atomic.Uint64
+	requests sync.Map
+}
+
+// NewRequest creates a cancellable request handle for native callers.
+func (r *Runtime) NewRequest() uint64 {
+	ctx, cancel := context.WithCancel(context.Background())
+	id := r.nextReq.Add(1)
+	r.requests.Store(id, requestContext{ctx: ctx, cancel: cancel})
+	return id
+}
+
+// Cancel cancels an in-flight request by token. Safe for unknown or already-deleted tokens.
+func (r *Runtime) Cancel(token uint64) {
+	if v, ok := r.requests.Load(token); ok {
+		v.(requestContext).cancel()
+	}
+}
+
+// DeleteRequest cancels and releases a request handle.
+func (r *Runtime) DeleteRequest(token uint64) {
+	if v, ok := r.requests.LoadAndDelete(token); ok {
+		v.(requestContext).cancel()
+	}
+}
+
+// CallJSON decodes a JSON Request, initializes the singleton Service if needed, invokes it,
+// and returns the JSON-encoded Response envelope.
+func (r *Runtime) CallJSON(token uint64, directory string, input []byte) []byte {
+	var req Request
+	if err := json.Unmarshal(input, &req); err != nil {
+		return EncodeResponse(nil, err)
+	}
+	r.once.Do(func() {
+		s, err := NewService(directory)
+		r.initErr = err
+		r.service.Store(s)
+	})
+	if r.initErr != nil {
+		return EncodeResponse(nil, r.initErr)
+	}
+	parentCtx := context.Background()
+	if token != 0 {
+		if v, ok := r.requests.Load(token); ok {
+			parentCtx = v.(requestContext).ctx
+		} else {
+			return EncodeResponse(nil, context.Canceled)
+		}
+	}
+	ctx, cancel := context.WithTimeout(parentCtx, TimeoutForAction(req.Action))
+	defer cancel()
+	value, err := r.service.Load().Call(ctx, req)
+	return EncodeResponse(value, err)
+}
+
+// ReleaseMedia releases a loopback media lease if the service has been initialized.
+func (r *Runtime) ReleaseMedia(id string) {
+	if s := r.service.Load(); s != nil && id != "" {
+		s.ReleaseMedia(id)
+	}
+}
+
+// ResetMedia closes the loopback proxy listener and idle HTTP connections.
+func (r *Runtime) ResetMedia() {
+	if s := r.service.Load(); s != nil {
+		s.ResetMedia()
+	}
+}
+
+// CheckMediaAlive verifies that the loopback proxy is healthy (or idle).
+func (r *Runtime) CheckMediaAlive() bool {
+	if s := r.service.Load(); s != nil {
+		return s.CheckMediaAlive()
+	}
+	return true
+}
+
+// MediaGeneration returns the current loopback proxy generation counter.
+func (r *Runtime) MediaGeneration() uint64 {
+	if s := r.service.Load(); s != nil {
+		return s.MediaGeneration()
+	}
+	return 0
+}
+
+// Initialized reports whether the runtime's underlying Service has been created.
+func (r *Runtime) Initialized() bool {
+	return r.service.Load() != nil
+}
+
+// Call executes a single bridge action against the Hongguo service.
+func (s *Service) Call(ctx context.Context, r Request) (any, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -158,7 +290,7 @@ func (s *service) call(ctx context.Context, r request) (any, error) {
 		if rem := acct.ReportCooldownRemaining(); rem > 0 {
 			cooldownSec = int64((rem + time.Second - 1) / time.Second)
 		}
-		return accountStateDTO{
+		return AccountStateDTO{
 			SignedIn:          acct.LoggedIn(),
 			Account:           acct.CurrentAccount(),
 			ReportCooldownSec: cooldownSec,
@@ -184,7 +316,7 @@ func (s *service) call(ctx context.Context, r request) (any, error) {
 		if err != nil {
 			return nil, err
 		}
-		return qrCodeDTO{
+		return QRCodeDTO{
 			AttemptID:   qr.AttemptID,
 			ImageBase64: base64.StdEncoding.EncodeToString(qr.ImageBytes),
 			ExpiresAt:   qr.ExpiresAt.Unix(),
@@ -198,7 +330,7 @@ func (s *service) call(ctx context.Context, r request) (any, error) {
 		if err != nil {
 			return nil, err
 		}
-		out := qrPollDTO{Status: qrStatusName(res.Status)}
+		out := QRPollDTO{Status: qrStatusName(res.Status)}
 		if len(res.ImageBytes) > 0 {
 			out.ImageBase64 = base64.StdEncoding.EncodeToString(res.ImageBytes)
 		}
@@ -231,7 +363,7 @@ func (s *service) call(ctx context.Context, r request) (any, error) {
 		if err != nil {
 			return nil, err
 		}
-		out := make([]cloudProgressDTO, 0, len(items))
+		out := make([]CloudProgressDTO, 0, len(items))
 		for _, item := range items {
 			if item.Series.ID == "" {
 				continue
@@ -294,7 +426,7 @@ func (s *service) call(ctx context.Context, r request) (any, error) {
 		if err != nil {
 			return nil, err
 		}
-		return cloudReservationsDTO{
+		return CloudReservationsDTO{
 			Upcoming: mapCloudReservationDTOs(upcoming),
 			Online:   mapCloudReservationDTOs(online),
 		}, nil
@@ -315,11 +447,11 @@ func (s *service) call(ctx context.Context, r request) (any, error) {
 		}
 		return mapCloudReservationDTOs(updated), nil
 	default:
-		return nil, errors.New("未知的 MyHongguo 操作")
+		return nil, errors.New("未知的 MuYbaby 操作")
 	}
 }
 
-func (s *service) requireAccount() (accountClient, error) {
+func (s *Service) requireAccount() (accountClient, error) {
 	if s.account == nil {
 		return nil, hg.ErrNoProfileDir
 	}
@@ -343,7 +475,7 @@ func parseSearchFilter(raw string) hg.SearchFilter {
 	}
 }
 
-func (s *service) feedDiscover(ctx context.Context, channel, scope, cursor string) (hg.Page[hg.Series], error) {
+func (s *Service) feedDiscover(ctx context.Context, channel, scope, cursor string) (hg.Page[hg.Series], error) {
 	page, err := s.client.Discover(ctx, channel, cursor)
 	if err != nil {
 		return hg.Page[hg.Series]{}, err
@@ -446,19 +578,19 @@ func matchesFeedScope(contentType int, scope string) bool {
 	}
 }
 
-type accountStateDTO struct {
+type AccountStateDTO struct {
 	SignedIn          bool       `json:"SignedIn"`
 	Account           hg.Account `json:"Account"`
 	ReportCooldownSec int64      `json:"ReportCooldownSec,omitempty"`
 }
 
-type qrCodeDTO struct {
+type QRCodeDTO struct {
 	AttemptID   string `json:"AttemptID"`
 	ImageBase64 string `json:"ImageBase64"`
 	ExpiresAt   int64  `json:"ExpiresAt"`
 }
 
-type qrPollDTO struct {
+type QRPollDTO struct {
 	Status      string `json:"Status"`
 	ImageBase64 string `json:"ImageBase64,omitempty"`
 }
@@ -482,7 +614,7 @@ func qrStatusName(status hg.QRStatus) string {
 	}
 }
 
-type cloudProgressDTO struct {
+type CloudProgressDTO struct {
 	Series       hg.Series `json:"Series"`
 	EpisodeID    string    `json:"EpisodeID"`
 	EpisodeIndex int       `json:"EpisodeIndex"`
@@ -493,12 +625,12 @@ type cloudProgressDTO struct {
 	BookType     int       `json:"BookType"`
 }
 
-type cloudFavoriteDTO struct {
+type CloudFavoriteDTO struct {
 	Series      hg.Series `json:"Series"`
 	CollectedAt int64     `json:"CollectedAt"`
 }
 
-type cloudReservationDTO struct {
+type CloudReservationDTO struct {
 	ItemID      string    `json:"ItemID"`
 	Series      hg.Series `json:"Series"`
 	Online      bool      `json:"Online"`
@@ -507,17 +639,17 @@ type cloudReservationDTO struct {
 	PublishText string    `json:"PublishText"`
 }
 
-type cloudReservationsDTO struct {
-	Upcoming []cloudReservationDTO `json:"Upcoming"`
-	Online   []cloudReservationDTO `json:"Online"`
+type CloudReservationsDTO struct {
+	Upcoming []CloudReservationDTO `json:"Upcoming"`
+	Online   []CloudReservationDTO `json:"Online"`
 }
 
-func mapCloudProgressDTO(p hg.CloudProgress) cloudProgressDTO {
+func mapCloudProgressDTO(p hg.CloudProgress) CloudProgressDTO {
 	var updated int64
 	if !p.UpdatedAt.IsZero() {
 		updated = p.UpdatedAt.Unix()
 	}
-	return cloudProgressDTO{
+	return CloudProgressDTO{
 		Series:       p.Series,
 		EpisodeID:    p.EpisodeID,
 		EpisodeIndex: p.EpisodeIndex,
@@ -529,14 +661,14 @@ func mapCloudProgressDTO(p hg.CloudProgress) cloudProgressDTO {
 	}
 }
 
-func mapCloudFavoriteDTOs(items []hg.CloudFavorite) []cloudFavoriteDTO {
-	out := make([]cloudFavoriteDTO, 0, len(items))
+func mapCloudFavoriteDTOs(items []hg.CloudFavorite) []CloudFavoriteDTO {
+	out := make([]CloudFavoriteDTO, 0, len(items))
 	for _, f := range items {
 		var collected int64
 		if !f.CollectedAt.IsZero() {
 			collected = f.CollectedAt.Unix()
 		}
-		out = append(out, cloudFavoriteDTO{
+		out = append(out, CloudFavoriteDTO{
 			Series:      f.Series,
 			CollectedAt: collected,
 		})
@@ -544,14 +676,14 @@ func mapCloudFavoriteDTOs(items []hg.CloudFavorite) []cloudFavoriteDTO {
 	return out
 }
 
-func mapCloudReservationDTOs(items []hg.CloudReservation) []cloudReservationDTO {
-	out := make([]cloudReservationDTO, 0, len(items))
+func mapCloudReservationDTOs(items []hg.CloudReservation) []CloudReservationDTO {
+	out := make([]CloudReservationDTO, 0, len(items))
 	for _, r := range items {
 		var publish int64
 		if !r.PublishAt.IsZero() {
 			publish = r.PublishAt.Unix()
 		}
-		out = append(out, cloudReservationDTO{
+		out = append(out, CloudReservationDTO{
 			ItemID:      r.ItemID,
 			Series:      r.Series,
 			Online:      r.Online,
@@ -563,32 +695,32 @@ func mapCloudReservationDTOs(items []hg.CloudReservation) []cloudReservationDTO 
 	return out
 }
 
-type mediaLease struct {
+type MediaLease struct {
 	ID  string
 	URL string
 }
 
-func (s *service) play(ctx context.Context, episodeID, quality string) (mediaLease, error) {
+func (s *Service) play(ctx context.Context, episodeID, quality string) (MediaLease, error) {
 	pb, err := s.client.ResolvePlayback(ctx, episodeID)
 	if err != nil {
-		return mediaLease{}, err
+		return MediaLease{}, err
 	}
 	if codec := hg.UnsupportedCodec(pb); codec != "" {
 		info := hg.ClassifyError(&hg.UnsupportedCodecError{Codec: codec})
-		return mediaLease{}, errors.New(info.Message)
+		return MediaLease{}, errors.New(info.Message)
 	}
 	opts := media.StreamOptions{Client: s.client.MediaClient()}
 	if pb.Protected {
 		opts.DecryptKey, err = hg.DecodeKeyHex(pb.KeyHex)
 		if err != nil {
-			return mediaLease{}, err
+			return MediaLease{}, err
 		}
 	}
 	candidates := playbackCandidates(pb, quality, opts)
 	lastErr := errors.New("当前剧集没有可用的播放地址")
 	for i, candidate := range candidates {
 		if ctx.Err() != nil {
-			return mediaLease{}, ctx.Err()
+			return MediaLease{}, ctx.Err()
 		}
 		attempt := ctx
 		cancel := func() {}
@@ -603,9 +735,9 @@ func (s *service) play(ctx context.Context, episodeID, quality string) (mediaLea
 		}
 		id := fmt.Sprint(s.nextID.Add(1))
 		s.routes.Store(id, release)
-		return mediaLease{ID: id, URL: address}, nil
+		return MediaLease{ID: id, URL: address}, nil
 	}
-	return mediaLease{}, lastErr
+	return MediaLease{}, lastErr
 }
 
 type playbackCandidate struct {
@@ -662,20 +794,23 @@ func nonEmptyURLs(urls ...string) []string {
 	return out
 }
 
-func (s *service) release(id string) {
+// ReleaseMedia tears down a single loopback proxy route by lease ID.
+func (s *Service) ReleaseMedia(id string) {
 	if release, ok := s.routes.LoadAndDelete(id); ok {
 		release.(func())()
 	}
 }
 
-func (s *service) resetMedia() {
+// ResetMedia closes the loopback proxy listener and idle HTTP connections.
+func (s *Service) ResetMedia() {
 	s.proxy.Close()
 	if s.client != nil && s.client.MediaClient() != nil {
 		s.client.MediaClient().CloseIdleConnections()
 	}
 }
 
-func (s *service) checkMediaAlive() bool {
+// CheckMediaAlive checks whether the loopback listener is still serving requests.
+func (s *Service) CheckMediaAlive() bool {
 	if s.proxy.Alive() {
 		return true
 	}
@@ -683,4 +818,9 @@ func (s *service) checkMediaAlive() bool {
 		s.client.MediaClient().CloseIdleConnections()
 	}
 	return false
+}
+
+// MediaGeneration returns the monotonic generation of the loopback proxy listener.
+func (s *Service) MediaGeneration() uint64 {
+	return s.proxy.Generation()
 }

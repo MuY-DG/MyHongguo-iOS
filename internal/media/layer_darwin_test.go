@@ -1,4 +1,4 @@
-//go:build !ios
+//go:build darwin && !ios
 
 package media
 
@@ -76,6 +76,9 @@ func TestLayerReleasesPixelsAndNativeObjects(t *testing.T) {
 	}
 	if live.Seeking() || live.Position() < 200*time.Millisecond {
 		t.Fatal("seek without pixel output did not resume")
+	}
+	if sample := live.SampleFrame(); sample == nil || sample.Rect.Dx() != 160 || sample.Rect.Dy() != 90 {
+		t.Fatal("auto crop could not sample the playing native layer")
 	}
 	for _, paused := range []bool{false, true} {
 		if paused {
@@ -223,6 +226,38 @@ func TestLayerMasksOnlyWhenCropped(t *testing.T) {
 			t.Fatalf("%d°, clip %v: bounds %v, mask %v, want %v and %v", step.turns*90, step.clip, bounds, maskFrame, step.bounds, step.mask)
 		}
 	}
+	// Mirrored (#923): the layer's x flips before it turns, and its mask, in
+	// the layer's own space, flips with it.
+	for _, step := range []struct {
+		clip   ui.Rect
+		turns  int
+		bounds layerRect
+		mask   layerRect
+	}{
+		{ui.Rect{X: 100, W: 300, H: 225}, 0, layerRect{W: 400, H: 225}, layerRect{W: 300, H: 225}},
+		{ui.Rect{Y: 100, W: 400, H: 125}, 1, layerRect{W: 225, H: 400}, layerRect{W: 125, H: 400}},
+	} {
+		var bounds, maskFrame layerRect
+		var m layerAffine
+		onMain(func() {
+			if err = layer.PlaceInFit(window, whole, step.clip, ui.Contain, 0, step.turns, true); err == nil {
+				bounds = objc.Send[layerRect](layer.layer, sel("bounds"))
+				m = objc.Send[layerAffine](layer.layer, sel("affineTransform"))
+				if mask := layer.layer.Send(sel("mask")); mask != 0 {
+					maskFrame = objc.Send[layerRect](mask, sel("frame"))
+				}
+			}
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if bounds != step.bounds || maskFrame != step.mask {
+			t.Fatalf("mirrored %d°, clip %v: bounds %v, mask %v, want %v and %v", step.turns*90, step.clip, bounds, maskFrame, step.bounds, step.mask)
+		}
+		if det := m.A*m.D - m.B*m.C; det >= 0 {
+			t.Fatalf("mirrored %d°: transform %+v keeps the picture's handedness", step.turns*90, m)
+		}
+	}
 	onMain(func() {
 		if objc.Send[bool](layer.layer, sel("respondsToSelector:"), sel("preferredDynamicRange")) {
 			if r := layer.layer.Send(sel("preferredDynamicRange")); r == 0 || objc.Send[string](r, sel("UTF8String")) != "high" {
@@ -309,5 +344,112 @@ func TestNeedsOrderAbovePagesMultiLayerZeroChurn(t *testing.T) {
 		if needsOrderAbovePages(closedSubviews, surface, v, afterClose) {
 			t.Fatalf("remaining layer %d churned after peer close", v)
 		}
+	}
+}
+
+// #558: AVPlayerLayer can report isReadyForDisplay before PlaceIn mounts it or
+// while hidden. Hidden must stay true until PlaceIn mounts/unhides atomically
+// with updated geometry, and Close must tear down cleanly without leaking.
+func TestLayerVisibilityLifecycleAcrossMountHideUnhideAndClose(t *testing.T) {
+	path, err := filepath.Abs("../../testdata/silent.mp4")
+	if err != nil {
+		t.Fatal(err)
+	}
+	live, err := OpenNative(t.Context(), "file://"+path, nil, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer live.Close()
+	if _, _, err := live.WaitReady(); err != nil {
+		t.Fatal(err)
+	}
+	onMain := func(fn func()) {
+		t.Helper()
+		done := make(chan struct{})
+		block := objc.NewBlock(func(_ objc.Block) { defer close(done); defer autorelease()(); fn() })
+		defer block.Release()
+		func() {
+			defer autorelease()()
+			objc.ID(objc.GetClass("NSOperationQueue")).Send(sel("mainQueue")).Send(sel("addOperationWithBlock:"), block)
+		}()
+		select {
+		case <-done:
+		case <-time.After(3 * time.Second):
+			t.Fatal("main queue did not execute video-layer operation")
+		}
+	}
+	if _, err := purego.Dlopen("/System/Library/Frameworks/AppKit.framework/AppKit", purego.RTLD_NOW|purego.RTLD_GLOBAL); err != nil {
+		t.Fatal(err)
+	}
+	var layer *Layer
+	onMain(func() { layer, err = live.NewLayer() })
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer onMain(layer.Close)
+
+	// Unmounted layer must report Hidden() even after AVPlayerLayer reports Ready().
+	for end := time.Now().Add(3 * time.Second); !layer.Ready(); time.Sleep(10 * time.Millisecond) {
+		if time.Now().After(end) {
+			t.Fatal("native layer never reported Ready")
+		}
+	}
+	if !layer.Hidden() || layer.VisibleIn(1) {
+		t.Fatalf("unmounted ready layer reported hidden=%v visible=%v, want hidden=true visible=false", layer.Hidden(), layer.VisibleIn(1))
+	}
+
+	const window = 1
+	var parent objc.ID
+	onMain(func() {
+		rect := layerRect{W: 400, H: 300}
+		parent = objc.ID(objc.GetClass("NSView")).Send(sel("alloc")).Send(sel("initWithFrame:"), rect)
+		layer.surface = objc.ID(objc.GetClass("NSView")).Send(sel("alloc")).Send(sel("initWithFrame:"), rect)
+		layer.view = objc.ID(objc.GetClass("NSView")).Send(sel("alloc")).Send(sel("initWithFrame:"), rect)
+		parent.Send(sel("addSubview:"), layer.view)
+		parent.Send(sel("addSubview:"), layer.surface)
+		layer.window = window
+	})
+	defer onMain(func() { parent.Send(sel("release")) })
+
+	first := ui.Rect{X: 0, Y: 0, W: 400, H: 225}
+	onMain(func() {
+		err = layer.PlaceIn(window, first, first, false, 12, 0)
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if layer.Hidden() || !layer.VisibleIn(window) || !layer.Ready() {
+		t.Fatalf("mounted layer state: hidden=%v visible=%v ready=%v", layer.Hidden(), layer.VisibleIn(window), layer.Ready())
+	}
+
+	// Hide marks the layer hidden immediately even though isReadyForDisplay stays true.
+	onMain(func() { layer.Hide(window) })
+	if !layer.Hidden() || layer.VisibleIn(window) {
+		t.Fatalf("hidden layer state: hidden=%v visible=%v", layer.Hidden(), layer.VisibleIn(window))
+	}
+
+	// Re-placing while hidden must update bounds and unhide atomically.
+	second := ui.Rect{X: 10, Y: 20, W: 320, H: 180}
+	var gotBounds layerRect
+	var isCAHidden bool
+	onMain(func() {
+		if err = layer.PlaceIn(window, second, second, true, 0, 0); err == nil {
+			gotBounds = objc.Send[layerRect](layer.layer, sel("bounds"))
+			isCAHidden = objc.Send[bool](layer.layer, sel("isHidden"))
+		}
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if layer.Hidden() || isCAHidden || !layer.VisibleIn(window) {
+		t.Fatalf("unhidden layer state: hidden=%v caHidden=%v visible=%v", layer.Hidden(), isCAHidden, layer.VisibleIn(window))
+	}
+	if want := (layerRect{W: 320, H: 180}); gotBounds != want {
+		t.Fatalf("unhidden layer bounds = %v, want %v", gotBounds, want)
+	}
+
+	onMain(layer.Close)
+	if !layer.Hidden() || layer.VisibleIn(window) || layer.Ready() {
+		t.Fatalf("closed layer state: hidden=%v visible=%v ready=%v", layer.Hidden(), layer.VisibleIn(window), layer.Ready())
 	}
 }

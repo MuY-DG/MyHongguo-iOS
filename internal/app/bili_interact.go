@@ -63,7 +63,7 @@ func (a *app) biliLoadPlayerInfo(bp *biliPlayer, cid int64) {
 		info, err := svc.PlayerInfo(ctx, bvid, cid)
 		cancel()
 		a.post(func() {
-			if a.bili != b || b.player != bp || bp.infoGen != gen {
+			if a.bili != b || !b.ownsPlayer(bp) || bp.infoGen != gen {
 				return
 			}
 			bp.infoLoading = false
@@ -82,6 +82,67 @@ func (a *app) biliLoadPlayerInfo(bp *biliPlayer, cid int64) {
 	}()
 }
 
+// --- 正在看 (/x/player/online/total, #784) ---
+
+// biliOnlineEvery is how often 正在看 is asked again while the video plays.
+const biliOnlineEvery = 45 * time.Second
+
+// biliOnline is 「N 人正在看」 for the part showing: B站's own words for the
+// number ("" while unknown or hidden), the part they are for, when they
+// were last asked for, and the ask in flight.
+type biliOnline struct {
+	total  string
+	cid    int64
+	at     time.Time
+	gen    int
+	cancel context.CancelFunc
+}
+
+// stop drops the ask in flight, to be asked again as the player shows.
+func (o *biliOnline) stop() {
+	if o.cancel != nil {
+		o.cancel()
+		o.cancel, o.at = nil, time.Time{}
+	}
+	o.gen++
+}
+
+// biliPollOnline runs as the player's stage is drawn, so a window
+// minimized, in the tray or closed asks nothing: each part asks once as it
+// shows, paused or not, then every biliOnlineEvery while it plays.
+func (a *app) biliPollOnline(bp *biliPlayer) {
+	b, o := a.bili, &bp.online
+	cid, bvid := bp.currentCID(), bp.video.BVID
+	if b == nil || b.svc == nil || cid <= 0 || !strings.HasPrefix(bvid, "BV") {
+		return
+	}
+	now := a.clockNow()
+	if cid == o.cid && (o.cancel != nil || !o.at.IsZero() && (bp.paused || bp.finished || now.Sub(o.at) < biliOnlineEvery)) {
+		return
+	}
+	if cid != o.cid {
+		o.stop()
+		o.total = ""
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), biliRequestTimeout)
+	o.gen++
+	o.cid, o.at, o.cancel = cid, now, cancel
+	gen, svc := o.gen, b.svc
+	go func() {
+		total, err := svc.OnlineTotal(ctx, bvid, cid)
+		cancel()
+		a.post(func() {
+			if o.gen != gen {
+				return
+			}
+			o.cancel = nil
+			if err == nil { // a failed ask keeps the number shown
+				o.total = total
+			}
+		})
+	}()
+}
+
 func (a *app) biliSelectSubtitle(bp *biliPlayer, idx int) {
 	b := a.bili
 	if b == nil || b.svc == nil || bp == nil {
@@ -92,7 +153,7 @@ func (a *app) biliSelectSubtitle(bp *biliPlayer, idx int) {
 		bp.subCues = nil
 		bp.subLoading = false
 		bp.subGen++
-		a.toast = "字幕已关闭"
+		a.biliNotify(bp, "字幕已关闭")
 		return
 	}
 	track := bp.subtitles[idx]
@@ -101,19 +162,19 @@ func (a *app) biliSelectSubtitle(bp *biliPlayer, idx int) {
 	bp.subLoading = true
 	bp.subGen++
 	gen, svc := bp.subGen, b.svc
-	a.toast = "字幕：" + track.Label
+	a.biliNotify(bp, "字幕："+track.Label)
 
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), biliRequestTimeout)
 		cues, err := svc.FetchSubtitle(ctx, track.URL)
 		cancel()
 		a.post(func() {
-			if a.bili != b || b.player != bp || bp.subGen != gen {
+			if a.bili != b || !b.ownsPlayer(bp) || bp.subGen != gen {
 				return
 			}
 			bp.subLoading = false
 			if err != nil {
-				a.toast = "加载字幕失败：" + err.Error()
+				a.biliNotify(bp, "加载字幕失败："+err.Error())
 				return
 			}
 			bp.subCues = cues
@@ -146,10 +207,12 @@ func (bp *biliPlayer) aiSubSource() aisub.StreamSource {
 }
 
 func (a *app) biliSubtitleMenu(c *ui.Context, bp *biliPlayer) {
-	nativeActive := !a.aiSub.on && bp.activeSubIdx >= 0 && bp.activeSubIdx < len(bp.subtitles)
-	active := a.aiSub.on || nativeActive
+	allowAI := bp.owner == nil
+	aiOn := allowAI && a.aiSub.on
+	nativeActive := !aiOn && bp.activeSubIdx >= 0 && bp.activeSubIdx < len(bp.subtitles)
+	active := aiOn || nativeActive
 	label := "字幕"
-	if a.aiSub.on {
+	if aiOn {
 		label = "AI 字幕"
 	} else if nativeActive {
 		label = "字幕 开"
@@ -164,31 +227,38 @@ func (a *app) biliSubtitleMenu(c *ui.Context, bp *biliPlayer) {
 	}
 	key := bp.aiSubKey()
 	barMenu(c, "bili-subtitle-menu", btn, &bp.subtitleOpen, 184, func() {
-		if choice(c, "关闭字幕", !a.aiSub.on && bp.activeSubIdx < 0).Clicked() {
+		if choice(c, "关闭字幕", !aiOn && bp.activeSubIdx < 0).Clicked() {
 			bp.subtitleOpen = false
-			a.setAISubEnabled(false, key)
+			if allowAI {
+				a.setAISubEnabled(false)
+			}
 			a.biliSelectSubtitle(bp, -1)
 		}
 		if len(bp.subtitles) == 0 && bp.needLoginSubtitle {
 			if choice(c, "扫码登录解锁 B 站字幕", false).Clicked() {
 				bp.subtitleOpen = false
+				a.biliFocusMainForBrowse()
 				a.biliOpenLogin()
 			}
 		}
 		for i, tr := range bp.subtitles {
-			if choice(c, biliFirstNonEmpty(tr.Label, tr.Lang), !a.aiSub.on && bp.activeSubIdx == i).Clicked() {
+			if choice(c, biliFirstNonEmpty(tr.Label, tr.Lang), !aiOn && bp.activeSubIdx == i).Clicked() {
 				bp.subtitleOpen = false
-				a.setAISubEnabled(false, key)
+				if allowAI {
+					a.preferNativeSubtitles(key)
+				}
 				a.biliSelectSubtitle(bp, i)
 			}
 		}
-		a.aiSubMenuItems(c, "bili-sub", key, func() { bp.subtitleOpen = false }, func() { a.biliSelectSubtitle(bp, -1) })
+		if allowAI {
+			a.aiSubMenuItems(c, "bili-sub", func() { bp.subtitleOpen = false }, func() { a.biliSelectSubtitle(bp, -1) })
+		}
 		a.subtitleSizeRow(c, "bili-sub-size")
 	})
 }
 
 func (a *app) biliSubtitleOverlay(c *ui.Context, bp *biliPlayer, at time.Duration, controlsVisible bool, stageH float32) {
-	if a.clear || bp == nil || bp.activeSubIdx < 0 || len(bp.subCues) == 0 {
+	if bp == nil || a.biliClear(bp.owner) || bp.activeSubIdx < 0 || len(bp.subCues) == 0 {
 		return
 	}
 	text := bili.ActiveSubtitle(bp.subCues, at)
@@ -216,6 +286,7 @@ func (a *app) biliRequireLogin(hint string) bool {
 		if hint != "" {
 			a.toast = hint
 		}
+		a.biliFocusMainForBrowse()
 		a.biliOpenLogin()
 		return false
 	}
@@ -253,7 +324,7 @@ func (a *app) biliLoadRelations(bp *biliPlayer) {
 		}
 		wg.Wait()
 		a.post(func() {
-			if a.bili != b || b.player != bp || bp.relGen != gen {
+			if a.bili != b || !b.ownsPlayer(bp) || bp.relGen != gen {
 				return
 			}
 			if rerr == nil {
@@ -281,23 +352,23 @@ func (a *app) biliToggleLike(bp *biliPlayer) {
 		err := svc.LikeVideo(ctx, bvid, target)
 		cancel()
 		a.post(func() {
-			if a.bili != b || b.player != bp {
+			if a.bili != b || !b.ownsPlayer(bp) {
 				return
 			}
 			bp.likeBusy = false
 			if err != nil {
-				a.toast = err.Error()
+				a.biliNotify(bp, err.Error())
 				return
 			}
 			bp.rel.Liked = target
 			if target {
 				bp.video.Stat.Like++
-				a.toast = "已点赞"
+				a.biliNotify(bp, "已点赞")
 			} else {
 				if bp.video.Stat.Like > 0 {
 					bp.video.Stat.Like--
 				}
-				a.toast = "已取消点赞"
+				a.biliNotify(bp, "已取消点赞")
 			}
 		})
 	}()
@@ -317,17 +388,17 @@ func (a *app) biliCoinVideo(bp *biliPlayer, count int) {
 		err := svc.CoinVideo(ctx, bvid, count, false)
 		cancel()
 		a.post(func() {
-			if a.bili != b || b.player != bp {
+			if a.bili != b || !b.ownsPlayer(bp) {
 				return
 			}
 			bp.coinBusy = false
 			if err != nil {
-				a.toast = err.Error()
+				a.biliNotify(bp, err.Error())
 				return
 			}
 			bp.rel.Coins = min(2, bp.rel.Coins+count)
 			bp.video.Stat.Coin += int64(count)
-			a.toast = fmt.Sprintf("已投 %d 枚硬币", count)
+			a.biliNotify(bp, fmt.Sprintf("已投 %d 枚硬币", count))
 		})
 	}()
 }
@@ -345,12 +416,12 @@ func (a *app) biliTripleVideo(bp *biliPlayer) {
 		rel, err := svc.TripleVideo(ctx, bvid)
 		cancel()
 		a.post(func() {
-			if a.bili != b || b.player != bp {
+			if a.bili != b || !b.ownsPlayer(bp) {
 				return
 			}
 			bp.tripleBusy = false
 			if err != nil {
-				a.toast = err.Error()
+				a.biliNotify(bp, err.Error())
 				return
 			}
 			if !bp.rel.Liked && rel.Liked {
@@ -363,7 +434,7 @@ func (a *app) biliTripleVideo(bp *biliPlayer) {
 				bp.video.Stat.Favorite++
 			}
 			bp.rel = rel
-			a.toast = "一键三连成功！"
+			a.biliNotify(bp, "一键三连成功！")
 		})
 	}()
 }
@@ -382,21 +453,21 @@ func (a *app) biliToggleFollow(bp *biliPlayer) {
 		err := svc.FollowAuthor(ctx, mid, target)
 		cancel()
 		a.post(func() {
-			if a.bili != b || b.player != bp {
+			if a.bili != b || !b.ownsPlayer(bp) {
 				return
 			}
 			bp.followBusy = false
 			if err != nil {
-				a.toast = err.Error()
+				a.biliNotify(bp, err.Error())
 				return
 			}
 			bp.following = target
 			if target {
 				bp.ownerFans++
-				a.toast = "已关注 " + bp.video.Owner.Name
+				a.biliNotify(bp, "已关注 "+bp.video.Owner.Name)
 			} else {
 				bp.ownerFans = max(0, bp.ownerFans-1)
-				a.toast = "已取消关注"
+				a.biliNotify(bp, "已取消关注")
 			}
 		})
 	}()
@@ -420,7 +491,7 @@ func (a *app) biliOpenFavDialog(bp *biliPlayer) {
 		folders, err := svc.FavFolders(ctx, aid)
 		cancel()
 		a.post(func() {
-			if a.bili != b || b.player != bp || !bp.favOpen {
+			if a.bili != b || !b.ownsPlayer(bp) || !bp.favOpen {
 				return
 			}
 			bp.favLoading = false
@@ -473,7 +544,7 @@ func (a *app) biliSaveFavFolders(bp *biliPlayer) {
 		err := svc.FavoriteVideo(ctx, aid, addIDs, delIDs)
 		cancel()
 		a.post(func() {
-			if a.bili != b || b.player != bp {
+			if a.bili != b || !b.ownsPlayer(bp) {
 				return
 			}
 			bp.favSaving = false
@@ -494,14 +565,14 @@ func (a *app) biliSaveFavFolders(bp *biliPlayer) {
 			}
 			if !wasFav && anySelected {
 				bp.video.Stat.Favorite++
-				a.toast = "已添加到收藏夹"
+				a.biliNotify(bp, "已添加到收藏夹")
 			} else if wasFav && !anySelected {
 				if bp.video.Stat.Favorite > 0 {
 					bp.video.Stat.Favorite--
 				}
-				a.toast = "已取消收藏"
+				a.biliNotify(bp, "已取消收藏")
 			} else {
-				a.toast = "收藏夹已更新"
+				a.biliNotify(bp, "收藏夹已更新")
 			}
 			bp.favOpen = false
 		})
@@ -557,6 +628,9 @@ func (a *app) biliWatchActionBar(c *ui.Context, bp *biliPlayer, compact bool) {
 		}
 		a.biliShareButton(c, bp, compact)
 		a.biliWatchDownloadButton(c, bp, compact)
+		if cover := bp.downloadCoverURL(); cover != "" && watchQuiet(c, "bili-act-cover", iconImage, "下载封面").Clicked() {
+			a.downloadCover(cover, platformBili, biliPipTitle(bp), bp.video.BVID, a.bili.img.fetch)
+		}
 	})
 }
 
@@ -586,7 +660,7 @@ func (a *app) biliVideoActions(c *ui.Context, bp *biliPlayer, compact bool) {
 			return
 		}
 		if bp.rel.Coins >= 2 {
-			a.toast = "已达到本视频投币上限（2 币）"
+			a.biliNotify(bp, "已达到本视频投币上限（2 币）")
 		} else {
 			bp.coinOpen = !bp.coinOpen
 		}
@@ -647,10 +721,10 @@ func (a *app) biliVideoActions(c *ui.Context, bp *biliPlayer, compact bool) {
 			ui.Icon(c, iconLater).Size(14, 14).TextColor(col)
 		})
 		if laterBtn.Clicked() {
-			a.biliAddWatchLater(bp.video.BVID)
+			a.biliAddWatchLaterFor(bp, bp.video.BVID)
 		}
 	} else if watchQuiet(c, "bili-act-later", iconLater, "稍后再看").Clicked() {
-		a.biliAddWatchLater(bp.video.BVID)
+		a.biliAddWatchLaterFor(bp, bp.video.BVID)
 	}
 }
 
@@ -676,10 +750,10 @@ func (a *app) biliShareButton(c *ui.Context, bp *biliPlayer, compact bool) {
 		share = watchQuiet(c, "bili-act-share", iconShare, "分享").Tooltip(tl(tip))
 	}
 	if share.Clicked() {
-		a.biliCopy(link, "已复制视频链接")
+		a.biliCopyFor(bp, link, "已复制视频链接")
 	}
 	if bvid != "" && share.RightClicked() {
-		a.biliCopy(bvid, "已复制 BV 号")
+		a.biliCopyFor(bp, bvid, "已复制 BV 号")
 	}
 }
 
@@ -710,11 +784,15 @@ func (bp *biliPlayer) shareLink() string {
 
 // biliCopy puts text on the clipboard and says so with done.
 func (a *app) biliCopy(text, done string) {
+	a.biliCopyFor(nil, text, done)
+}
+
+func (a *app) biliCopyFor(bp *biliPlayer, text, done string) {
 	if err := copyText(text); err != nil {
-		a.toast = "复制失败：" + err.Error()
+		a.biliNotify(bp, "复制失败："+err.Error())
 		return
 	}
-	a.toast = done
+	a.biliNotify(bp, done)
 }
 
 func watchStatCompact(c *ui.Context, key string, icon *ui.SVG, word, count string, active, busy bool) ui.Element {
@@ -768,10 +846,16 @@ func watchStat(c *ui.Context, key string, icon *ui.SVG, word, count string, acti
 
 func (a *app) biliFavDialog(c *ui.Context) {
 	b := a.bili
-	if a.mode != modeBili || b == nil || b.player == nil || !b.player.favOpen {
+	if a.mode != modeBili || b == nil {
 		return
 	}
-	bp := b.player
+	a.biliFavDialogFor(c, b.player)
+}
+
+func (a *app) biliFavDialogFor(c *ui.Context, bp *biliPlayer) {
+	if bp == nil || !bp.favOpen {
+		return
+	}
 	ui.DialogBase(c.Key("bili-fav"), &bp.favOpen, func(back, panel ui.Element) {
 		back.Background(ui.RGBA(0, 0, 0, 0.5))
 		panel.Width(340).MaxHeight(440).Padding(18, 20).Gap(12).Radius(16).
@@ -862,12 +946,12 @@ func (a *app) biliSendDanmaku(bp *biliPlayer) {
 		dmid, err := svc.SendDanmaku(ctx, aid, cid, at, text, 0xFFFFFF, 1)
 		cancel()
 		a.post(func() {
-			if a.bili != b || b.player != bp {
+			if a.bili != b || !b.ownsPlayer(bp) {
 				return
 			}
 			bp.dmSending = false
 			if err != nil {
-				a.toast = err.Error()
+				a.biliNotify(bp, err.Error())
 				return
 			}
 			bp.dmDraft = ""
@@ -882,36 +966,47 @@ func (a *app) biliSendDanmaku(bp *biliPlayer) {
 			bp.danmaku = append(bp.danmaku, bili.Danmaku{})
 			copy(bp.danmaku[idx+1:], bp.danmaku[idx:])
 			bp.danmaku[idx] = dm
-			a.toast = "弹幕已发送"
+			a.biliNotify(bp, "弹幕已发送")
 		})
 	}()
 }
 
-func (a *app) biliPostComment(bp *biliPlayer) {
-	if !a.biliRequireLogin("登录后可发表评论") || bp == nil || bp.comments == nil || bp.cmSending {
+func (a *app) biliPostComment(bp biliCommentPanel) {
+	if !a.biliRequireLogin("登录后可发表评论") || bp.comments == nil || bp.comments.sending {
 		return
 	}
 	msg := strings.TrimSpace(bp.cmDraft)
-	if msg == "" || bp.comments.aid <= 0 {
+	if msg == "" || bp.comments.oid <= 0 {
 		return
 	}
 	b := a.bili
-	bp.cmSending = true
-	aid := bp.comments.aid
+	kind, oid := bp.comments.commentType, bp.comments.oid
+	dyn, ok := b.svc.(bili.DynamicCommentInteractions)
+	if kind != 1 && !ok {
+		a.toast = "动态评论暂不可用"
+		return
+	}
+	bp.comments.sending = true
 	rootRPID, parentRPID := bp.cmReplyRoot, bp.cmReplyParent
 	f, svc := bp.comments, b.svc
 
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), biliRequestTimeout)
-		cm, err := svc.PostComment(ctx, aid, rootRPID, parentRPID, msg)
+		var cm bili.Comment
+		var err error
+		if kind == 1 {
+			cm, err = svc.PostComment(ctx, oid, rootRPID, parentRPID, msg)
+		} else {
+			cm, err = dyn.PostCommentByType(ctx, kind, oid, rootRPID, parentRPID, msg)
+		}
 		cancel()
 		a.post(func() {
-			if a.bili != b || b.player != bp {
+			if a.bili != b || !b.hasCommentPanel(bp) {
 				return
 			}
-			bp.cmSending = false
+			bp.comments.sending = false
 			if err != nil {
-				a.toast = err.Error()
+				a.biliNotify(bp.player, err.Error())
 				return
 			}
 			bp.cmDraft = ""
@@ -943,13 +1038,13 @@ func (a *app) biliPostComment(bp *biliPlayer) {
 				f.items = append([]bili.Comment{cm}, f.items...)
 				f.total++
 			}
-			a.toast = "评论已发布"
+			a.biliNotify(bp.player, "评论已发布")
 		})
 	}()
 }
 
 func (a *app) biliToggleCommentLike(f *biliCommentFeed, rpid int64) {
-	if !a.biliRequireLogin("登录后可点赞评论") || f == nil || f.aid <= 0 || rpid <= 0 {
+	if !a.biliRequireLogin("登录后可点赞评论") || f == nil || f.oid <= 0 || rpid <= 0 {
 		return
 	}
 	b := a.bili
@@ -957,13 +1052,23 @@ func (a *app) biliToggleCommentLike(f *biliCommentFeed, rpid int64) {
 	if cm == nil {
 		return
 	}
+	kind, oid, svc := f.commentType, f.oid, b.svc
+	dyn, ok := svc.(bili.DynamicCommentInteractions)
+	if kind != 1 && !ok {
+		a.toast = "动态评论暂不可用"
+		return
+	}
 	target := !cm.Liked
 	biliSetLiked(cm, target)
-	aid, svc := f.aid, b.svc
 
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), biliRequestTimeout)
-		err := svc.LikeComment(ctx, aid, rpid, target)
+		var err error
+		if kind == 1 {
+			err = svc.LikeComment(ctx, oid, rpid, target)
+		} else {
+			err = dyn.LikeCommentByType(ctx, kind, oid, rpid, target)
+		}
 		cancel()
 		if err == nil {
 			return

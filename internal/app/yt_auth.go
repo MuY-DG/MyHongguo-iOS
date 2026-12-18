@@ -2,6 +2,7 @@ package app
 
 import (
 	"context"
+	"log"
 	"net/url"
 	"os/exec"
 	"runtime"
@@ -399,8 +400,12 @@ func (a *app) ytAccountDialog(c *ui.Context) {
 // ytWebSignIn is the Cookie header of the YouTube sign-in made in the verify
 // page, "" without one. The TV login cannot pass YouTube's bot check of a
 // flagged proxy exit: its token is refused by the web player (2026-11-30).
-func ytWebSignIn() string {
-	cs, err := siteCookies("youtube.com")
+func (a *app) ytWebSignIn() string {
+	s, err := a.overseasCookieSession()
+	if err != nil {
+		return ""
+	}
+	cs, err := overseasCookies(s, "youtube.com")
 	if err != nil || !slices.ContainsFunc(cs, func(k mygo.Cookie) bool {
 		return k.Name == "SAPISID" || k.Name == "__Secure-3PSID"
 	}) {
@@ -413,6 +418,23 @@ func ytWebSignIn() string {
 	return strings.Join(parts, "; ")
 }
 
+// ytVerifyFirefoxUA is the user agent of Google's sign-in in WebView2.
+// Google refuses its sign-in in embedded Edge WebView2, whose own user
+// agent and client hints name it (MicrosoftEdge/WebView2Feedback#1647):
+// the page loads and takes the email, and 下一步 then goes nowhere (#956).
+// An overridden user agent also drops WebView2's client hints. Firefox ESR
+// 153's: Google also turns away browsers it finds out of date.
+const ytVerifyFirefoxUA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:153.0) Gecko/20100101 Firefox/153.0"
+
+// ytVerifyPageOptions are the page options of Google's sign-in on goos.
+// WKWebView already reads as Safari (safariUA), which Google accepts.
+func ytVerifyPageOptions(opts mygo.PageOptions, goos string) mygo.PageOptions {
+	if goos == "windows" {
+		opts.UserAgent = ytVerifyFirefoxUA
+	}
+	return opts
+}
+
 // ytOpenVerify shows Google's sign-in for YouTube in a page over the app,
 // and plays yp again once the page is back on YouTube signed in.
 func (a *app) ytOpenVerify(yp *ytPlayer) {
@@ -421,10 +443,12 @@ func (a *app) ytOpenVerify(yp *ytPlayer) {
 		return
 	}
 	watch := "https://www.youtube.com/watch?v=" + yp.video.ID
-	pageOpts := mygo.PageOptions{}
-	if runtime.GOOS == "darwin" {
-		pageOpts.UserAgentSuffix = safariUA
+	pageOpts, err := a.overseas.pageOptions()
+	if err != nil {
+		a.toast = "验证页打不开：" + err.Error()
+		return
 	}
+	pageOpts = ytVerifyPageOptions(pageOpts, runtime.GOOS)
 	v, err := a.win.NewWebView(mygo.WebViewOptions{
 		URL:  "https://accounts.google.com/ServiceLogin?service=youtube&hl=zh-CN&continue=" + url.QueryEscape(watch),
 		Page: pageOpts,
@@ -449,12 +473,17 @@ func (a *app) ytOpenVerify(yp *ytPlayer) {
 			if !open {
 				return
 			}
-			if !strings.HasPrefix(at, "https://www.youtube.com/") || ytWebSignIn() == "" {
+			if !strings.HasPrefix(at, "https://www.youtube.com/") || a.ytWebSignIn() == "" {
 				continue
 			}
 			a.post(func() {
 				if a.yt != y || y.verify != v {
 					return
+				}
+				if s := pageOpts.Session; s != nil {
+					if err := copyWebCookies(s, mygo.DefaultSession(), "youtube.com"); err != nil {
+						log.Printf("youtube: persist verification cookies: %v", err)
+					}
 				}
 				a.ytCloseVerify()
 				a.toast = "已登录 YouTube，正在重新载入"

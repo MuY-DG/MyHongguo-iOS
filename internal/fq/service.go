@@ -19,7 +19,14 @@ import (
 const (
 	maxCacheLimitMB        = math.MaxInt64 >> 20
 	defaultNovelCategoryID = "1"
+	audioToneCacheTTL      = 15 * time.Minute
+	audioToneCacheMax      = 64
 )
+
+type cachedAudioToneInfo struct {
+	info      *AudioToneInfo
+	fetchedAt time.Time
+}
 
 // ResolveDefaultCategoryTab picks the tab option matching defaultTab by value
 // first (openhongguo returns tab values like 8), falling back to slice index.
@@ -50,19 +57,24 @@ func cacheLimitMBToBytes(mb int) (int64, error) {
 // capabilities (discovery, search, SSR reading, PUA font fallback, shelf/bookmarks,
 // bounded disk cache, web session auth, external sidecar, and custom book sources).
 type Service struct {
-	httpClient    *http.Client
-	limiter       *HostLimiter
-	web           *webClient
-	ohg           *OHGCatalog
-	app           *appClient
-	commentApp    *appClient
-	commentOrigin string
-	store         *Store
-	cache         *DiskCache
-	auth          *AuthManager
-	sourceStore   *SourceStore
-	sourceClient  *SourceClient
-	now           func() time.Time
+	httpClient     *http.Client
+	limiter        *HostLimiter
+	web            *webClient
+	ohg            *OHGCatalog
+	app            *appClient
+	commentApp     *appClient
+	commentOrigin  string
+	store          *Store
+	cache          *DiskCache
+	scoreCache     *bookScoreCache
+	appScoreEnrich bool
+	auth           *AuthManager
+	sourceStore    *SourceStore
+	sourceClient   *SourceClient
+	now            func() time.Time
+
+	externalMu sync.RWMutex
+	external   map[string]ExternalSource
 
 	commentMu              sync.Mutex
 	commentFallbackProfile *appProfile
@@ -73,6 +85,9 @@ type Service struct {
 	progressMu            sync.Mutex
 	progressCooldownUntil time.Time
 	progressUploadWG      sync.WaitGroup
+
+	audioToneMu    sync.Mutex
+	audioToneCache map[string]cachedAudioToneInfo
 }
 
 // NewService creates a Service from cfg. Call DefaultConfig(dir) to start with
@@ -161,21 +176,30 @@ func NewService(cfg Config) (*Service, error) {
 		}
 	}
 
+	appScoreEnrich := app != nil && (strings.TrimSpace(cfg.AppAPIOrigin) != "" ||
+		(strings.TrimSpace(cfg.WebBaseURL) == "" &&
+			strings.TrimSpace(cfg.SearchBaseURL) == "" &&
+			cfg.OHGTransport == nil &&
+			strings.TrimSpace(cfg.OHGAPIOrigin) == ""))
+
 	return &Service{
-		httpClient:    hc,
-		limiter:       limiter,
-		web:           newWebClient(cfg.WebBaseURL, cfg.SearchBaseURL, hc, customHC, limiter, auth, ua, now),
-		ohg:           ohg,
-		app:           app,
-		commentApp:    commentApp,
-		commentOrigin: commentOrigin,
-		store:         store,
-		cache:         cache,
-		auth:          auth,
-		sourceStore:   sourceStore,
-		sourceClient:  NewSourceClient(limiter, ua, now),
-		now:           now,
-		sidecar:       sidecar,
+		httpClient:     hc,
+		limiter:        limiter,
+		web:            newWebClient(cfg.WebBaseURL, cfg.SearchBaseURL, hc, customHC, limiter, auth, ua, now),
+		ohg:            ohg,
+		app:            app,
+		commentApp:     commentApp,
+		commentOrigin:  commentOrigin,
+		store:          store,
+		cache:          cache,
+		scoreCache:     newBookScoreCache(cfg.Dir, now),
+		appScoreEnrich: appScoreEnrich,
+		auth:           auth,
+		sourceStore:    sourceStore,
+		sourceClient:   NewSourceClient(limiter, ua, now),
+		now:            now,
+		sidecar:        sidecar,
+		audioToneCache: make(map[string]cachedAudioToneInfo),
 	}, nil
 }
 
@@ -221,6 +245,254 @@ func (s *Service) getSidecar() *SidecarClient {
 	return s.sidecar
 }
 
+// MediaClient returns the configured HTTP client (including proxy settings)
+// for downloading Fanqie media streams such as official AI reading audio.
+func (s *Service) MediaClient() *http.Client {
+	return s.httpClient
+}
+
+// --- Official Fanqie AI Reading Audio ---
+
+func (s *Service) getCachedAudioToneInfo(bookID string) (*AudioToneInfo, bool) {
+	nowFn := s.now
+	if nowFn == nil {
+		nowFn = time.Now
+	}
+	now := nowFn()
+
+	s.audioToneMu.Lock()
+	defer s.audioToneMu.Unlock()
+	entry, ok := s.audioToneCache[bookID]
+	if !ok || entry.info == nil {
+		return nil, false
+	}
+	if now.Sub(entry.fetchedAt) >= audioToneCacheTTL {
+		delete(s.audioToneCache, bookID)
+		return nil, false
+	}
+	return entry.info.clone(), true
+}
+
+func (s *Service) putCachedAudioToneInfo(bookID string, info *AudioToneInfo) {
+	if bookID == "" || info == nil {
+		return
+	}
+	nowFn := s.now
+	if nowFn == nil {
+		nowFn = time.Now
+	}
+	now := nowFn()
+
+	s.audioToneMu.Lock()
+	defer s.audioToneMu.Unlock()
+	if s.audioToneCache == nil {
+		s.audioToneCache = make(map[string]cachedAudioToneInfo)
+	}
+	if _, exists := s.audioToneCache[bookID]; !exists && len(s.audioToneCache) >= audioToneCacheMax {
+		for k, entry := range s.audioToneCache {
+			if now.Sub(entry.fetchedAt) >= audioToneCacheTTL {
+				delete(s.audioToneCache, k)
+			}
+		}
+		if len(s.audioToneCache) >= audioToneCacheMax {
+			var oldestKey string
+			var oldestAt time.Time
+			first := true
+			for k, entry := range s.audioToneCache {
+				if first || entry.fetchedAt.Before(oldestAt) || (entry.fetchedAt.Equal(oldestAt) && k < oldestKey) {
+					oldestKey = k
+					oldestAt = entry.fetchedAt
+					first = false
+				}
+			}
+			if !first {
+				delete(s.audioToneCache, oldestKey)
+			}
+		}
+	}
+	s.audioToneCache[bookID] = cachedAudioToneInfo{
+		info:      info.clone(),
+		fetchedAt: now,
+	}
+}
+
+// AudioToneInfo returns the book-level AI reading tone panel, serving from an
+// in-memory 15-minute cache when fresh.
+func (s *Service) AudioToneInfo(ctx context.Context, bookID string) (*AudioToneInfo, error) {
+	bookID = strings.TrimSpace(bookID)
+	if err := ValidateStrictID(bookID); err != nil {
+		return nil, err
+	}
+	if s.app == nil {
+		return nil, ErrUnavailable
+	}
+	if cached, ok := s.getCachedAudioToneInfo(bookID); ok {
+		return cached, nil
+	}
+	info, err := s.app.AudioToneInfo(ctx, bookID)
+	if err != nil {
+		return nil, err
+	}
+	s.putCachedAudioToneInfo(bookID, info)
+	return info.clone(), nil
+}
+
+// AudioPlayInfo resolves one chapter's official AI reading stream and
+// unwrapped decryption key. When the requested tone is unavailable for the
+// book (code 101019), it refreshes the book's tone catalog and retries once
+// with the best available fallback tone.
+func (s *Service) AudioPlayInfo(ctx context.Context, bookID, itemID string, toneID int64) (*AudioPlayInfo, error) {
+	bookID = strings.TrimSpace(bookID)
+	itemID = strings.TrimSpace(itemID)
+	if err := ValidateStrictID(bookID); err != nil {
+		return nil, err
+	}
+	if err := ValidateStrictID(itemID); err != nil {
+		return nil, err
+	}
+	if s.app == nil {
+		return nil, ErrUnavailable
+	}
+
+	requestedTone := toneID
+	targetTone := toneID
+	if targetTone <= 0 {
+		targetTone = DefaultAudioToneID
+	}
+	var knownTones []AudioTone
+	if cached, ok := s.getCachedAudioToneInfo(bookID); ok && len(cached.TTSTones) > 0 {
+		knownTones = cached.TTSTones
+		if resolved, ok := ResolveAudioTone(cached.TTSTones, requestedTone); ok {
+			targetTone = resolved.ID
+		}
+	}
+
+	usedTone := targetTone
+	items, err := s.app.AudioPlayInfo(ctx, bookID, []string{itemID}, usedTone, "play")
+	if errors.Is(err, ErrToneNotFound) {
+		freshInfo, terr := s.app.AudioToneInfo(ctx, bookID)
+		if terr == nil && freshInfo != nil {
+			s.putCachedAudioToneInfo(bookID, freshInfo)
+			knownTones = freshInfo.TTSTones
+			if resolved, ok := ResolveAudioTone(freshInfo.TTSTones, requestedTone); ok && resolved.ID != targetTone {
+				usedTone = resolved.ID
+				items, err = s.app.AudioPlayInfo(ctx, bookID, []string{itemID}, usedTone, "play")
+			}
+		}
+	}
+	if errors.Is(err, ErrToneNotFound) {
+		// The book lists the tone but this chapter was never rendered in it,
+		// as with 成熟大叔音 past a book's first chapters.
+		err = fmt.Errorf("%w: %w", ErrNoChapterAudio, err)
+	}
+	if err != nil {
+		return nil, err
+	}
+	if len(items) == 0 {
+		return nil, ErrNotFound
+	}
+
+	item := items[0]
+	item.ToneID = usedTone
+	item.ToneTitle = AudioToneLabel(knownTones, usedTone)
+	return &item, nil
+}
+
+// AudioTimePoints fetches paragraph-to-audio alignment timestamps for one
+// chapter.
+func (s *Service) AudioTimePoints(ctx context.Context, bookID, itemID string, toneID int64) (*AudioTimePointSet, error) {
+	bookID = strings.TrimSpace(bookID)
+	itemID = strings.TrimSpace(itemID)
+	if err := ValidateStrictID(bookID); err != nil {
+		return nil, err
+	}
+	if err := ValidateStrictID(itemID); err != nil {
+		return nil, err
+	}
+	if s.app == nil {
+		return nil, ErrUnavailable
+	}
+	if toneID <= 0 {
+		toneID = DefaultAudioToneID
+	}
+	return s.app.AudioTimePoints(ctx, bookID, itemID, toneID)
+}
+
+// StreamTTSItem requests one page of Fanqie's official streaming TTS synthesis
+// (/reading/media/streamtts/item/) with the signed-in session cookies, or
+// anonymously when signed out: Fanqie serves a signed-out reader a tone only
+// for chapters without prebuilt audio, and answers 102049 for the rest, which
+// comes back as ErrAuthRequired. On an initial request (empty TaskID), when
+// the requested tone is unavailable for the book (code 101019), it refreshes
+// the book's tone catalog and retries once with the best available fallback
+// tone.
+func (s *Service) StreamTTSItem(ctx context.Context, req StreamTTSRequest) (*StreamTTSResponse, error) {
+	req.BookID = strings.TrimSpace(req.BookID)
+	req.ItemID = strings.TrimSpace(req.ItemID)
+	req.TaskID = strings.TrimSpace(req.TaskID)
+	if err := ValidateStrictID(req.BookID); err != nil {
+		return nil, err
+	}
+	if err := ValidateStrictID(req.ItemID); err != nil {
+		return nil, err
+	}
+	if s.app == nil {
+		return nil, ErrUnavailable
+	}
+	cookieHeader, _, signedIn := s.auth.activeSession()
+	var userID string
+	if signedIn {
+		userID = strings.TrimSpace(s.auth.Status().UserID)
+	}
+
+	requestedTone := req.ToneID
+	targetTone := req.ToneID
+	if targetTone <= 0 {
+		targetTone = DefaultAudioToneID
+	}
+	var knownTones []AudioTone
+	if cached, ok := s.getCachedAudioToneInfo(req.BookID); ok && len(cached.TTSTones) > 0 {
+		knownTones = cached.TTSTones
+		if req.TaskID == "" {
+			if resolved, ok := ResolveAudioTone(cached.TTSTones, requestedTone); ok {
+				targetTone = resolved.ID
+			}
+		}
+	}
+
+	usedTone := targetTone
+	reqCopy := req
+	reqCopy.ToneID = usedTone
+	resp, err := s.app.StreamTTSItem(ctx, reqCopy, cookieHeader, userID)
+	if errors.Is(err, ErrToneNotFound) && req.TaskID == "" {
+		freshInfo, terr := s.app.AudioToneInfo(ctx, req.BookID)
+		if terr == nil && freshInfo != nil {
+			s.putCachedAudioToneInfo(req.BookID, freshInfo)
+			knownTones = freshInfo.TTSTones
+			if resolved, ok := ResolveAudioTone(freshInfo.TTSTones, requestedTone); ok && resolved.ID != targetTone {
+				usedTone = resolved.ID
+				reqCopy.ToneID = usedTone
+				resp, err = s.app.StreamTTSItem(ctx, reqCopy, cookieHeader, userID)
+			}
+		}
+	}
+	if !signedIn && errors.Is(err, ErrStreamTTSAccountGate) {
+		return nil, fmt.Errorf("%w: %w", ErrAuthRequired, err)
+	}
+	if err != nil {
+		return nil, err
+	}
+
+	toneTitle := AudioToneLabel(knownTones, usedTone)
+	resp.ToneID = usedTone
+	resp.ToneTitle = toneTitle
+	if resp.OffAudio != nil {
+		resp.OffAudio.ToneID = usedTone
+		resp.OffAudio.ToneTitle = toneTitle
+	}
+	return resp, nil
+}
+
 // --- Discovery, Search, Ranks & Categories ---
 
 // Search queries novel.snssdk.com (filtering genre == "0") and falls back to
@@ -233,10 +505,12 @@ func (s *Service) Search(ctx context.Context, query string, offset, count int) (
 	}
 	res, err := s.web.Search(ctx, query, offset, count)
 	if err == nil && len(res.Items) > 0 {
+		s.enrichSummaries(ctx, res.Items)
 		return res, nil
 	}
 	if s.app != nil && ctx.Err() == nil {
 		if afb, aerr := s.app.Search(ctx, query, offset, count); aerr == nil && (err != nil || len(afb.Items) > 0) {
+			s.enrichSummaries(ctx, afb.Items)
 			return afb, nil
 		}
 	}
@@ -249,6 +523,7 @@ func (s *Service) Search(ctx context.Context, query string, offset, count int) (
 			cursor = strconv.Itoa(offset)
 		}
 		if fb, ferr := s.ohg.Search(ctx, query, cursor, count); ferr == nil {
+			s.enrichSummaries(ctx, fb.Items)
 			return fb, nil
 		}
 	}
@@ -279,6 +554,7 @@ func (s *Service) Discover(ctx context.Context, cursor string) (*SearchResult, e
 	if s.ohg != nil {
 		res, err := s.ohg.Discover(ctx, cursor)
 		if err == nil {
+			s.enrichSummaries(ctx, res.Items)
 			return res, nil
 		}
 		ohgErr = err
@@ -296,6 +572,7 @@ func (s *Service) Discover(ctx context.Context, cursor string) (*SearchResult, e
 		}
 		return nil, err
 	}
+	s.enrichSummaries(ctx, board.Items)
 	return &SearchResult{
 		Items:      board.Items,
 		Offset:     board.NextOffset,
@@ -310,6 +587,7 @@ func (s *Service) Discover(ctx context.Context, cursor string) (*SearchResult, e
 func (s *Service) Ranks(ctx context.Context) (*RanksResult, error) {
 	res, err := s.web.Ranks(ctx)
 	if err == nil {
+		s.enrichRankBoards(ctx, res.Boards)
 		return res, nil
 	}
 	if s.ohg != nil && ctx.Err() == nil {
@@ -318,6 +596,7 @@ func (s *Service) Ranks(ctx context.Context) (*RanksResult, error) {
 			out := &RanksResult{Categories: cats, SourceName: SourceOHG}
 			if len(cats) > 0 && cats[0].ID != "" {
 				if board, berr := s.ohg.RankRows(ctx, cats[0].ID, 0); berr == nil {
+					s.enrichSummaries(ctx, board.Items)
 					out.Boards = append(out.Boards, *board)
 				}
 			}
@@ -329,17 +608,32 @@ func (s *Service) Ranks(ctx context.Context) (*RanksResult, error) {
 
 // RecommendList queries Fanqie's /api/rank/recommend/list endpoint.
 func (s *Service) RecommendList(ctx context.Context, limit, offset int) (*RankBoard, error) {
-	return s.web.RecommendList(ctx, limit, offset)
+	board, err := s.web.RecommendList(ctx, limit, offset)
+	if err != nil {
+		return nil, err
+	}
+	s.enrichSummaries(ctx, board.Items)
+	return board, nil
 }
 
 // TopBookList queries Fanqie's /api/author/misc/top_book_list/v1/ endpoint.
 func (s *Service) TopBookList(ctx context.Context, limit, offset int) (*RankBoard, error) {
-	return s.web.TopBookList(ctx, limit, offset)
+	board, err := s.web.TopBookList(ctx, limit, offset)
+	if err != nil {
+		return nil, err
+	}
+	s.enrichSummaries(ctx, board.Items)
+	return board, nil
 }
 
 // PublicationList queries Fanqie's /api/node/publication/list endpoint.
 func (s *Service) PublicationList(ctx context.Context, pageIndex, pageCount int) (*RankBoard, error) {
-	return s.web.PublicationList(ctx, pageIndex, pageCount)
+	board, err := s.web.PublicationList(ctx, pageIndex, pageCount)
+	if err != nil {
+		return nil, err
+	}
+	s.enrichSummaries(ctx, board.Items)
+	return board, nil
 }
 
 // RankGroups returns ranking channels from openhongguo.
@@ -355,7 +649,12 @@ func (s *Service) RankRows(ctx context.Context, cellID string, offset int) (*Ran
 	if s.ohg == nil {
 		return nil, ErrUnavailable
 	}
-	return s.ohg.RankRows(ctx, cellID, offset)
+	board, err := s.ohg.RankRows(ctx, cellID, offset)
+	if err != nil {
+		return nil, err
+	}
+	s.enrichSummaries(ctx, board.Items)
+	return board, nil
 }
 
 // CategoryList queries Fanqie's top-level novel categories (/api/author/book/category_list/v0/).
@@ -391,8 +690,10 @@ func (s *Service) Categories(ctx context.Context, categoryID string) (*CategoryP
 		if landing.CategoryID == "" {
 			landing.CategoryID = categoryID
 		}
+		s.enrichSummaries(ctx, landing.Items)
 		return landing, nil
 	}
+	s.enrichSummaries(ctx, front.Items)
 	return front, nil
 }
 
@@ -405,7 +706,12 @@ func (s *Service) CategoryLanding(ctx context.Context, categoryID, tab string, f
 	if categoryID == "" {
 		categoryID = defaultNovelCategoryID
 	}
-	return s.ohg.CategoryLanding(ctx, categoryID, tab, filters, cursor)
+	pg, err := s.ohg.CategoryLanding(ctx, categoryID, tab, filters, cursor)
+	if err != nil {
+		return nil, err
+	}
+	s.enrichSummaries(ctx, pg.Items)
+	return pg, nil
 }
 
 // --- Book Detail, Directory, Reading & Font Fallback ---
@@ -417,17 +723,23 @@ func (s *Service) BookDetail(ctx context.Context, sourceID, bookID string) (*Boo
 	if isBuiltinSource(sourceID) {
 		detail, err := s.web.BookDetail(ctx, bookID)
 		if err == nil && detail != nil && strings.TrimSpace(detail.Title) != "" {
+			s.enrichBookDetail(ctx, detail)
 			return detail, nil
 		}
 		if !errors.Is(err, ErrInvalidID) && s.app != nil && ctx.Err() == nil {
 			if ad, aerr := s.app.BookDetail(ctx, bookID); aerr == nil {
+				s.enrichBookDetail(ctx, ad)
 				return ad, nil
 			}
 		}
 		if err == nil {
+			s.enrichBookDetail(ctx, detail)
 			return detail, nil
 		}
 		return nil, err
+	}
+	if ext, ok := s.externalSource(sourceID); ok {
+		return ext.BookDetail(ctx, bookID)
 	}
 	src, ok := s.sourceStore.Get(sourceID)
 	if !ok {
@@ -467,6 +779,8 @@ func (s *Service) Directory(ctx context.Context, sourceID, bookID string, refres
 		if dir == nil {
 			dir, err = s.web.Directory(ctx, bookID)
 		}
+	} else if ext, ok := s.externalSource(srcID); ok {
+		dir, err = ext.Directory(ctx, bookID)
 	} else {
 		src, ok := s.sourceStore.Get(srcID)
 		if !ok {
@@ -522,6 +836,8 @@ func (s *Service) Chapter(ctx context.Context, sourceID, bookID, itemID string, 
 		if ch == nil {
 			ch, err = s.chapterBuiltin(ctx, bookID, itemID)
 		}
+	} else if ext, ok := s.externalSource(srcID); ok {
+		ch, err = ext.Chapter(ctx, bookID, itemID)
 	} else {
 		src, ok := s.sourceStore.Get(srcID)
 		if !ok {
@@ -670,7 +986,15 @@ func makeSearchSnippet(text, lowerNeedle string, radius int) string {
 // --- Shelf, Progress & Bookmarks ---
 
 func (s *Service) AddToShelf(item ShelfItem) (ShelfItem, error) {
-	return s.store.AddToShelf(item)
+	item.Score = NormalizeBookScore(item.Score)
+	if item.Score == "" && isBuiltinSource(item.SourceID) {
+		item.Score = s.scoreCache.GetScore(item.BookID)
+	}
+	saved, err := s.store.AddToShelf(item)
+	if err == nil && saved.Score != "" && isBuiltinSource(saved.SourceID) {
+		s.scoreCache.Put(saved.BookID, saved.Score)
+	}
+	return saved, err
 }
 
 func (s *Service) RemoveFromShelf(sourceID, bookID string) error {
@@ -678,19 +1002,232 @@ func (s *Service) RemoveFromShelf(sourceID, bookID string) error {
 }
 
 func (s *Service) SetProgress(item ShelfItem) (ShelfItem, error) {
-	return s.store.SetProgress(item)
+	item.Score = NormalizeBookScore(item.Score)
+	if item.Score == "" && isBuiltinSource(item.SourceID) {
+		item.Score = s.scoreCache.GetScore(item.BookID)
+	}
+	saved, err := s.store.SetProgress(item)
+	if err == nil && saved.Score != "" && isBuiltinSource(saved.SourceID) {
+		s.scoreCache.Put(saved.BookID, saved.Score)
+	}
+	return saved, err
 }
 
 func (s *Service) GetShelfItem(sourceID, bookID string) (ShelfItem, bool) {
-	return s.store.GetShelfItem(sourceID, bookID)
+	it, ok := s.store.GetShelfItem(sourceID, bookID)
+	if ok && it.Score == "" && isBuiltinSource(it.SourceID) {
+		it.Score = s.scoreCache.GetScore(it.BookID)
+	}
+	return it, ok
 }
 
 func (s *Service) ListShelf() []ShelfItem {
-	return s.store.ListShelf()
+	items := s.store.ListShelf()
+	s.fillShelfScoresFromCache(items)
+	return items
+}
+
+func (s *Service) ListReadOf(sourceID string) []ShelfItem {
+	return s.store.ListReadOf(sourceID)
 }
 
 func (s *Service) ListRecent(limit int) []ShelfItem {
-	return s.store.ListRecent(limit)
+	items := s.store.ListRecent(limit)
+	s.fillShelfScoresFromCache(items)
+	return items
+}
+
+// RecordBookScore normalizes rawScore and persists it into both the score cache
+// (for built-in Fanqie books) and any matching shelf/recent store entry.
+func (s *Service) RecordBookScore(sourceID, bookID, rawScore string) string {
+	score := NormalizeBookScore(rawScore)
+	bookID = strings.TrimSpace(bookID)
+	if score == "" || bookID == "" {
+		return ""
+	}
+	if isBuiltinSource(sourceID) {
+		s.scoreCache.Put(bookID, score)
+	}
+	s.store.UpdateBookScore(sourceID, bookID, score)
+	return score
+}
+
+// EnrichShelfScores hydrates missing ratings for built-in Fanqie books on the
+// local bookshelf and recent reading list using cached scores first and one
+// batched multi-detail request for any uncached IDs.
+func (s *Service) EnrichShelfScores(ctx context.Context) int {
+	shelf := s.store.ListShelf()
+	recent := s.store.ListRecent(60)
+	seen := make(map[string]struct{}, len(shelf)+len(recent))
+	fromCache := make(map[string]string)
+	var missing []string
+
+	collect := func(items []ShelfItem) {
+		for _, it := range items {
+			if !isBuiltinSource(it.SourceID) || it.BookID == "" || NormalizeBookScore(it.Score) != "" {
+				continue
+			}
+			if _, dup := seen[it.BookID]; dup {
+				continue
+			}
+			seen[it.BookID] = struct{}{}
+			if cached, hit := s.scoreCache.Get(it.BookID); hit {
+				if cached != "" {
+					fromCache[it.BookID] = cached
+				}
+				continue
+			}
+			missing = append(missing, it.BookID)
+		}
+	}
+	collect(shelf)
+	collect(recent)
+
+	updated := 0
+	if len(fromCache) > 0 {
+		updated += s.store.UpdateBookScores(BuiltinSourceID, fromCache)
+	}
+	if len(missing) == 0 || !s.appScoreEnrich || ctx.Err() != nil {
+		return updated
+	}
+	bctx, cancel := context.WithTimeout(ctx, scoreEnrichBatchTimeout)
+	defer cancel()
+	fetched, err := s.app.FetchBookScores(bctx, missing)
+	if err != nil || len(fetched) == 0 {
+		return updated
+	}
+	s.scoreCache.PutBatch(fetched)
+	updated += s.store.UpdateBookScores(BuiltinSourceID, fetched)
+	return updated
+}
+
+func (s *Service) fillShelfScoresFromCache(items []ShelfItem) {
+	if s.scoreCache == nil {
+		return
+	}
+	for i := range items {
+		if items[i].Score != "" || !isBuiltinSource(items[i].SourceID) {
+			continue
+		}
+		if sc := s.scoreCache.GetScore(items[i].BookID); sc != "" {
+			items[i].Score = sc
+		}
+	}
+}
+
+func (s *Service) enrichBookDetail(ctx context.Context, detail *BookDetail) {
+	if detail == nil || !isBuiltinSource(detail.SourceID) || detail.BookID == "" {
+		return
+	}
+	detail.Score = NormalizeBookScore(detail.Score)
+	if detail.Score != "" {
+		s.scoreCache.Put(detail.BookID, detail.Score)
+		s.store.UpdateBookScore(BuiltinSourceID, detail.BookID, detail.Score)
+		return
+	}
+	if cached, hit := s.scoreCache.Get(detail.BookID); hit {
+		if cached != "" {
+			detail.Score = cached
+			s.store.UpdateBookScore(BuiltinSourceID, detail.BookID, cached)
+		}
+		return
+	}
+	if !s.appScoreEnrich || ctx.Err() != nil {
+		return
+	}
+	bctx, cancel := context.WithTimeout(ctx, scoreEnrichBatchTimeout)
+	defer cancel()
+	fetched, err := s.app.FetchBookScores(bctx, []string{detail.BookID})
+	if err != nil || len(fetched) == 0 {
+		return
+	}
+	s.scoreCache.PutBatch(fetched)
+	if sc := fetched[detail.BookID]; sc != "" {
+		detail.Score = sc
+		s.store.UpdateBookScore(BuiltinSourceID, detail.BookID, sc)
+	}
+}
+
+func (s *Service) enrichRankBoards(ctx context.Context, boards []RankBoard) {
+	if len(boards) == 0 {
+		return
+	}
+	var all []*BookSummary
+	for bi := range boards {
+		for ii := range boards[bi].Items {
+			all = append(all, &boards[bi].Items[ii])
+		}
+	}
+	s.enrichSummaryPtrs(ctx, all)
+}
+
+func (s *Service) enrichSummaries(ctx context.Context, items []BookSummary) {
+	if len(items) == 0 {
+		return
+	}
+	ptrs := make([]*BookSummary, len(items))
+	for i := range items {
+		ptrs[i] = &items[i]
+	}
+	s.enrichSummaryPtrs(ctx, ptrs)
+}
+
+func (s *Service) enrichSummaryPtrs(ctx context.Context, items []*BookSummary) {
+	if len(items) == 0 {
+		return
+	}
+	known := make(map[string]string)
+	seenMissing := make(map[string]struct{})
+	var missing []string
+
+	for _, b := range items {
+		if b == nil {
+			continue
+		}
+		b.Score = NormalizeBookScore(b.Score)
+		if !isBuiltinSource(b.SourceID) || b.BookID == "" {
+			continue
+		}
+		if b.Score != "" {
+			known[b.BookID] = b.Score
+			continue
+		}
+		if cached, hit := s.scoreCache.Get(b.BookID); hit {
+			if cached != "" {
+				b.Score = cached
+			}
+			continue
+		}
+		if _, dup := seenMissing[b.BookID]; !dup {
+			seenMissing[b.BookID] = struct{}{}
+			missing = append(missing, b.BookID)
+		}
+	}
+
+	if len(known) > 0 {
+		s.scoreCache.PutBatch(known)
+		s.store.UpdateBookScores(BuiltinSourceID, known)
+	}
+
+	if len(missing) == 0 || !s.appScoreEnrich || ctx.Err() != nil {
+		return
+	}
+	bctx, cancel := context.WithTimeout(ctx, scoreEnrichBatchTimeout)
+	defer cancel()
+	fetched, err := s.app.FetchBookScores(bctx, missing)
+	if err != nil || len(fetched) == 0 {
+		return
+	}
+	s.scoreCache.PutBatch(fetched)
+	s.store.UpdateBookScores(BuiltinSourceID, fetched)
+	for _, b := range items {
+		if b == nil || b.Score != "" || !isBuiltinSource(b.SourceID) {
+			continue
+		}
+		if sc := fetched[b.BookID]; sc != "" {
+			b.Score = sc
+		}
+	}
 }
 
 func (s *Service) AddBookmark(bm Bookmark) (Bookmark, error) {
@@ -728,6 +1265,30 @@ func (s *Service) AddCloudShelf(ctx context.Context, bookID string) error {
 
 func (s *Service) RemoveCloudShelf(ctx context.Context, bookID string) error {
 	return s.web.removeCloudShelf(ctx, bookID)
+}
+
+func (s *Service) ListVideoFavorites() []CloudVideoFavorite {
+	return s.store.ListVideoFavorites()
+}
+
+func (s *Service) FetchCloudVideoShelf(ctx context.Context) ([]CloudVideoFavorite, error) {
+	items, _, err := s.web.fetchCloudVideoShelf(ctx)
+	return items, err
+}
+
+func (s *Service) SyncCloudVideoShelf(ctx context.Context) ([]CloudVideoFavorite, error) {
+	items, _, err := s.web.fetchCloudVideoShelf(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if _, err := s.store.ReplaceCloudVideoFavorites(items); err != nil {
+		return nil, err
+	}
+	return s.store.ListVideoFavorites(), nil
+}
+
+func (s *Service) HydrateVideoFavorites(patches []CloudVideoFavorite) int {
+	return s.store.HydrateVideoFavorites(patches)
 }
 
 func (s *Service) FetchCloudProgress(ctx context.Context) ([]CloudProgress, error) {
@@ -818,7 +1379,9 @@ func (s *Service) SetAuthCookies(cookies map[string]string) (AuthStatus, error) 
 }
 
 func (s *Service) ClearAuth() error {
-	return s.auth.Clear()
+	err := s.auth.Clear()
+	_ = s.store.ClearCloudVideoFavorites()
+	return err
 }
 
 func (s *Service) MarkAuthExpired() error {

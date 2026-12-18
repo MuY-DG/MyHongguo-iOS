@@ -172,7 +172,7 @@ macOS 终端快捷方式（任选其一）:
 }
 
 func defaultCLIRegistry() *plugin.Registry {
-	if cfgDir, err := os.UserConfigDir(); err == nil && strings.TrimSpace(cfgDir) != "" {
+	if cfgDir, err := appUserConfigDir(); err == nil && strings.TrimSpace(cfgDir) != "" {
 		reg, err := plugin.NewRegistry(plugin.RegistryOptions{
 			PluginsDir: plugin.DefaultPluginsDir(cfgDir),
 			ProfileDir: filepath.Join(cfgDir, "Douyin"),
@@ -190,6 +190,8 @@ func defaultCLIRegistry() *plugin.Registry {
 // RunCLI handles terminal-only subcommands (--help, --version, plugin list/verify)
 // and rejects invalid CLI invocations before the GUI or single-instance lock starts.
 // When handled is false, main should continue to app.Run().
+// main calls InitRuntimePaths first, so a dev build's CLI works in Douyin-dev
+// as its window does. RunCLI itself changes no process-wide paths.
 func RunCLI(args []string, stdout, stderr io.Writer) (exitCode int, handled bool) {
 	return RunCLIWithRegistry(args, defaultCLIRegistry(), stdout, stderr)
 }
@@ -624,6 +626,7 @@ func parseCLIModeWithRegistry(token string, reg *plugin.Registry) (appMode, bool
 	case "xm", "xmly", "ximalaya", "myximalaya", "喜马拉雅":
 		return modeXimalaya, true
 	}
+	key = legacyModeName(key)
 	if reg != nil {
 		if m, ok := reg.FindByAlias(key); ok {
 			internPluginManifest(m)
@@ -930,7 +933,9 @@ func (a *app) cliRunSecondary(cmd CLICommand) {
 
 func (a *app) cliRunMode(cmd CLICommand) {
 	a.hubUI.open = false
-	if a.mode != cmd.Mode {
+	if cmd.Query != "" {
+		a.switchMainMode(cmd.Mode)
+	} else if a.mode != cmd.Mode {
 		a.switchMode(cmd.Mode)
 	}
 	switch cmd.Mode {

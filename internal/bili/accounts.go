@@ -34,6 +34,11 @@ func (a SavedAccount) IsVIP() bool {
 	return a.VIPStatus == 1 && a.VIPType > 0
 }
 
+// HasAppAuth reports whether this saved account holds a non-expired App OAuth access_key.
+func (a SavedAccount) HasAppAuth() bool {
+	return a.Session.HasAppAuth(time.Now())
+}
+
 // DisplayName returns a user-facing label for this account.
 func (a SavedAccount) DisplayName() string {
 	if s := strings.TrimSpace(a.Name); s != "" {
@@ -215,35 +220,42 @@ func (c *Client) loadSavedAccounts() {
 					if activeIdx >= 0 {
 						c.activeMID = valid[activeIdx].MID
 						c.session = valid[activeIdx].Session
-						c.saveSessionLocked()
 					}
-					return
 				}
 			}
 		}
 	}
 
-	// Legacy single-account migration from bilibili-session.json.
-	sessPath := c.sessionFile()
-	if sessPath == "" {
+	// Every change to the active session rewrites bilibili-session.json, so a
+	// valid one that differs was written from outside: a legacy profile, an
+	// import or a companion sync (#741). It is the newer login.
+	if s, ok := c.readSessionFile(); ok && s.SESSDATA != c.session.SESSDATA {
+		c.session, c.activeMID = s, ""
+		if sessionMID(s) != "" {
+			c.upsertAccountLocked(s, true)
+			c.saveAccountsLocked()
+		}
 		return
 	}
-	data, err := os.ReadFile(sessPath)
+	if c.activeMID != "" {
+		c.saveSessionLocked()
+	}
+}
+
+func (c *Client) readSessionFile() (Session, bool) {
+	path := c.sessionFile()
+	if path == "" {
+		return Session{}, false
+	}
+	data, err := os.ReadFile(path)
 	if err != nil {
-		return
+		return Session{}, false
 	}
 	var s Session
 	if json.Unmarshal(data, &s) != nil || !sessionValid(s) {
-		return
+		return Session{}, false
 	}
-	c.session = s
-	if mid := sessionMID(s); mid != "" {
-		saved := savedAccountFromSession(s, c.now())
-		c.session = saved.Session
-		c.activeMID = mid
-		c.accounts = []SavedAccount{saved}
-		c.saveAccountsLocked()
-	}
+	return s, true
 }
 
 func (c *Client) saveAccountsLocked() {
@@ -304,6 +316,14 @@ func (c *Client) upsertAccountLocked(s Session, makeActive bool) {
 		if next.Coins == 0 && prev.Coins != 0 && s.Account.MID == 0 {
 			next.Coins = prev.Coins
 			next.Session.Account.Coins = prev.Coins
+		}
+		if strings.TrimSpace(next.Session.RefreshToken) == "" && strings.TrimSpace(prev.Session.RefreshToken) != "" {
+			next.Session.RefreshToken = prev.Session.RefreshToken
+		}
+		if strings.TrimSpace(next.Session.AccessKey) == "" && strings.TrimSpace(prev.Session.AccessKey) != "" {
+			next.Session.AccessKey = prev.Session.AccessKey
+			next.Session.AppRefreshToken = prev.Session.AppRefreshToken
+			next.Session.AppTokenExpiresAt = prev.Session.AppTokenExpiresAt
 		}
 		c.accounts[idx] = next
 	} else {

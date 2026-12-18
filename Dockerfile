@@ -5,6 +5,8 @@ FROM --platform=$BUILDPLATFORM ${GO_IMAGE} AS builder
 
 ARG TARGETOS
 ARG TARGETARCH
+ARG GOPROXY=https://proxy.golang.org,direct
+ENV GOPROXY=${GOPROXY}
 
 WORKDIR /src
 
@@ -12,12 +14,22 @@ COPY go.mod go.sum ./
 RUN go mod download
 
 COPY . .
-RUN CGO_ENABLED=0 GOOS=${TARGETOS:-linux} GOARCH=${TARGETARCH:-amd64} \
-	go build -trimpath -ldflags="-s -w" -o /out/mydouyin-companion ./cmd/mydouyin-companion
+ARG COMPANION_VERSION=""
+RUN COMPANION_VERSION=${COMPANION_VERSION:-$(awk -F '"' '/"version"/ {print $4; exit}' mygo.json)} && \
+	test -n "$COMPANION_VERSION" && CGO_ENABLED=0 GOOS=${TARGETOS:-linux} GOARCH=${TARGETARCH:-amd64} \
+	go build -trimpath -ldflags="-s -w -X douyin/internal/companiond.Version=${COMPANION_VERSION}" -o /out/mydouyin-companion ./cmd/mydouyin-companion
 
 FROM ${RUNTIME_IMAGE}
 
-RUN apt-get update \
+ARG APT_MIRROR=""
+
+RUN if [ -n "${APT_MIRROR}" ] && [ -f /etc/apt/sources.list ]; then \
+		mirror="${APT_MIRROR#http://}"; \
+		mirror="${mirror#https://}"; \
+		mirror="${mirror%/}"; \
+		sed -i -E "s|https?://(archive|ports|security)\.ubuntu\.com|http://${mirror}|g" /etc/apt/sources.list; \
+	fi \
+	&& apt-get update \
 	&& apt-get install -y --no-install-recommends ca-certificates curl tzdata \
 	&& rm -rf /var/lib/apt/lists/* \
 	&& groupadd -f -g 10001 mydouyin \
@@ -27,7 +39,10 @@ RUN apt-get update \
 
 COPY --from=builder /out/mydouyin-companion /usr/local/bin/mydouyin-companion
 
+# HOME=/data: a `user:` UID with no passwd entry would otherwise get HOME=/,
+# and the TVBox engine caches spider jars under ~/.xiugou_tv_companion.
 ENV MYDOUYIN_DATA_DIR=/data \
+	HOME=/data \
 	MYDOUYIN_COMPANION_PORT=43220 \
 	MYDOUYIN_ADMIN_ADDR=0.0.0.0:43221 \
 	TZ=Asia/Shanghai

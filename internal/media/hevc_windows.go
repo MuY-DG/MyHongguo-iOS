@@ -11,6 +11,8 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -36,21 +38,25 @@ func SupportsAV1Hardware() bool { return false }
 func SABRSupportsAV1() bool { return av1Hardware() }
 
 var av1Hardware = sync.OnceValue(func() bool {
-	var ok bool
-	runInMTA(func() {
-		ok = mfDecoderInstalled(mfVideoFormatAV1) && d3d11DecodeProfile(d3d11DecoderProfileAV1Profile0)
-	})
-	return ok
+	return probeHardware(mfVideoFormatAV1, d3d11DecoderProfileAV1Profile0)
 })
 
 var hevcHardware = sync.OnceValue(func() bool {
+	return probeHardware(mfVideoFormatHEVC, d3d11DecoderProfileHEVCMain, d3d11DecoderProfileHEVCMain10)
+})
+
+func probeHardware(subtype mfGUID, profiles ...mfGUID) bool {
+	finish := playback.beginJob()
+	if finish == nil {
+		return false
+	}
+	defer finish()
 	var ok bool
 	runInMTA(func() {
-		ok = mfDecoderInstalled(mfVideoFormatHEVC) &&
-			(d3d11DecodeProfile(d3d11DecoderProfileHEVCMain) || d3d11DecodeProfile(d3d11DecoderProfileHEVCMain10))
+		ok = mfDecoderInstalled(subtype) && slices.ContainsFunc(profiles, d3d11DecodeProfile)
 	})
 	return ok
-})
+}
 
 var (
 	dllD3D11              = syscall.NewLazyDLL("d3d11.dll")
@@ -78,18 +84,19 @@ func mfDecoderInstalled(subtype mfGUID) bool {
 	input := struct{ major, sub mfGUID }{mfMediaTypeVideo, subtype}
 	var activates uintptr
 	var n uint32
-	// The x64 ABI passes the 16-byte category GUID by reference.
-	hr, _, _ := procMFTEnumEx.Call(uintptr(unsafe.Pointer(&mftCategoryVideoDecoder)), flags,
-		uintptr(unsafe.Pointer(&input)), 0, uintptr(unsafe.Pointer(&activates)), uintptr(unsafe.Pointer(&n)))
-	if mfFailed(hr) || activates == 0 {
+	hr := callMFTEnumExForArch(runtime.GOARCH, procMFTEnumEx.Call, mftCategoryVideoDecoder, flags,
+		unsafe.Pointer(&input), nil, &activates, &n)
+	if activates != 0 {
+		defer procCoTaskMemFree.Call(activates)
+	}
+	if mfFailed(hr) || activates == 0 || n == 0 {
 		return false
 	}
 	for i := range uintptr(n) {
 		activate := *(*uintptr)(unsafe.Add(mfCPtr(activates), i*unsafe.Sizeof(uintptr(0))))
 		mfRelease(&activate)
 	}
-	procCoTaskMemFree.Call(activates)
-	return n > 0
+	return true
 }
 
 // d3d11DecodeProfile reports whether the default adapter's video device

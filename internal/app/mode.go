@@ -5,6 +5,7 @@ import (
 	"context"
 	"path/filepath"
 	"runtime"
+	"runtime/debug"
 	"slices"
 	"strconv"
 	"strings"
@@ -112,10 +113,17 @@ func parseBuiltinAppMode(s string) (appMode, bool) {
 	return modeDouyin, false
 }
 
+// legacyModeNames maps names that settings saved for former built-in modes
+// to the plugin that replaced them.
+var legacyModeNames = map[string]string{
+	"myweread": "weread", // MyWXRead's desktop face, now only the weread plugin
+}
+
 func parseModeWith(s string, reg *plugin.Registry) appMode {
 	if m, ok := parseBuiltinAppMode(s); ok {
 		return m
 	}
+	s = legacyModeName(s)
 	if reg != nil {
 		if pm, ok := reg.FindByAlias(s); ok {
 			internPluginManifest(pm)
@@ -302,12 +310,15 @@ func (a *app) ensureHG() *hgApp {
 		res, _ = hg.NewReservationStore("")
 	}
 	h.res = res
-	for _, ch := range hgDiscoverChannels {
-		a.loadHGDiscoverCache(h, ch)
-	}
-	a.hgPrefetchOrbitCovers(h)
-	a.hgPrefetchDiscoverCovers(h, hgDiscoverChannels[0])
 	a.hg = h
+	// Split view can load Discover before the main window checks cloud data.
+	if api := a.hgAccount(); api == nil || !api.LoggedIn() {
+		for _, ch := range hgDiscoverChannels {
+			a.loadHGDiscoverCache(h, ch)
+		}
+		a.hgPrefetchOrbitCovers(h)
+		a.hgPrefetchDiscoverCovers(h, hgDiscoverChannels[0])
+	}
 	return h
 }
 
@@ -346,6 +357,7 @@ func (a *app) reconfigureHG() {
 		return
 	}
 	a.hg.svc, a.hg.cfg, a.hg.err = svc, cfg, ""
+	a.hgAccount()
 	a.hg.initImages(a)
 	a.hgRetryIfErrored()
 }
@@ -388,9 +400,13 @@ func (a *app) hgSuspend() {
 		if a.hg.player != nil {
 			hp := a.hg.player
 			a.hgCheckpoint(true)
+			if hp.pl.vp != nil && !hp.finished {
+				hp.resume = hp.currentPos()
+			}
 			hp.releasePlayer()
 			hp.closePrefetch()
 		}
+		a.hgFlushDeferredUploads(a.hg, a.hg.auth.gen)
 		a.hg.img.clear()
 	}
 	a.dropPicture(modeHongguo)
@@ -400,6 +416,7 @@ func (a *app) hgSuspend() {
 func (a *app) hgClose() {
 	a.hgSuspend()
 	if a.hg != nil {
+		a.hgFlushSyncUploads(hgCloseFlushTimeout)
 		a.hg.discardStack()
 		if a.hg.hist != nil {
 			_ = a.hg.hist.Flush()
@@ -434,6 +451,9 @@ func (a *app) ensureBili() *biliApp {
 	}
 	cfg := a.biliConfig()
 	b := newBiliApp(cfg)
+	if a.biliSidebar.hidden["home"] {
+		b.root = a.firstBiliRoot()
+	}
 	newSvc := a.newBiliService
 	if newSvc == nil {
 		newSvc = func(c bili.Config) bili.Service {
@@ -450,6 +470,7 @@ func (a *app) ensureBili() *biliApp {
 // keeping the player page on the stack so returning resumes cleanly.
 func (a *app) biliSuspend() {
 	if a.bili != nil {
+		a.bili.stopPreview()
 		a.biliCloseLogin()
 		a.bili.accountOpen = false
 		if a.bili.player != nil {
@@ -463,13 +484,19 @@ func (a *app) biliSuspend() {
 		if a.bili.live != nil {
 			a.bili.live.closeAll()
 		}
-		a.bili.img.clear()
+		if !a.biliHasWindows() {
+			a.bili.img.clear()
+		}
 	}
 	a.dropPicture(modeBili)
 }
 
 // biliClose cleans up Bilibili resources on window close.
 func (a *app) biliClose() {
+	if a.biliCDN.cancel != nil {
+		a.biliCDN.cancel()
+	}
+	a.biliCloseAllWindows()
 	a.biliSuspend()
 	a.bili = nil
 }
@@ -487,7 +514,7 @@ func (a *app) ytConfig() yt.Config {
 		ProxyURL:   strings.TrimSpace(a.proxyURL),
 		AllowAV1:   ytSupportsAV1Hardware(),
 		PreferH264: !ytSupportsAV1Hardware(),
-		WebCookies: ytWebSignIn,
+		WebCookies: a.ytWebSignIn,
 	}
 }
 
@@ -647,6 +674,7 @@ func (a *app) ensureTV() *tvApp {
 // MyTV mode, keeping the player page on the stack so returning resumes.
 func (a *app) tvSuspend() {
 	if a.tv != nil {
+		a.tvClosePanLogin()
 		a.tv.subDialogOpen = false
 		a.tv.siteMenuOpen = false
 		a.tvCheckpoint(true)
@@ -706,6 +734,10 @@ func (a *app) ensureFQ() *fqApp {
 	}
 	cfg := a.fqConfig()
 	f := newFQApp(cfg)
+	// Publish a.fq before newSvc(cfg) because reading OS secrets via
+	// mygo.Secrets pumps the native event loop on the main thread and may
+	// trigger a reentrant fqView() frame before newSvc returns.
+	a.fq = f
 	newSvc := a.newFQService
 	if newSvc == nil {
 		newSvc = fq.NewService
@@ -718,7 +750,6 @@ func (a *app) ensureFQ() *fqApp {
 		f.initImages(a)
 		f.reloadLocal()
 	}
-	a.fq = f
 	return f
 }
 
@@ -770,15 +801,27 @@ func (a *app) ensureXM() *xmApp {
 	return x
 }
 
+// modeAutoPlaysOnEnter reports whether entering m immediately starts playing
+// feed video/audio without the user picking a card first.
+func modeAutoPlaysOnEnter(m appMode) bool {
+	return m == modeDouyin || m == modeTikTok
+}
+
 func (a *app) xmSuspend() {
+	a.xmSuspendKeepAudio(a.xmBgActive())
+}
+
+func (a *app) xmSuspendKeepAudio(keepAudio bool) {
 	if a.xm != nil {
 		a.xmCloseLogin()
 		a.xm.accountOpen = false
 		a.xm.manuscriptOpen = false
 		a.xm.commentsOpen = false
 		a.xmCheckpoint(true)
-		a.xmSuspendAudio()
-		a.xmClearNowPlaying(a.xm)
+		if !keepAudio {
+			a.xmSuspendAudio()
+			a.syncNowPlaying()
+		}
 		if a.xm.img != nil {
 			a.xm.img.clear()
 		}
@@ -790,7 +833,7 @@ func (a *app) xmSuspend() {
 }
 
 func (a *app) xmClose() {
-	a.xmSuspend()
+	a.xmSuspendKeepAudio(false)
 	if a.xm != nil && a.xm.svc != nil {
 		_ = a.xm.svc.Close()
 	}
@@ -800,8 +843,26 @@ func (a *app) xmClose() {
 // switchMode transitions cleanly between built-in modes and registered plugins,
 // releasing active media from the outgoing mode and lazily initializing the target mode.
 func (a *app) switchMode(next appMode) {
+	returningToBili := next == modeBili && a.mode != modeBili
+	a.changeMainMode(next, true)
+	if returningToBili && a.biliMultiWindow() && !a.settingsSave.biliFocusMainOnReturn {
+		if bw := a.bili.recentWindow(); bw != nil {
+			focusBiliOSWindow(bw)
+		}
+	}
+}
+
+// Explicit navigation (browse, search, downloads) keeps the main window in front.
+func (a *app) switchMainMode(next appMode) {
+	a.changeMainMode(next, false)
+}
+
+func (a *app) changeMainMode(next appMode, returning bool) {
 	a.brandMenuOpen = false
 	if next == a.mode && (!next.isPlugin() || a.resolvePluginID(next) == a.activePluginID) {
+		if !returning {
+			a.applyModeStage(modeMemory{})
+		}
 		return
 	}
 	if next == modeTikTok && a.ensureTikTokClient() == nil {
@@ -809,7 +870,7 @@ func (a *app) switchMode(next appMode) {
 	}
 	a.closeAISubSession()
 	a.sheet, a.notes, a.dms = nil, nil, nil
-	a.sugSeq++
+	a.cancelSuggestions()
 	a.ttWeb.layout = false
 	a.shareOpen, a.moreOpen, a.qualityOpen, a.speedOpen, a.volumeOpen, a.dmSettingsOpen = false, false, false, false, false, false
 	a.orbit.hotOpen = false
@@ -818,9 +879,7 @@ func (a *app) switchMode(next appMode) {
 	if a.liveChat != nil {
 		a.liveChat.gifts.open = false
 	}
-	if a.theater || a.fullScreen() {
-		a.setFullScreen(false)
-	}
+	a.rememberModeStage()
 
 	out := a.mode
 	if a.split.on && next == a.split.side { // 分屏: the side's mode comes here, this one goes beside it
@@ -862,10 +921,19 @@ func (a *app) switchMode(next appMode) {
 		a.win.SetTitle(tl(a.windowTitle()))
 	}
 	a.syncSplitWindowTitle()
-	a.enterMode(next)
+	a.resumeMainMode(next, returning)
 	if a.isShortVideo() && len(a.pages) > 0 {
 		a.paused = a.cur().paused
 		a.fill()
+	}
+	if a.mode != modeXimalaya && a.xmBgActive() {
+		if modeAutoPlaysOnEnter(a.mode) || a.otherModeAudioPlaying() {
+			a.xmSetPaused(true)
+		} else {
+			a.xmSyncBgLoop()
+		}
+	} else if a.mode == modeXimalaya {
+		a.xmSyncBgLoop()
 	}
 	a.applyRate() // a.pages may now be the other short mode's, at its own speed (#217)
 	if a.split.on {
@@ -873,7 +941,44 @@ func (a *app) switchMode(next appMode) {
 		a.redrawerMode(next)
 	}
 	a.saveSettings()
+	a.scheduleHeapTrim()
+	a.syncNowPlaying() // the media keys go to what the new mode plays (#786)
 	a.redraw()
+}
+
+// releaseIdleWebViews destroys background WebViews that have no active eval,
+// login modal, or pinned layout so hidden windows do not keep WebContent alive.
+func (a *app) releaseIdleWebViews() {
+	if a.web.warmIdle() && (a.sheet == nil || !a.signedIn) {
+		a.web.destroy()
+	}
+	if a.ttWeb.warmIdle() {
+		a.ttWeb.destroy()
+	}
+	if a.ytWeb.warmIdle() {
+		a.ytWeb.destroy()
+	}
+	a.destroyGuestLiveSignerIfIdle()
+}
+
+// scheduleHeapTrim coalesces an asynchronous FreeOSMemory pass after dropping
+// an outgoing mode's bitmaps or hiding the window to the tray. Headless unit
+// tests skip OS scavenging unless heapTrimFn is explicitly set.
+func (a *app) scheduleHeapTrim() {
+	fn := a.heapTrimFn
+	if fn == nil {
+		if a.win == nil {
+			return
+		}
+		fn = debug.FreeOSMemory
+	}
+	if !a.heapTrimBusy.CompareAndSwap(false, true) {
+		return
+	}
+	go func() {
+		defer a.heapTrimBusy.Store(false)
+		fn()
+	}()
 }
 
 const modeCount = int(modePlugin) + 1
@@ -1278,18 +1383,28 @@ func parseModeLayout(order, hidden []string) modeLayout {
 	return parseModeLayoutWithRegistry(order, hidden, nil)
 }
 
+// legacyModeName trims a saved mode name and renames a former built-in mode
+// to its plugin, so saved order and hiding carry over.
+func legacyModeName(raw string) string {
+	s := strings.TrimSpace(raw)
+	if id, ok := legacyModeNames[strings.ToLower(s)]; ok {
+		return id
+	}
+	return s
+}
+
 func parseModeLayoutWithRegistry(order, hidden []string, reg *plugin.Registry) modeLayout {
 	l := modeLayout{reg: reg}
 	seenOrder := map[string]bool{}
 	for _, raw := range order {
-		s := strings.TrimSpace(raw)
+		s := legacyModeName(raw)
 		if s != "" && !seenOrder[s] {
 			seenOrder[s] = true
 			l.order = append(l.order, s)
 		}
 	}
 	for _, raw := range hidden {
-		s := strings.TrimSpace(raw)
+		s := legacyModeName(raw)
 		if s != "" {
 			if l.hidden == nil {
 				l.hidden = map[string]bool{}
@@ -1381,6 +1496,10 @@ func (a *app) enterMode(m appMode) {
 	case modeBili:
 		a.ensureBili()
 		a.biliEnsureActiveLoaded()
+		if lp := a.bili.live; a.biliLivePlaying() && lp != nil && lp.pl.vp == nil && !lp.loading {
+			a.biliLoadLiveStream(lp)
+			a.biliConnectLiveWS(lp)
+		}
 	case modeYouTube:
 		a.ensureYT()
 		a.ytEnsureActiveLoaded()
@@ -1449,21 +1568,35 @@ func (a *app) brandMenuLeft() float32 {
 
 const brandHoverLinger = 220 * time.Millisecond
 
-// brandSwitcher renders the unified top-left brand pill button that opens the
-// mode-switching popover menu, plus compact sibling quick-tab pill(s) on hover
-// when the active mode belongs to a multi-mode group. Keeping brand-switcher
-// as the first child of a zero-padded Row preserves exact X == a.brandMenuLeft().
+// brandSwitcher renders direct actions for one visible mode, or the top-left
+// mode switcher with sibling tabs on hover for multiple visible modes.
 func (a *app) brandSwitcher(c *ui.Context) {
+	groups := a.visibleModeGroups()
+	cluster := ui.Row(c.Key("brand-cluster")).Height(34).Gap(4).AlignItems(ui.Center)
+	if len(groups) == 1 && len(groups[0].modes) == 1 {
+		a.brandHoverAt = time.Time{}
+		cluster.Children(func() {
+			a.brandActions(c, true)
+			if a.split.on && a.split.detached {
+				a.brandSplitWindowBadge(c)
+			}
+		})
+		return
+	}
+
 	var sibs []appMode
-	if g, ok := a.visibleModeGroupOf(a.mode); ok && len(g.modes) > 1 {
+	for _, g := range groups {
+		if !slices.Contains(g.modes, a.mode) {
+			continue
+		}
 		for _, m := range g.modes {
 			if m != a.mode {
 				sibs = append(sibs, m)
 			}
 		}
+		break
 	}
 
-	cluster := ui.Row(c.Key("brand-cluster")).Height(34).Gap(4).AlignItems(ui.Center)
 	now := c.Now()
 	_, _, clusterOver := cluster.PointerPosition()
 	showSibs := false
@@ -1497,6 +1630,9 @@ func (a *app) brandSwitcher(c *ui.Context) {
 			ui.Text(c, tl(a.windowTitle())).FontSize(16).FontWeight(700).TextColor(pal.text).SingleLine()
 			ui.Icon(c, iconChevronDown).Size(13, 13).TextColor(onOff(a.brandMenuOpen || b.Hovered(), pal.text, pal.muted))
 		})
+		if a.keyHint.shown {
+			keyBadgeText(c, b, "modes", modeKeysName)
+		}
 		if b.Hovered() && !a.brandMenuOpen && len(sibs) > 0 {
 			a.brandHoverAt = now
 			showSibs = true
@@ -1619,7 +1755,7 @@ var builtinModeAbout = [int(modePlugin)]modeAboutInfo{
 	modeRenren:   {"人人", "人人视频 · 美剧韩剧 · 弹幕"},
 	modeTVBox:    {"MyTV", "TVBox 订阅 · T4 / CMS · 直播"},
 	modeFanqie:   {"番茄", "番茄小说 · 书架 · 阅读"},
-	modeLive:     {"聚合直播", "聚合直播 · 虎牙 · 斗鱼 · B站 · 抖音"},
+	modeLive:     {"聚合直播", "聚合直播 · 虎牙 · 斗鱼 · B站 · 抖音 · Twitch"},
 	modeXimalaya: {"喜马拉雅", "喜马拉雅 · 有声书 · 播客 · 榜单"},
 }
 
@@ -1685,7 +1821,12 @@ func (a *app) modeLogoWithBadge(c *ui.Context, primary, sibling appMode, size, b
 // brandMenu renders the floating glass mode-switcher popover and an outside
 // click-catcher backdrop while a.brandMenuOpen is true.
 func (a *app) brandMenu(c *ui.Context, x float32) {
-	if !a.brandMenuOpen {
+	var groups []modeGroup
+	if a.brandMenuOpen {
+		groups = a.visibleModeGroups()
+	}
+	if !a.brandMenuOpen || len(groups) == 1 && len(groups[0].modes) == 1 {
+		a.brandMenuOpen = false
 		a.brandMenuDown = false
 		a.brandMenuHover = [modeGroupCount]bool{}
 		return
@@ -1710,108 +1851,112 @@ func (a *app) brandMenu(c *ui.Context, x float32) {
 		}
 	})
 	menu.Children(func() {
-		for idx, g := range a.visibleModeGroups() {
+		for idx, g := range groups {
 			a.brandMenuGroupRow(c, g, idx)
 		}
 		ui.Box(c).Height(1).Margin(2, 6).Background(pal.hairline)
-		// 分屏 (#166): what plays in a long-video mode goes beside the main pane.
-		// keys is the shortcut that does the same, shown at its right (#288).
-		action := func(key string, icon *ui.SVG, title, sub, keys string) bool {
-			b := ui.ButtonBase(c.Key(key)).Row().Padding(8, 10).Gap(10).Radius(10).AlignItems(ui.Center).FocusRing(false).Label(tl(title))
-			if b.Hovered() {
-				b.Background(pal.hover)
-			}
-			b.Children(func() {
-				ui.Box(c).Size(28, 28).Center().Children(func() { ui.Icon(c, icon).Size(18, 18).TextColor(pal.text) })
-				ui.Column(c).Gap(2).Grow(1).Shrink(1).MinWidth(0).Children(func() {
-					ui.Text(c, tl(title)).FontSize(13).FontWeight(600).TextColor(pal.text).SingleLine()
-					ui.Text(c, tl(sub)).FontSize(11.5).TextColor(pal.muted).SingleLine()
-				})
-				if keys != "" {
-					ui.Text(c, tl(keys)).FontSize(11).TextColor(pal.faint).SingleLine()
-				}
-			})
-			return b.Clicked()
-		}
-		_, playing := a.playback(a.mode)
-		splitKey, pinKey, closeKey := a.splitKeyName(), "", ""
-		if sideable(a.mode) && playing { // what splitKey does now
-			pinKey = splitKey
-		} else {
-			closeKey = splitKey
-		}
-		if !a.split.on {
-			sub := "副栏接着播上次的长视频，主栏照常用"
-			if playing {
-				sub = "这里在播的挪到副栏，主栏回到上一个模式"
-			}
-			if action("split-open", iconLayers, "分屏", sub, splitKey) {
-				a.brandMenuOpen = false
-				a.splitOpen()
-			}
-			winSub := "在独立副窗看直播、长视频或小说，主屏保持 100% 宽度"
-			if sideable(a.mode) {
-				winSub = "把当前频道弹出到副屏独立窗口，主屏切换看其他内容"
-			}
-			if action("split-window-open", iconExternalWindow, "副屏独立窗口", winSub, "") {
-				a.brandMenuOpen = false
-				a.openSplitWindow(onOff(sideable(a.mode), a.mode, modeNone))
-			}
-		} else if !a.split.detached {
-			if action("split-window-detach", iconExternalWindow, "弹出独立窗口", "把副栏弹出到独立副窗，主屏恢复 100% 宽度", "") {
-				a.brandMenuOpen = false
-				a.detachSplitWindow()
-			}
-			if sideable(a.mode) && action("split-pin", iconPin, "固定到分屏", "把这里在播的挪到副栏", pinKey) {
-				a.brandMenuOpen = false
-				a.splitPin()
-			}
-			if action("split-close", iconClose, "退出分屏", "副栏停止播放，只留主栏", closeKey) {
-				a.brandMenuOpen = false
-				a.splitClose()
-			}
-		} else {
-			if sideable(a.mode) && action("split-window-send", iconExternalWindow, "发送到副屏窗口", "把当前频道移入副屏独立窗口，主屏回到上一频道", pinKey) {
-				a.brandMenuOpen = false
-				a.openSplitWindow(a.mode)
-			}
-			if action("split-window-dock", iconPipBack, "收回分屏", "把副屏独立窗口收回主窗口并排显示", "") {
-				a.brandMenuOpen = false
-				a.dockSplitWindow()
-			}
-			if action("split-close", iconClose, "关闭副窗", "关闭副屏独立窗口并停止副屏播放", closeKey) {
-				a.brandMenuOpen = false
-				a.splitClose()
-			}
-		}
-		// 退出 (#261): the frameless window has no close button of its own.
-		if action("quit", iconLogout, "退出 MyDouyin", "关闭窗口并退出程序", "") {
-			a.brandMenuOpen = false
-			a.quit()
-		}
+		a.brandActions(c, false)
 	})
 }
 
-func (a *app) brandMenuPopoutButton(c *ui.Context, m appMode, size float32) {
-	if !sideable(m) {
-		return
+func (a *app) brandActions(c *ui.Context, compact bool) {
+	action := func(key string, icon *ui.SVG, title, sub, keys string) bool {
+		if compact {
+			button := iconButton(c.Key(key), icon, 16, pal.muted, title)
+			if width, _ := a.roomSize(c); width < 1100 {
+				button.Size(32, 32)
+			}
+			return button.Shrink(0).Tooltip(tl(title)).Clicked()
+		}
+		button := ui.ButtonBase(c.Key(key)).Row().Padding(8, 10).Gap(10).Radius(10).
+			AlignItems(ui.Center).FocusRing(false).Label(tl(title))
+		if button.Hovered() {
+			button.Background(pal.hover)
+		}
+		button.Children(func() {
+			ui.Box(c).Size(28, 28).Center().Children(func() { ui.Icon(c, icon).Size(18, 18).TextColor(pal.text) })
+			ui.Column(c).Gap(2).Grow(1).Shrink(1).MinWidth(0).Children(func() {
+				ui.Text(c, tl(title)).FontSize(13).FontWeight(600).TextColor(pal.text).SingleLine()
+				ui.Text(c, tl(sub)).FontSize(11.5).TextColor(pal.muted).SingleLine()
+			})
+			if keys != "" {
+				ui.Text(c, tl(keys)).FontSize(11).TextColor(pal.faint).SingleLine()
+			}
+		})
+		if button.Clicked() {
+			a.brandMenuOpen = false
+			return true
+		}
+		return false
 	}
-	inSplitWin := a.split.on && a.split.detached && a.split.side == m
-	label := "在副屏窗口打开 " + a.modeTitle(m)
-	b := ui.ButtonBase(c.Key("mode-popout:"+m.String())).Size(size, size).Radius(6).Center().Shrink(0).FocusRing(false).
-		Label(tl(label)).Tooltip(tl("在副屏窗口打开"))
-	switch {
-	case inSplitWin:
-		b.Background(pal.accent.Alpha(onOff(b.Hovered(), float32(0.24), 0.14))).Border(1, pal.accent.Alpha(0.5))
-	case b.Hovered() || b.FocusVisible():
-		b.Background(pal.press).Border(1, pal.hairline)
+	_, playing := a.playback(a.mode)
+	splitKey, pinKey, closeKey := a.splitKeyName(), "", ""
+	if sideable(a.mode) && playing {
+		pinKey = splitKey
+	} else {
+		closeKey = splitKey
 	}
-	b.Children(func() {
-		ui.Icon(c, iconExternalWindow).Size(12.5, 12.5).TextColor(onOff(inSplitWin || b.Hovered(), pal.accent, pal.muted))
+	if !a.split.on {
+		sub := "副栏接着播上次的长视频，主栏照常用"
+		if playing {
+			sub = "这里在播的挪到副栏，主栏回到上一个模式"
+		}
+		if action("split-open", iconLayers, "分屏", sub, splitKey) {
+			a.splitOpen()
+		}
+		winSub := "在独立副窗看直播、长视频或小说，主屏保持 100% 宽度"
+		if sideable(a.mode) {
+			winSub = "把当前频道弹出到副屏独立窗口，主屏切换看其他内容"
+		}
+		if action("split-window-open", iconExternalWindow, "副屏独立窗口", winSub, "") {
+			a.openSplitWindow(onOff(sideable(a.mode), a.mode, modeNone))
+		}
+	} else if !a.split.detached {
+		if action("split-close", iconClose, "退出分屏", "副栏停止播放，只留主栏", closeKey) {
+			a.splitClose()
+		}
+		if action("split-window-detach", iconExternalWindow, "弹出独立窗口", "把副栏弹出到独立副窗，主屏恢复 100% 宽度", "") {
+			a.detachSplitWindow()
+		}
+		if sideable(a.mode) && action("split-pin", iconPin, "固定到分屏", "把这里在播的挪到副栏", pinKey) {
+			a.splitPin()
+		}
+	} else {
+		if action("split-close", iconClose, "关闭副窗", "关闭副屏独立窗口并停止副屏播放", closeKey) {
+			a.splitClose()
+		}
+		if sideable(a.mode) && action("split-window-send", iconExternalWindow, "发送到副屏窗口", "把当前频道移入副屏独立窗口，主屏回到上一频道", pinKey) {
+			a.openSplitWindow(a.mode)
+		}
+		if action("split-window-dock", iconPipBack, "收回分屏", "把副屏独立窗口收回主窗口并排显示", "") {
+			a.dockSplitWindow()
+		}
+	}
+	if action("quit", iconLogout, "退出 MyDouyin", "关闭窗口并退出程序", "") {
+		if compact {
+			a.quitConfirmOpen = true
+		} else {
+			a.quit()
+		}
+	}
+}
+
+func (a *app) quitConfirmDialog(c *ui.Context) {
+	width, _ := c.Size()
+	ui.DialogBase(c.Key("quit-confirm"), &a.quitConfirmOpen, func(back, panel ui.Element) {
+		back.Background(ui.RGBA(0, 0, 0, 0.5))
+		panel.Width(min(360, width-32)).Radius(16).Padding(20).Gap(12).Background(pal.popover).Label(tl("确定退出 MyDouyin？"))
+		ui.Text(c, tl("确定退出 MyDouyin？")).FontSize(17).FontWeight(700).TextColor(pal.strong)
+		ui.Row(c).Gap(8).Justify(ui.End).Children(func() {
+			if ui.Button(c.Key("cancel"), tl("取消")).Clicked() {
+				a.quitConfirmOpen = false
+			}
+			if ui.Button(c.Key("confirm"), tl("退出")).Clicked() && a.quitConfirmOpen {
+				a.quitConfirmOpen = false
+				a.quit()
+			}
+		})
 	})
-	if b.Clicked() {
-		a.openSplitWindow(m)
-	}
 }
 
 func (a *app) brandMenuGroupRow(c *ui.Context, g modeGroup, groupIdx int) {
@@ -1849,7 +1994,6 @@ func (a *app) brandMenuGroupRow(c *ui.Context, g modeGroup, groupIdx int) {
 				a.brandMenuOpen = false
 			}
 			ui.Row(c).Gap(4).AlignItems(ui.Center).Shrink(0).Children(func() {
-				a.brandMenuPopoutButton(c, m, 24)
 				if keyText != "" {
 					ui.Text(c, tl(keyText)).FontSize(11).TextColor(pal.faint).SingleLine()
 				}
@@ -1970,15 +2114,11 @@ func (a *app) brandMenuGroupRow(c *ui.Context, g modeGroup, groupIdx int) {
 					if tb.Dragging() {
 						a.brandMenuOpen = false
 					}
-					a.brandMenuPopoutButton(c, m, 20)
 				}
 			})
 		}
 
 		ui.Row(c).Gap(4).AlignItems(ui.Center).Shrink(0).Children(func() {
-			if !hovered {
-				a.brandMenuPopoutButton(c, primary, 24)
-			}
 			if keyText != "" {
 				ui.Text(c, tl(keyText)).FontSize(11).TextColor(pal.faint).SingleLine()
 			}
@@ -1991,10 +2131,8 @@ func (a *app) brandMenuGroupRow(c *ui.Context, g modeGroup, groupIdx int) {
 	})
 }
 
-// modeDock is the mode switcher that comes out of the window's left edge
-// while a player shows (#197), so that another mode is a click away however
-// deep the page: the pointer resting dockDwell at the edge brings it out, and
-// it goes once the pointer has been dockLinger away from it.
+// modeDock slides out after dockDwell at the window's left edge and
+// retracts after dockLinger away from it.
 type modeDock struct {
 	edgeAt      time.Time // when the pointer came to the edge; zero away from it
 	awayAt      time.Time // when the pointer left the dock out; zero near it
@@ -2023,8 +2161,8 @@ var dockMotion = ui.ElementTransition{
 }
 
 // edgeDock brings the dock out, or puts it away, by where the pointer is
-// in the window (px, py, over), and draws it while it is out. offered is false
-// where it has no place: no player showing, or a dialog or menu over it.
+// in the window (px, py, over), and draws it while it is out. offered is true
+// when leftEdge grants the window's left edge to the cross-mode switcher.
 func (a *app) edgeDock(c *ui.Context, px, py float32, over, offered bool) {
 	d := &a.edge
 	if !offered || a.dockOff {

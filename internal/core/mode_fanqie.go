@@ -1,6 +1,7 @@
 package core
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -14,6 +15,7 @@ import (
 
 	"douyin/internal/fq"
 	"douyin/internal/hub"
+	"douyin/internal/media"
 	"douyin/internal/tiktok"
 )
 
@@ -38,7 +40,10 @@ type fanqieMode struct {
 	lastCloudSync time.Time
 }
 
-const fqCloudSyncCooldown = 60 * time.Second
+const (
+	fqCloudSyncCooldown = 60 * time.Second
+	fqCloudSyncTimeout  = 30 * time.Second
+)
 
 func newFanqieMode(e *env) (adapter, error) {
 	dir := ""
@@ -123,13 +128,18 @@ func (f *fanqieMode) syncCloudShelf(ctx context.Context, force bool) {
 	}
 	f.syncMu.Unlock()
 
-	sctx, cancel := context.WithTimeout(ctx, 8*time.Second)
+	sctx, cancel := context.WithTimeout(ctx, fqCloudSyncTimeout)
 	defer cancel()
 	if _, err := f.svc.SyncCloudShelf(sctx); err == nil {
 		f.syncMu.Lock()
 		f.lastCloudSync = time.Now()
 		f.syncMu.Unlock()
 	}
+}
+
+func (f *fanqieMode) videoFavoritesForMerge(ctx context.Context) []fq.CloudVideoFavorite {
+	f.syncCloudShelf(ctx, false)
+	return f.svc.ListVideoFavorites()
 }
 
 func parseFanqieImportCookies(raw []byte) (map[string]string, error) {
@@ -214,11 +224,13 @@ func (f *fanqieMode) Trim() {
 }
 
 const (
-	fqChShelf    = "shelf"
-	fqChRecent   = "recent"
-	fqChDiscover = "discover"
-	fqChRank     = "rank"
-	fqTOCRoute   = "toc"
+	fqChShelf        = "shelf"
+	fqChRecent       = "recent"
+	fqChDiscover     = "discover"
+	fqChRank         = "rank"
+	fqTOCRoute       = "toc"
+	fqShelfKindNovel = "novel"
+	fqShelfKindComic = "comic"
 )
 
 func (f *fanqieMode) Channels(context.Context) ([]ChannelTab, error) {
@@ -234,9 +246,22 @@ func (f *fanqieMode) Channels(context.Context) ([]ChannelTab, error) {
 func (f *fanqieMode) Feed(ctx context.Context, q FeedQuery) (FeedPage, error) {
 	switch q.Channel {
 	case fqChShelf:
+		filters := []FilterGroup{{
+			Key:   "kind",
+			Label: "分类",
+			Options: []FilterOption{
+				{Value: fqShelfKindNovel, Label: "小说"},
+				{Value: fqShelfKindComic, Label: "漫剧"},
+			},
+		}}
+		if q.Filter.Get("kind") == fqShelfKindComic {
+			return FeedPage{Items: f.comicShelfCards(ctx), Filters: filters}, nil
+		}
 		f.syncCloudShelf(ctx, false)
-		return FeedPage{Items: f.shelfCards(f.svc.ListShelf())}, nil
+		f.svc.EnrichShelfScores(ctx)
+		return FeedPage{Items: f.shelfCards(f.svc.ListShelf()), Filters: filters}, nil
 	case fqChRecent:
+		f.svc.EnrichShelfScores(ctx)
 		return FeedPage{Items: f.shelfCards(f.svc.ListRecent(60))}, nil
 	case fqChDiscover, "":
 		res, err := f.svc.Discover(ctx, q.Cursor)
@@ -288,7 +313,7 @@ func (f *fanqieMode) bookCards(bs []fq.BookSummary) []MediaCard {
 		}
 		out = append(out, MediaCard{
 			Source: ModeFanqie, ID: b.BookID, Title: b.Title, Author: b.Author,
-			Subtitle: joinNonEmpty(" · ", b.Category, fqStatus(b.CreationStatus, "")), Score: b.Score,
+			Subtitle: joinNonEmpty(" · ", b.Category, fqStatus(b.CreationStatus, "")), Score: fq.NormalizeBookScore(b.Score),
 			Cover: f.e.ImageURL(ModeFanqie, b.CoverURL), Aspect: Aspect3x4, TotalEpisodes: b.ChapterCount,
 		})
 	}
@@ -304,6 +329,7 @@ func (f *fanqieMode) shelfCards(items []fq.ShelfItem) []MediaCard {
 		}
 		c := MediaCard{
 			Source: ModeFanqie, ID: it.BookID, Title: it.Title, Author: it.Author,
+			Score: fq.NormalizeBookScore(it.Score),
 			Cover: f.e.ImageURL(ModeFanqie, it.CoverURL), Aspect: Aspect3x4,
 			Episode: it.LastOrder, TotalEpisodes: it.ChapterTotal, Subtitle: "未开始",
 		}
@@ -317,6 +343,81 @@ func (f *fanqieMode) shelfCards(items []fq.ShelfItem) []MediaCard {
 			c.WatchedAt = &t
 		}
 		out = append(out, c)
+	}
+	return out
+}
+
+func (f *fanqieMode) comicShelfCards(ctx context.Context) []MediaCard {
+	f.syncCloudShelf(ctx, false)
+	favs := f.svc.ListVideoFavorites()
+	if len(favs) == 0 {
+		return []MediaCard{}
+	}
+	var hm *hongguoMode
+	if a, err := f.e.peerMode(ModeHongguo); err == nil {
+		hm, _ = a.(*hongguoMode)
+	}
+	if hm != nil {
+		favs = hm.hydrateFanqieVideoFavorites(ctx, f.svc, favs)
+	}
+	out := make([]MediaCard, 0, len(favs))
+	for _, vf := range favs {
+		if vf.SeriesID == "" {
+			continue
+		}
+		badge := "番茄"
+		if vf.IsComic() {
+			badge = "漫剧"
+		}
+		totalEps := vf.EpisodeCount
+		subtitle := "番茄收藏"
+		if totalEps > 0 {
+			subtitle = "共" + strconv.Itoa(totalEps) + "集"
+		}
+		var ep, progressSec int
+		var watchedAt *time.Time
+		if hm != nil && hm.hist != nil {
+			if e, ok := hm.hist.Get(vf.SeriesID); ok && e.EpisodeIndex > 0 {
+				ep = e.EpisodeIndex
+				progressSec = int(e.Position.Seconds())
+				subtitle = "看到第" + strconv.Itoa(e.EpisodeIndex) + "集"
+				totalEps = cmp.Or(vf.EpisodeCount, e.EpisodeCount)
+				if !e.UpdatedAt.IsZero() {
+					at := e.UpdatedAt.UTC()
+					watchedAt = &at
+				}
+			}
+		}
+		if watchedAt == nil {
+			ts := vf.UpdatedAt
+			if vf.CollectedAt.After(ts) {
+				ts = vf.CollectedAt
+			}
+			if !ts.IsZero() {
+				at := ts.UTC()
+				watchedAt = &at
+			}
+		}
+		out = append(out, MediaCard{
+			Source:        ModeHongguo,
+			ID:            vf.SeriesID,
+			Title:         firstNonEmptyString(vf.Title, "剧集 "+vf.SeriesID),
+			Subtitle:      subtitle,
+			Cover:         f.e.ImageURL(ModeHongguo, vf.CoverURL),
+			CoverFormat:   hgCoverFormat(vf.CoverURL),
+			Aspect:        Aspect3x4,
+			Badge:         badge,
+			Episode:       ep,
+			TotalEpisodes: totalEps,
+			ProgressSec:   progressSec,
+			WatchedAt:     watchedAt,
+			IsVertical:    true,
+			Extra: map[string]any{
+				"contentType": vf.ContentType,
+				"favSource":   "fanqie",
+				"fanqieOnly":  true,
+			},
+		})
 	}
 	return out
 }
@@ -382,6 +483,9 @@ func (f *fanqieMode) Detail(ctx context.Context, q DetailQuery) (Detail, error) 
 	}
 	if it, ok := f.svc.GetShelfItem(fq.BuiltinSourceID, q.ID); ok {
 		det.Collected = it.InShelf
+		if det.Card.Score == "" && it.Score != "" {
+			det.Card.Score = fq.NormalizeBookScore(it.Score)
+		}
 		if i := chapterIndex(d, it.LastItemID); i >= 0 {
 			det.ResumeRouteID, det.ResumeEpisodeIndex = fqTOCRoute, i
 		}
@@ -460,7 +564,7 @@ func (f *fanqieMode) shelfMeta(b fq.BookDetail) fq.ShelfItem {
 	}
 	return fq.ShelfItem{
 		BookID: b.BookID, SourceID: fq.BuiltinSourceID, Title: b.Title, Author: b.Author,
-		CoverURL: b.CoverURL, Category: b.Category, ChapterTotal: n,
+		CoverURL: b.CoverURL, Category: b.Category, Score: fq.NormalizeBookScore(b.Score), ChapterTotal: n,
 	}
 }
 
@@ -489,6 +593,7 @@ type ReadProgress struct {
 	BookID    string `json:"bookId"`
 	ItemID    string `json:"itemId"`
 	Paragraph int    `json:"paragraph"`
+	Offset    int    `json:"offset,omitempty"`
 }
 
 // Chapter reads itemID of bookID; an empty itemID is where the book was
@@ -553,7 +658,7 @@ func (f *fanqieMode) SaveProgress(ctx context.Context, p ReadProgress) error {
 	item := fq.ShelfItem{BookID: p.BookID, SourceID: fq.BuiltinSourceID, ParagraphIndex: max(p.Paragraph, 0), LastItemID: p.ItemID}
 	if b, err := f.book(ctx, p.BookID); err == nil {
 		meta := f.shelfMeta(b)
-		item.Title, item.Author, item.CoverURL, item.Category, item.ChapterTotal = meta.Title, meta.Author, meta.CoverURL, meta.Category, meta.ChapterTotal
+		item.Title, item.Author, item.CoverURL, item.Category, item.Score, item.ChapterTotal = meta.Title, meta.Author, meta.CoverURL, meta.Category, meta.Score, meta.ChapterTotal
 	}
 	if d, ok := f.dirs.get(p.BookID); ok {
 		if i := chapterIndex(d, p.ItemID); i >= 0 {
@@ -621,3 +726,345 @@ func (c *Core) fqProgress(r *http.Request) (any, error) {
 	}
 	return map[string]bool{"ok": true}, nil
 }
+
+// FanqieAudioTone is one official Fanqie AI reading voice in GET /api/v1/fanqie/audio/tones.
+type FanqieAudioTone struct {
+	ID          int64  `json:"id"`
+	Title       string `json:"title"`
+	DisplayName string `json:"displayName"`
+	Description string `json:"description,omitempty"`
+	Badge       string `json:"badge,omitempty"`
+	MultiTone   bool   `json:"multiTone,omitempty"`
+	Gender      int    `json:"gender,omitempty"`
+}
+
+// FanqieAudioTones is GET /api/v1/fanqie/audio/tones.
+type FanqieAudioTones struct {
+	BookID        string            `json:"bookId"`
+	DefaultToneID int64             `json:"defaultToneId"`
+	TTSStatus     string            `json:"ttsStatus,omitempty"`
+	Tones         []FanqieAudioTone `json:"tones"`
+}
+
+// FanqieAudioPlay is GET /api/v1/fanqie/audio/play.
+type FanqieAudioPlay struct {
+	SessionID  string     `json:"sessionId"`
+	BookID     string     `json:"bookId"`
+	ItemID     string     `json:"itemId"`
+	ToneID     int64      `json:"toneId"`
+	ToneTitle  string     `json:"toneTitle"`
+	StreamURL  string     `json:"streamUrl"`
+	DurationMS int64      `json:"durationMs"`
+	Codec      string     `json:"codec,omitempty"`
+	Bitrate    int        `json:"bitrate,omitempty"`
+	Size       int64      `json:"size,omitempty"`
+	ExpiresAt  *time.Time `json:"expiresAt,omitempty"`
+}
+
+// FanqieAudioStreamRequest is POST /api/v1/fanqie/audio/stream.
+type FanqieAudioStreamRequest struct {
+	SessionID               string         `json:"sessionId,omitempty"`
+	BookID                  string         `json:"bookId"`
+	ItemID                  string         `json:"itemId"`
+	ToneID                  int64          `json:"toneId,omitempty"`
+	TaskID                  string         `json:"taskId,omitempty"`
+	StartPoint              map[string]any `json:"startPoint,omitempty"`
+	StartPointV2            map[string]any `json:"startPointV2,omitempty"`
+	IsLocalBook             bool           `json:"isLocalBook,omitempty"`
+	BlockReaderSentencePart bool           `json:"blockReaderSentencePart,omitempty"`
+}
+
+// FanqieAudioStreamSegment is one proxied audio segment inside FanqieAudioStream.
+type FanqieAudioStreamSegment struct {
+	PartNo            int    `json:"partNo"`
+	SentenceIndex     int    `json:"sentenceIndex"`
+	DurationMS        int64  `json:"durationMs"`
+	PredictDurationMS int64  `json:"predictDurationMs,omitempty"`
+	StreamURL         string `json:"streamUrl"`
+	ParaIndex         int    `json:"paraIndex,omitempty"`
+	HasParaIndex      bool   `json:"hasParaIndex,omitempty"`
+	StartOffset       int    `json:"startOffset,omitempty"`
+	EndOffset         int    `json:"endOffset,omitempty"`
+	Text              string `json:"text,omitempty"`
+}
+
+// FanqieAudioStream is the response of POST /api/v1/fanqie/audio/stream.
+type FanqieAudioStream struct {
+	SessionID           string                     `json:"sessionId"`
+	BookID              string                     `json:"bookId"`
+	ItemID              string                     `json:"itemId"`
+	ToneID              int64                      `json:"toneId"`
+	ToneTitle           string                     `json:"toneTitle"`
+	OffAudio            *FanqieAudioPlay           `json:"offAudio,omitempty"`
+	TaskID              string                     `json:"taskId,omitempty"`
+	Segments            []FanqieAudioStreamSegment `json:"segments"`
+	IsEnd               bool                       `json:"isEnd"`
+	Status              int                        `json:"status,omitempty"`
+	ReqGapMS            int                        `json:"reqGapMs,omitempty"`
+	PredictDurationMS   int64                      `json:"predictDurationMs,omitempty"`
+	StartSentenceIndex  int                        `json:"startSentenceIndex,omitempty"`
+	NotSupportAudioSync bool                       `json:"notSupportAudioSync,omitempty"`
+}
+
+func fqAudioError(err error) error {
+	if err == nil {
+		return nil
+	}
+	switch {
+	case errors.Is(err, fq.ErrInvalidID):
+		return errBadRequest("book 或 item 参数无效")
+	case errors.Is(err, fq.ErrAuthRequired):
+		return ErrNeedLogin("请先登录番茄小说账号后再使用逐句流式合成")
+	case errors.Is(err, fq.ErrStreamTTSAccountGate):
+		return ErrNeedLogin("当前番茄账号暂未开放逐句流式合成，请使用整章官方朗读")
+	case errors.Is(err, fq.ErrNoChapterAudio):
+		// The client streams such a chapter instead (POST .../audio/stream).
+		return &Error{Status: http.StatusNotFound, Code: "no_chapter_audio", Message: "这一章暂无该音色的整章音频", Action: ActionNone}
+	case errors.Is(err, fq.ErrNotFound), errors.Is(err, fq.ErrNoAudioProduct), errors.Is(err, fq.ErrToneNotFound):
+		return errNotFound(err.Error())
+	default:
+		return ErrUpstream(err)
+	}
+}
+
+// AudioTones returns the book-level official AI reading tone catalog.
+func (f *fanqieMode) AudioTones(ctx context.Context, bookID string) (FanqieAudioTones, error) {
+	bookID = strings.TrimSpace(bookID)
+	if bookID == "" {
+		return FanqieAudioTones{}, errBadRequest("缺少 book")
+	}
+	info, err := f.svc.AudioToneInfo(ctx, bookID)
+	if err != nil {
+		return FanqieAudioTones{}, fqAudioError(err)
+	}
+	defaultToneID := fq.DefaultAudioToneID
+	if t, ok := fq.ResolveAudioTone(info.TTSTones, fq.DefaultAudioToneID); ok {
+		defaultToneID = t.ID
+	}
+	tones := make([]FanqieAudioTone, 0, len(info.TTSTones))
+	for _, t := range info.TTSTones {
+		tones = append(tones, FanqieAudioTone{
+			ID:          t.ID,
+			Title:       t.Title,
+			DisplayName: t.DisplayName(),
+			Description: t.Description,
+			Badge:       t.Badge,
+			MultiTone:   t.IsMultiTone,
+			Gender:      t.Gender,
+		})
+	}
+	return FanqieAudioTones{
+		BookID:        firstNonEmptyString(info.BookID, bookID),
+		DefaultToneID: defaultToneID,
+		TTSStatus:     info.TTSStatus,
+		Tones:         tones,
+	}, nil
+}
+
+func (f *fanqieMode) exposeAudioPlay(ctx context.Context, scope *PlayScope, bookID, itemID string, info *fq.AudioPlayInfo) (FanqieAudioPlay, error) {
+	opts := media.StreamOptions{
+		Client:     f.svc.MediaClient(),
+		DecryptKey: info.DecryptKey,
+	}
+	if info.BackupURL != "" && info.BackupURL != info.MainURL {
+		opts.FallbackSources = []string{info.BackupURL}
+	}
+	if info.Loudness != 0 || info.Peak != 0 {
+		opts.Loudness = media.NewLoudnessMeta(info.Loudness, info.Peak)
+	}
+	streamURL, err := scope.Stream(ctx, info.MainURL, opts, true)
+	if err != nil {
+		return FanqieAudioPlay{}, err
+	}
+	out := FanqieAudioPlay{
+		SessionID:  scope.id,
+		BookID:     firstNonEmptyString(info.BookID, bookID),
+		ItemID:     firstNonEmptyString(info.ItemID, itemID),
+		ToneID:     info.ToneID,
+		ToneTitle:  info.ToneTitle,
+		StreamURL:  streamURL,
+		DurationMS: info.Duration.Milliseconds(),
+		Codec:      info.Codec,
+		Bitrate:    info.Bitrate,
+		Size:       info.Size,
+	}
+	if !info.ExpiresAt.IsZero() {
+		exp := info.ExpiresAt.UTC()
+		out.ExpiresAt = &exp
+	}
+	return out, nil
+}
+
+// AudioPlay resolves one chapter's official AI reading audio stream and
+// exposes it through scope's loopback proxy (handling CENC-AES-CTR decryption).
+func (f *fanqieMode) AudioPlay(ctx context.Context, scope *PlayScope, bookID, itemID string, toneID int64) (FanqieAudioPlay, error) {
+	bookID = strings.TrimSpace(bookID)
+	itemID = strings.TrimSpace(itemID)
+	if bookID == "" || itemID == "" {
+		return FanqieAudioPlay{}, errBadRequest("缺少 book 或 item")
+	}
+	info, err := f.svc.AudioPlayInfo(ctx, bookID, itemID, toneID)
+	if err != nil {
+		return FanqieAudioPlay{}, fqAudioError(err)
+	}
+	return f.exposeAudioPlay(ctx, scope, bookID, itemID, info)
+}
+
+// AudioStream drives one paginated poll of Fanqie's logged-in streaming TTS
+// endpoint and proxies each returned segment (or off-audio fallback) through
+// scope's loopback media server.
+func (f *fanqieMode) AudioStream(ctx context.Context, scope *PlayScope, req FanqieAudioStreamRequest) (FanqieAudioStream, error) {
+	bookID := strings.TrimSpace(req.BookID)
+	itemID := strings.TrimSpace(req.ItemID)
+	if bookID == "" || itemID == "" {
+		return FanqieAudioStream{}, errBadRequest("缺少 bookId 或 itemId")
+	}
+	if req.ToneID < 0 {
+		return FanqieAudioStream{}, errBadRequest("toneId 参数无效")
+	}
+	res, err := f.svc.StreamTTSItem(ctx, fq.StreamTTSRequest{
+		BookID:                  bookID,
+		ItemID:                  itemID,
+		ToneID:                  req.ToneID,
+		TaskID:                  strings.TrimSpace(req.TaskID),
+		StartPoint:              req.StartPoint,
+		StartPointV2:            req.StartPointV2,
+		IsLocalBook:             req.IsLocalBook,
+		BlockReaderSentencePart: req.BlockReaderSentencePart,
+	})
+	if err != nil {
+		return FanqieAudioStream{}, fqAudioError(err)
+	}
+	out := FanqieAudioStream{
+		SessionID:           scope.id,
+		BookID:              firstNonEmptyString(res.BookID, bookID),
+		ItemID:              firstNonEmptyString(res.ItemID, itemID),
+		ToneID:              res.ToneID,
+		ToneTitle:           res.ToneTitle,
+		Segments:            []FanqieAudioStreamSegment{},
+		NotSupportAudioSync: res.NotSupportAudioSync,
+	}
+	if res.OffAudio != nil {
+		off, err := f.exposeAudioPlay(ctx, scope, out.BookID, out.ItemID, res.OffAudio)
+		if err != nil {
+			return FanqieAudioStream{}, err
+		}
+		out.OffAudio = &off
+	}
+	if sa := res.StreamAudio; sa != nil {
+		out.TaskID = sa.TaskID
+		out.IsEnd = sa.IsEnd
+		out.Status = sa.Status
+		out.ReqGapMS = sa.ReqGapMS
+		out.PredictDurationMS = sa.PredictAudioDurationMS
+		if len(sa.Segments) > 0 {
+			out.Segments = make([]FanqieAudioStreamSegment, 0, len(sa.Segments))
+		}
+		segOpts := media.StreamOptions{
+			Client:     f.svc.MediaClient(),
+			DecryptKey: sa.DecryptKey,
+		}
+		for _, seg := range sa.Segments {
+			segURL := strings.TrimSpace(seg.URL)
+			if segURL == "" {
+				continue
+			}
+			proxied, err := scope.CachedStream(ctx, segURL, segURL, segOpts, true)
+			if err != nil {
+				return FanqieAudioStream{}, err
+			}
+			item := FanqieAudioStreamSegment{
+				PartNo:            seg.PartNo,
+				SentenceIndex:     seg.SentenceIndex,
+				DurationMS:        seg.DurationMS,
+				PredictDurationMS: seg.PredictDurationMS,
+				StreamURL:         proxied,
+			}
+			if sp := seg.SentencePart; sp != nil {
+				item.ParaIndex = sp.ParaIndex
+				item.HasParaIndex = sp.HasParaIndex
+				item.StartOffset = sp.StartOffset
+				item.EndOffset = sp.EndOffset
+				item.Text = sp.Text
+			}
+			out.Segments = append(out.Segments, item)
+		}
+	}
+	if res.UserSelectPoint != nil {
+		out.StartSentenceIndex = res.UserSelectPoint.TTSSentenceIndex
+	}
+	return out, nil
+}
+
+func (c *Core) fqAudioTones(r *http.Request) (any, error) {
+	f, err := c.fanqie()
+	if err != nil {
+		return nil, err
+	}
+	return f.AudioTones(r.Context(), r.URL.Query().Get("book"))
+}
+
+func (c *Core) fqAudioPlay(r *http.Request) (any, error) {
+	f, err := c.fanqie()
+	if err != nil {
+		return nil, err
+	}
+	q := r.URL.Query()
+	var toneID int64
+	if rawTone := strings.TrimSpace(q.Get("tone")); rawTone != "" {
+		v, perr := strconv.ParseInt(rawTone, 10, 64)
+		if perr != nil || v < 0 {
+			return nil, errBadRequest("tone 参数无效")
+		}
+		toneID = v
+	}
+	scope := newScope(c.env)
+	res, err := f.AudioPlay(r.Context(), scope, q.Get("book"), q.Get("item"), toneID)
+	if err != nil {
+		scope.release()
+		return nil, err
+	}
+	if r.Context().Err() != nil {
+		scope.release()
+		return nil, r.Context().Err()
+	}
+	c.addSession(scope, false)
+	return res, nil
+}
+
+func (c *Core) fqAudioStream(r *http.Request) (any, error) {
+	var req FanqieAudioStreamRequest
+	if err := decodeBody(r, &req); err != nil {
+		return nil, err
+	}
+	f, err := c.fanqie()
+	if err != nil {
+		return nil, err
+	}
+	scope := c.sessionScope(req.SessionID)
+	created := false
+	if scope == nil {
+		scope = newScope(c.env)
+		created = true
+	}
+	res, err := f.AudioStream(r.Context(), scope, req)
+	if err != nil {
+		if created {
+			scope.release()
+		}
+		return nil, err
+	}
+	if r.Context().Err() != nil {
+		if created {
+			scope.release()
+		}
+		return nil, r.Context().Err()
+	}
+	if created {
+		c.addSession(scope, false)
+	}
+	return res, nil
+}
+
+// chapterServer conformance (server.go generic chapter endpoints).
+var _ chapterServer = (*fanqieMode)(nil)

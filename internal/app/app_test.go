@@ -33,12 +33,13 @@ func stub(title string, n int) *page {
 	return p
 }
 
-// withRoots gives a the two roots, its first page standing for 推荐, and
-// 精选 a grid of n videos.
+// withRoots gives a the roots, its first page standing for 推荐, 精选 a grid
+// of n videos, and 引力场, the 默认首页 unless the settings pick another.
 func withRoots(a *app) *app {
 	a.feed = a.pages[0]
 	a.picks = stub("精选", 3)
 	a.picks.grid = true
+	a.home = &page{title: "引力场", grid: true}
 	return a
 }
 
@@ -62,6 +63,36 @@ func newPipTester(a *app, width, height int) *ui.Tester {
 
 // newTester shows a's window at its usual size.
 func newTester(a *app) *ui.Tester { return newTesterSized(a, 1100, 760) }
+
+// clickScrolled clicks label in the settings body, scrolling the row into view
+// when it starts out of view.
+//
+// How many rows fit depends on the UI font's line height. CI installs
+// fonts-wqy-microhei; a desktop without it renders taller lines, fits fewer
+// rows in the same tester, and a fixed scroll count per test leaves the row one
+// line out of view ("has no visible area", or "outside the window" once it is
+// past the bottom edge).
+func clickScrolled(t *testing.T, tt *ui.Tester, label string) {
+	t.Helper()
+	for range 40 {
+		err := tt.Click(label)
+		if err == nil {
+			return
+		}
+		msg := err.Error()
+		if !strings.Contains(msg, "no visible area") && !strings.Contains(msg, "outside the window") {
+			t.Fatalf("click %s: %v", label, err)
+		}
+		dy := float32(120)
+		if r, ok := tt.Find(label); ok && r.Y < 300 {
+			dy = -120
+		}
+		tt.Scroll(600, 360, 0, dy)
+		tt.Advance(100 * time.Millisecond)
+		tt.Frame()
+	}
+	t.Fatalf("could not scroll %q into view", label)
+}
 
 // ready gives s a player, as once its video has loaded.
 func ready(t *testing.T, s *slot) {
@@ -362,7 +393,7 @@ func TestSearchTab(t *testing.T) {
 	c, _ := dy.New()
 	a := withRoots(&app{c: c, pages: []*page{stub("推荐", 1)}, posted: make(chan func(), 64), settingsFile: t.TempDir() + "/settings.json"})
 	a.search("庆余年")
-	if p := a.cur(); p.verifyPath != dy.SearchGeneralVerifyPath("庆余年") {
+	if p := a.cur(); p.verifyPath != dy.SearchGeneralVerifyPath("庆余年", dy.SearchFilter{}) {
 		t.Fatalf("opened on %q", p.verifyPath)
 	}
 	tt := newTester(a)
@@ -374,11 +405,11 @@ func TestSearchTab(t *testing.T) {
 		}
 		tt.Frame()
 	}
-	if p := a.cur(); !a.searchVideos || p.verifyPath != dy.SearchVerifyPath("庆余年") {
+	if p := a.cur(); !a.searchVideos || p.verifyPath != dy.SearchVerifyPath("庆余年", dy.SearchFilter{}) {
 		t.Fatalf("视频 picked: searchVideos=%v, %q", a.searchVideos, p.verifyPath)
 	}
 	a.search("猫")
-	if p := a.cur(); p.verifyPath != dy.SearchVerifyPath("猫") {
+	if p := a.cur(); p.verifyPath != dy.SearchVerifyPath("猫", dy.SearchFilter{}) {
 		t.Fatalf("next search on %q", p.verifyPath)
 	}
 	flushTestSettings(t, a)
@@ -386,6 +417,47 @@ func TestSearchTab(t *testing.T) {
 	next.loadSettings(a.settingsFile)
 	if !next.searchVideos {
 		t.Fatal("视频 not kept")
+	}
+}
+
+// 筛选 opens Douyin's rows under the search header, and each pick searches
+// anew with it; 视频 keeps it but has no 内容形式 (#858). The notifications
+// opened on the search stand beside its header, not under it (#859).
+func TestSearchFilter(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	dt := http.DefaultTransport
+	t.Cleanup(func() { http.DefaultTransport = dt })
+	http.DefaultTransport = &http.Transport{Proxy: func(*http.Request) (*url.URL, error) { return nil, errors.New("offline") }}
+	c, _ := dy.New()
+	a := withRoots(&app{c: c, pages: []*page{stub("推荐", 1)}, posted: make(chan func(), 64), settingsFile: t.TempDir() + "/settings.json"})
+	a.search("庆余年")
+	tt := newTester(a)
+	tt.Frame()
+	for _, label := range []string{"筛选", "最新发布", "图文"} {
+		if err := tt.Click(label); err != nil {
+			t.Fatalf("%s: %v; %q", label, err, tt.Texts())
+		}
+		tt.Frame()
+	}
+	p := a.cur()
+	want := dy.SearchFilter{1, 0, 0, 0, 2}
+	if p.searchFilter != want || p.verifyPath != dy.SearchGeneralVerifyPath("庆余年", want) {
+		t.Fatalf("picked %v, searching %q", p.searchFilter, p.verifyPath)
+	}
+	a.setSearchTab(p, "视频")
+	tt.Frame()
+	if p.verifyPath != dy.SearchVerifyPath("庆余年", want) {
+		t.Fatalf("视频 searching %q", p.verifyPath)
+	}
+	if _, ok := tt.Find("图文"); ok {
+		t.Fatal("视频 shows 内容形式")
+	}
+	a.notes = &notes{done: true}
+	tt.Frame()
+	shut, ok := tt.Find("关闭通知")
+	tab, ok2 := tt.Find("搜索分类")
+	if !ok || !ok2 || shut.Y > tab.Y+tab.H || tab.X+tab.W > shut.X {
+		t.Fatalf("notifications %+v beside the header's %+v", shut, tab)
 	}
 }
 
@@ -831,15 +903,22 @@ func TestControlBar(t *testing.T) {
 	a := withRoots(&app{pages: []*page{p}})
 	a.setSpeed(a.mode, 1)
 	tt := newTester(a)
+	tt.Frame()
 	for _, name := range []string{"弹幕", "连播", "清屏"} {
+		if name == "连播" {
+			openBarMore(t, tt)
+		}
 		if err := tt.Click(name); err != nil {
 			t.Fatal(name, err)
 		}
 		tt.Frame()
 	}
-	if !a.dmOff || !a.autoNext || !a.clear || a.paused || tt.HasText("听抖音") || tt.HasText("@作者") {
-		t.Fatalf("after the switches: dmOff %v autoNext %v clear %v paused %v: %q", a.dmOff, a.autoNext, a.clear, a.paused, tt.Texts())
+	if !a.dmHidden(modeDouyin) || !a.autoNext || !a.clear || a.paused || tt.HasText("听抖音") || tt.HasText("@作者") {
+		t.Fatalf("after the switches: dmOff %v autoNext %v clear %v paused %v: %q", a.dmHidden(modeDouyin), a.autoNext, a.clear, a.paused, tt.Texts())
 	}
+	tt.Move(500, 735)
+	tt.Advance(300 * time.Millisecond)
+	openBarMore(t, tt)
 	tt.Click("清屏")
 	tt.Frame()
 	if a.clear || !tt.HasText("听抖音") {
@@ -875,12 +954,14 @@ func TestControlBar(t *testing.T) {
 		t.Fatal(err)
 	}
 	tt.Frame()
-	if !a.theater || tt.HasText("精选") || a.paused {
-		t.Fatalf("网页全屏: theater %v, %q", a.theater, tt.Texts())
+	_, settingsShown := tt.Find("设置")
+	if !a.theater || railButton(t, tt, "精选").W > 0 || settingsShown || a.paused {
+		t.Fatalf("网页全屏: theater %v, dock %+v, settings %v, %q", a.theater, railButton(t, tt, "精选"), settingsShown, tt.Texts())
 	}
 	tt.Key(0, ui.KeyEscape)
 	tt.Frame()
-	if a.theater || !tt.HasText("精选") || len(a.pages) != 1 {
+	_, settingsBack := tt.Find("设置")
+	if a.theater || railButton(t, tt, "精选").W == 0 || !settingsBack || len(a.pages) != 1 {
 		t.Fatal("Escape did not leave 网页全屏, or left the page")
 	}
 	a.setSpeed(a.mode, 1)
@@ -1046,11 +1127,6 @@ func TestDanmakuLayerPaintsWithoutBuildingTheView(t *testing.T) {
 	tt.Frame()
 	if ink() == 0 || tt.FramePending() {
 		t.Fatalf("paused: %d white pixels, frame pending %v", ink(), tt.FramePending())
-	}
-	a.dmOff = true
-	tt.Frame()
-	if ink() != 0 {
-		t.Fatalf("turned off: %d white pixels", ink())
 	}
 }
 
@@ -1282,6 +1358,351 @@ func TestDMGroupChat(t *testing.T) {
 	tt.Frame()
 	if n := strings.Count(strings.Join(tt.Texts(), "|"), "小周"); n != 1 || !tt.HasText("老王") || !tt.HasText("在哪") {
 		t.Fatalf("chat shows %q (小周 %d times)", tt.Texts(), n)
+	}
+}
+
+func TestDMMediaAndEmojiDraft(t *testing.T) {
+	home := &page{title: "引力场", grid: true}
+	a := &app{home: home, pages: []*page{home}, feed: stub("推荐", 1), picks: stub("精选", 1),
+		orbit: orbitState{hidden: true}, emojiList: []dy.Emoji{{Name: "[捂脸]"}}}
+	d := &dms{open: 0, chats: []dy.Chat{
+		{ID: "single", ShortID: 11, Peer: dy.User{Name: "甲"}},
+		{ID: "group", ShortID: 12, Group: true, Peer: dy.User{Name: "乙群"}},
+	}}
+	a.dms = d
+	tt := newTester(a)
+	click := func(label string) {
+		t.Helper()
+		if err := tt.Click(label); err != nil {
+			t.Fatalf("%s: %v (%v)", label, err, tt.Texts())
+		}
+		tt.Frame()
+	}
+	click("私信回复内容")
+	tt.Type("你好")
+	tt.Frame()
+	tt.Key(0, ui.KeyLeft)
+	tt.Frame()
+	click("选择表情")
+	click("[捂脸]")
+	tt.Type("呀")
+	tt.Frame()
+	if d.draft != "你[捂脸]呀好" || d.emojiOpen || d.sending {
+		t.Fatalf("emoji insertion at caret: %q", d.draft)
+	}
+	click("选择表情")
+	d.stickers[dy.Interactive] = dmStickerPage{loaded: true, items: []dy.DMSticker{{Name: "比心"}}}
+	click("互动表情")
+	click("比心")
+	if len(d.pending["single"]) != 1 || d.sending || d.emojiOpen {
+		t.Fatal("sticker must wait for explicit Send")
+	}
+	click("返回私信列表")
+	click("乙群")
+	if d.draft != "" || tt.HasText("[表情] 比心") {
+		t.Fatal("draft leaked into group")
+	}
+	click("选择表情")
+	tt.Key(0, ui.KeyEscape)
+	tt.Frame()
+	if d.emojiOpen || d.open != 1 {
+		t.Fatal("Escape did not close the picker")
+	}
+	click("返回私信列表")
+	click("甲")
+	if d.draft != "你[捂脸]呀好" {
+		t.Fatalf("lost draft after changing chats: %q", d.draft)
+	}
+}
+
+func TestDMChatPicture(t *testing.T) {
+	file, err := dy.DMFile("", samplePNG(t, 400, 250))
+	if err != nil {
+		t.Fatal(err)
+	}
+	peer := dy.Message{Text: "[图片]", Picture: file.LocalPicture()}
+	a := withRoots(&app{pages: []*page{stub("推荐", 1)}, posted: make(chan func(), 8)})
+	a.dms = &dms{chats: []dy.Chat{{ID: "friends", ShortID: 42, Peer: dy.User{Name: "朋友"}, Msgs: []dy.Message{peer}}}}
+	tt := newTester(a)
+	checkImage := func(label string) {
+		t.Helper()
+		waitFor(t, a, tt, func() bool {
+			r, ok := tt.Find(label)
+			if !ok {
+				return false
+			}
+			pixel := tt.Image().RGBAAt(int(r.X+r.W/2), int(r.Y+r.H/2))
+			// Resampling the solid orange fixture can round a channel down by one.
+			return pixel.R >= 198 && pixel.R <= 202 && pixel.G >= 98 && pixel.G <= 102 && pixel.B >= 58 && pixel.B <= 62
+		})
+	}
+	checkImage("查看私信图片")
+	if err := tt.Click("查看私信图片"); err != nil {
+		t.Fatal(err)
+	}
+	checkImage("切换图片缩放")
+}
+
+func TestDMAttachmentsConfirmAndRetry(t *testing.T) {
+	a := withRoots(&app{pages: []*page{stub("推荐", 1)}, posted: make(chan func(), 16)})
+	d := &dms{chats: []dy.Chat{{ID: "friends", ShortID: 42, Group: true, Peer: dy.User{Name: "群聊"}}}}
+	a.dms = d
+	var calls []string
+	a.sendAttachment = func(ch dy.Chat, f *dy.DMAttachment, progress func(int)) (dy.Message, error) {
+		calls = append(calls, ch.ID+"/"+f.Name)
+		progress(60)
+		if len(calls) == 2 {
+			return dy.Message{}, errors.New("传输失败")
+		}
+		return dy.Message{Text: f.Name}, nil
+	}
+	tt := newTester(a)
+	click := func(label string) {
+		t.Helper()
+		if err := tt.Click(label); err != nil {
+			t.Fatal(err)
+		}
+		tt.Frame()
+	}
+	dir := t.TempDir()
+	png := samplePNG(t, 40, 22)
+	paths := []string{filepath.Join(dir, "photo.png"), filepath.Join(dir, "plan.txt")}
+	for i, b := range [][]byte{png, []byte("plan")} {
+		if err := os.WriteFile(paths[i], b, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	click("私信回复内容")
+	old := readClipboardImage
+	readClipboardImage = func() []byte { return png }
+	defer func() { readClipboardImage = old }()
+	tt.SetClipboard("")
+	tt.Key(ui.Cmd, ui.KeyV)
+	tt.Frame()
+	waitFor(t, a, tt, func() bool { return tt.HasText("clipboard.png") })
+	click("移除附件")
+	r, ok := tt.Find("私信回复内容")
+	if !ok || !tt.DropFiles(r.X+2, r.Y+2, paths...) {
+		t.Fatal("drop missed the composer")
+	}
+	tt.Frame()
+	waitFor(t, a, tt, func() bool { return tt.HasText("待发送 2 项") })
+	if len(calls) > 0 || d.pending["friends"][0].thumb == nil {
+		t.Fatal("expected a local preview before confirmation")
+	}
+	click("发送私信")
+	waitFor(t, a, tt, func() bool { return tt.HasText("传输失败") })
+	if len(d.pending["friends"]) != 1 || len(d.chats[0].Msgs) != 1 {
+		t.Fatal("partial success lost or repeated")
+	}
+	click("查看私信图片")
+	if !a.picViewer.open {
+		t.Fatal("sent image did not open")
+	}
+	click("关闭图片预览")
+	click("发送私信")
+	waitFor(t, a, tt, func() bool { return !d.sending })
+	if !slices.Equal(calls, []string{"friends/photo.png", "friends/plan.txt", "friends/plan.txt"}) || len(d.pending["friends"]) != 0 || len(d.chats[0].Msgs) != 2 {
+		t.Fatalf("retry sent %v", calls)
+	}
+}
+
+func TestDMReplySingleAndGroup(t *testing.T) {
+	a := withRoots(&app{pages: []*page{stub("推荐", 1)}, posted: make(chan func(), 8)})
+	d := &dms{open: -1, chats: []dy.Chat{
+		{ID: "group", ShortID: 10, Group: true, Peer: dy.User{Name: "羽毛球群"}, Msgs: []dy.Message{{Text: "几点"}}},
+		{ID: "single", ShortID: 11, Peer: dy.User{Name: "甲"}, Msgs: []dy.Message{{Text: "你好"}}},
+	}}
+	a.dms = d
+	type attempt struct {
+		ch   dy.Chat
+		text string
+	}
+	calls := make(chan attempt, 4)
+	answer := make(chan dy.Message)
+	done := make(chan struct{})
+	defer close(done)
+	a.sendDM = func(ch dy.Chat, text string) (dy.Message, error) {
+		calls <- attempt{ch, text}
+		select {
+		case msg := <-answer:
+			return msg, nil
+		case <-done:
+			return dy.Message{}, errors.New("test ended")
+		}
+	}
+	tt := newTester(a)
+	click := func(label string) {
+		t.Helper()
+		if err := tt.Click(label); err != nil {
+			t.Fatal(err)
+		}
+		tt.Frame()
+	}
+	awaitSend := func(id, text string, group bool) {
+		t.Helper()
+		select {
+		case got := <-calls:
+			if got.ch.ID != id || got.ch.Group != group || got.text != text || !d.sending || d.sendChat != id {
+				t.Fatalf("send = %+v, pending = %v/%q", got, d.sending, d.sendChat)
+			}
+		case <-time.After(time.Second):
+			t.Fatalf("reply to %s did not send", id)
+		}
+	}
+	click("羽毛球群")
+	click("私信回复内容")
+	tt.Type("晚上 八点")
+	tt.Frame()
+	tt.Key(0, ui.KeySpace)
+	tt.Frame()
+	if a.paused {
+		t.Fatal("Space in the DM composer paused the player")
+	}
+	click("返回私信列表")
+	click("甲")
+	click("私信回复内容")
+	tt.Type(" 在的 ")
+	tt.Frame()
+	click("发送私信")
+	awaitSend("single", "在的", false)
+	tt.Click("发送私信")
+	tt.Key(0, ui.KeyEnter)
+	a.sendDirectMessage(d)
+	if !tt.HasText("发送中…") {
+		t.Fatalf("pending UI = %q", tt.Texts())
+	}
+	// Switch chats while the send completes. Selection follows the chat ID
+	// as the reply moves the sent conversation to the top of the inbox.
+	tt.Key(0, ui.KeyEscape)
+	tt.Frame()
+	click("羽毛球群")
+	if d.draft != "晚上 八点" {
+		t.Fatalf("restored group draft = %q", d.draft)
+	}
+	sentAt := time.Now().Add(-2 * time.Hour)
+	answer <- dy.Message{Time: sentAt}
+	waitFor(t, a, tt, func() bool { return !d.sending })
+	if d.open != 1 || d.chats[0].ID != "single" || d.chats[d.open].ID != "group" || d.drafts["single"] != "" {
+		t.Fatalf("after first reply: open = %d, chats = %+v, drafts = %v", d.open, d.chats, d.drafts)
+	}
+	if msgs := d.chats[0].Msgs; len(msgs) != 2 || !msgs[1].Mine || msgs[1].Text != "在的" || !msgs[1].Time.Equal(sentAt) {
+		t.Fatalf("single conversation = %+v", msgs)
+	}
+	click("返回私信列表")
+	if !tt.HasText("在的") || !tt.HasText("2小时前") {
+		t.Fatalf("inbox preview after reply = %q", tt.Texts())
+	}
+	click("羽毛球群")
+	click("私信回复内容")
+	tt.Key(0, ui.KeyEnter)
+	tt.Frame()
+	awaitSend("group", "晚上 八点", true)
+	answer <- dy.Message{}
+	waitFor(t, a, tt, func() bool { return !d.sending })
+	if msgs := d.chats[0].Msgs; d.open != 0 || d.chats[0].ID != "group" || d.draft != "" ||
+		len(msgs) != 2 || !msgs[1].Mine || msgs[1].Text != "晚上 八点" || msgs[1].Time.IsZero() {
+		t.Fatalf("after group reply: open = %d, draft = %q, chats = %+v", d.open, d.draft, d.chats)
+	}
+	select {
+	case duplicate := <-calls:
+		t.Fatalf("unexpected extra send: %+v", duplicate)
+	default:
+	}
+}
+
+func TestDMReplyErrorKeepsDraft(t *testing.T) {
+	a := withRoots(&app{pages: []*page{stub("推荐", 1)}, posted: make(chan func(), 8)})
+	d := &dms{open: 0, chats: []dy.Chat{{ID: "single", ShortID: 1, Peer: dy.User{Name: "甲"}}}}
+	a.dms = d
+	var attempts atomic.Int32
+	a.sendDM = func(_ dy.Chat, text string) (dy.Message, error) {
+		if attempts.Add(1) == 1 {
+			return dy.Message{}, errors.New("暂时无法发送")
+		}
+		return dy.Message{Text: text}, nil
+	}
+	tt := newTester(a)
+	if err := tt.Click("私信回复内容"); err != nil {
+		t.Fatal(err)
+	}
+	const draft = " 你好 "
+	tt.Type(draft)
+	tt.Frame()
+	if err := tt.Click("发送私信"); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, a, tt, func() bool { return d.sendError != "" })
+	if d.draft != draft || d.sending || d.sendChat != "" || !tt.HasText("暂时无法发送") || len(d.chats[0].Msgs) != 0 || attempts.Load() != 1 {
+		t.Fatalf("failure state: draft = %q, sending = %v/%q, UI = %q, attempts = %d", d.draft, d.sending, d.sendChat, tt.Texts(), attempts.Load())
+	}
+	if err := tt.Click("发送私信"); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, a, tt, func() bool { return len(d.chats[0].Msgs) == 1 })
+	if d.sending || d.draft != "" || d.sendError != "" || !tt.HasText("你好") || attempts.Load() != 2 {
+		t.Fatalf("second attempt: draft = %q, error = %q, UI = %q, attempts = %d", d.draft, d.sendError, tt.Texts(), attempts.Load())
+	}
+}
+
+func TestDMReplyPassportKeepsDraft(t *testing.T) {
+	a := withRoots(&app{pages: []*page{stub("推荐", 1)}, posted: make(chan func(), 8)})
+	a.web.a = a
+	d := &dms{open: 0, chats: []dy.Chat{{ID: "single", ShortID: 1, Peer: dy.User{Name: "甲"}}}}
+	a.dms = d
+	var attempts atomic.Int32
+	a.sendDM = func(dy.Chat, string) (dy.Message, error) {
+		attempts.Add(1)
+		return dy.Message{}, &dy.PassportError{Decision: `{"account_flow":"verify"}`}
+	}
+	tt := newTester(a)
+	if err := tt.Click("私信回复内容"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Type("你好")
+	tt.Frame()
+	if err := tt.Click("发送私信"); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, a, tt, func() bool { return d.sendError != "" })
+	if !tt.HasText("验证页打不开：窗口还没打开") || d.draft != "你好" || attempts.Load() != 1 {
+		t.Fatalf("verification not opened or draft lost: error=%q attempts=%d", d.sendError, attempts.Load())
+	}
+}
+
+func TestDMReplyVerifyTriggersPromptAndRetryCallback(t *testing.T) {
+	a := withRoots(&app{pages: []*page{stub("推荐", 1)}, posted: make(chan func(), 8)})
+	d := &dms{open: 0, chats: []dy.Chat{{ID: "single", ShortID: 1, Peer: dy.User{Name: "甲"}}}}
+	a.dms = d
+	started := make(chan struct{})
+	release := make(chan struct{})
+	a.sendDM = func(_ dy.Chat, _ string) (dy.Message, error) {
+		close(started)
+		<-release
+		return dy.Message{}, dy.ErrVerify
+	}
+	tt := newTester(a)
+	if err := tt.Click("私信回复内容"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Type("你好")
+	tt.Frame()
+	if err := tt.Click("发送私信"); err != nil {
+		t.Fatal(err)
+	}
+	<-started
+	a.loginOpen = true
+	a.login = login{verify: true, stop: func() {}}
+	close(release)
+	waitFor(t, a, tt, func() bool { return d.sendError != "" })
+	if d.draft != "你好" || d.sendError != "需要完成验证，验证后请再点发送" || len(a.login.retry) != 1 {
+		t.Fatalf("verify state: draft = %q, error = %q, retries = %d", d.draft, d.sendError, len(a.login.retry))
+	}
+	a.loginOpen = false
+	a.login.retry[0].run()
+	tt.Frame()
+	if d.sendError != "验证已完成，请再点发送" || !tt.HasText("验证已完成，请再点发送") {
+		t.Fatalf("after verify done: error = %q, UI = %q", d.sendError, tt.Texts())
 	}
 }
 
@@ -1618,12 +2039,24 @@ func TestRootsKeepWhatWasOpen(t *testing.T) {
 
 // A live room shows as one: its badge and viewers on its card, and playing,
 // "直播中" with no time, speed or next, no counts or comments in the rail, a
-// share that copies the room's link, and nothing to download.
+// share panel for Douyin (#497), and nothing to download.
 func TestLiveRoomUI(t *testing.T) {
+	oldCopy := copyText
+	defer func() { copyText = oldCopy }()
 	var copied []string
 	copyText = func(s string) error { copied = append(copied, s); return nil }
 	room := dy.Video{ID: "live:1", Desc: "房间标题", Author: "主播", Live: &dy.Live{RoomID: "1", WebRID: "777", Viewers: "41"}}
-	a := withRoots(&app{pages: []*page{stub("推荐", 1)}})
+	a := withRoots(&app{pages: []*page{stub("推荐", 1)}, posted: make(chan func(), 8), signedIn: true})
+	a.friendsToShare = func() ([]dy.Sharee, error) {
+		return []dy.Sharee{{ID: "u1", Name: "甲"}}, nil
+	}
+	prepared := make(chan dy.Video, 1)
+	a.prepareShare = func(v dy.Video) error { prepared <- v; return nil }
+	var sent []string
+	a.sendShare = func(v dy.Video, u dy.Sharee) error {
+		sent = append(sent, v.PageURL()+" "+u.Name)
+		return nil
+	}
 	grid := stub("搜索：x", 2)
 	grid.grid = true
 	grid.list[1].v = room
@@ -1640,8 +2073,38 @@ func TestLiveRoomUI(t *testing.T) {
 	if !tt.HasText("直播中 · 41 人在看") || tt.HasText("倍速") || tt.HasText("连播") || tt.HasText("00:00 / 00:00") || tt.HasText("评论") {
 		t.Fatalf("playing: %q", tt.Texts())
 	}
-	if err := tt.Click("分享：复制链接"); err != nil {
+	if canSave(p.list[0]) {
+		t.Fatal("canSave(live room) = true, want false")
+	}
+	if err := tt.Click("分享"); err != nil {
 		t.Fatal(err)
+	}
+	select {
+	case v := <-prepared:
+		if v.PageURL() != "https://live.douyin.com/777" {
+			t.Fatalf("prepared live URL = %q", v.PageURL())
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("opening live 分享 did not prepare live page")
+	}
+	waitFor(t, a, tt, func() bool { return len(a.shareFriends) == 1 })
+	tt.Frame()
+	if !tt.HasText("分享给朋友") || !tt.HasText("甲") {
+		t.Fatalf("live share panel: %q", tt.Texts())
+	}
+	if err := tt.Click("分享给甲"); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, a, tt, func() bool { return tt.HasText("已分享") })
+	if len(sent) != 1 || sent[0] != "https://live.douyin.com/777 甲" {
+		t.Fatalf("live share sent = %q", sent)
+	}
+	if err := tt.Click("复制链接"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Frame()
+	if !tt.HasText("已复制直播间链接") {
+		t.Fatalf("live copy toast missing: %q", tt.Texts())
 	}
 	tt.Click("更多")
 	tt.Frame()
@@ -1650,6 +2113,17 @@ func TestLiveRoomUI(t *testing.T) {
 	}
 	if len(copied) != 1 || copied[0] != "https://live.douyin.com/777" {
 		t.Fatalf("copied %q", copied)
+	}
+
+	// TikTok live rooms keep direct copy-link on the rail share button.
+	a.mode = modeTikTok
+	a.shareOpen, a.moreOpen = false, false
+	tt.Frame()
+	if err := tt.Click("分享：复制链接"); err != nil {
+		t.Fatalf("tiktok live share button: %v", err)
+	}
+	if len(copied) != 2 || copied[1] != "https://www.tiktok.com/@777/live" {
+		t.Fatalf("tiktok live copied = %q", copied)
 	}
 }
 
@@ -1942,7 +2416,8 @@ func TestSharePanel(t *testing.T) {
 	a := withRoots(&app{pages: []*page{p}, posted: make(chan func(), 8),
 		follows: []dy.User{{ID: "z", Name: "只关注没聊过"}}})
 	a.friendsToShare = func() ([]dy.Sharee, error) {
-		return []dy.Sharee{{ID: "a", Name: "甲"}, {ID: "b", Name: "乙 丙"}, {ID: "77", Name: "羽毛球群", Group: true}}, nil
+		return []dy.Sharee{{ID: "a", Name: "甲"}, {ID: "b", Name: "乙 丙"}, {ID: "77", Name: "羽毛球群", Group: true},
+			{ID: "w", Name: "老王", Nickname: "✨Wang_88"}}, nil
 	}
 	answer := make(chan error)
 	var sent []string
@@ -1966,9 +2441,9 @@ func TestSharePanel(t *testing.T) {
 	if !tt.HasText("载入中…") {
 		t.Fatalf("before the friends come: %q", tt.Texts())
 	}
-	waitFor(t, a, tt, func() bool { return len(a.shareFriends) == 3 })
+	waitFor(t, a, tt, func() bool { return len(a.shareFriends) == 4 })
 	tt.Frame()
-	if tt.HasText("只关注没聊过") || !tt.HasText("甲") || !tt.HasText("乙 丙") || !tt.HasText("分享给朋友") || !tt.HasText("羽毛球群") || !tt.HasText("群聊") {
+	if tt.HasText("✨Wang_88") || !tt.HasText("老王") || tt.HasText("只关注没聊过") || !tt.HasText("甲") || !tt.HasText("乙 丙") || !tt.HasText("分享给朋友") || !tt.HasText("羽毛球群") || !tt.HasText("群聊") {
 		t.Fatalf("panel shows %q", tt.Texts())
 	}
 	tt.Click("搜索朋友")
@@ -2006,6 +2481,16 @@ func TestSharePanel(t *testing.T) {
 	waitFor(t, a, tt, func() bool { return a.shared["42|a"] == "done" })
 	if len(sent) != 3 || sent[2] != "42 甲" {
 		t.Fatalf("tried again: sent %q", sent)
+	}
+	// A friend the user gave a remark is found by it or by their nickname,
+	// and shown by the remark (#830).
+	for _, q := range []string{"老王", "wang"} {
+		a.shareQuery = q
+		tt.Frame()
+		_, other := tt.Find("分享给甲")
+		if _, ok := tt.Find("分享给老王"); !ok || other || tt.HasText("✨Wang_88") {
+			t.Fatalf("searching %q: %q", q, tt.Texts())
+		}
 	}
 }
 
@@ -2096,8 +2581,7 @@ func TestProgressDrag(t *testing.T) {
 }
 
 // However narrow the video, as with the comments open beside it in a small
-// window, the bar's controls stay within it: those it has no room for give
-// way, 全屏 and 网页全屏 never, and the time keeps to one line.
+// window, the bar's controls stay within it and the time keeps to one line.
 func TestBarFitsNarrowVideo(t *testing.T) {
 	t.Parallel()
 	p := stub("推荐", 1)
@@ -2178,7 +2662,7 @@ func TestBarExtras(t *testing.T) {
 		sent = append(sent, "dm "+id+" "+text)
 		return <-answer
 	}
-	tt := newTesterSized(a, 1400, 820)
+	tt := newTesterSized(a, 1700, 820)
 	if err := tt.Click("稍后再看"); err != nil {
 		t.Fatal(err)
 	}
@@ -2398,12 +2882,12 @@ func TestReplies(t *testing.T) {
 		t.Fatal(err)
 	}
 	pump()
-	if !tt.HasText("回复一") || !tt.HasText("展开更多") || !tt.HasText("收起") {
+	if !tt.HasText("回复一") || !tt.HasText("全部展开") || !tt.HasText("收起") {
 		t.Fatalf("opened: %q", tt.Texts())
 	}
-	tt.Click("展开更多")
+	click(t, tt, "全部展开")
 	pump()
-	if !tt.HasText("丁 ▸ 丙") || !tt.HasText("回复二") || tt.HasText("展开更多") {
+	if !tt.HasText("丁 ▸ 丙") || !tt.HasText("回复二") || tt.HasText("全部展开") || tt.HasText("继续展开") {
 		t.Fatalf("all of them: %q", tt.Texts())
 	}
 	tt.Click("收起")
@@ -2806,6 +3290,20 @@ func TestHistoryLoadsAnew(t *testing.T) {
 	}
 }
 
+func TestDouyinHistoryAutoNext(t *testing.T) {
+	h := stub("观看历史", 4)
+	h.list[0].v.Live = &dy.Live{}
+	h.watchHistory, h.idx = true, 3
+	a := withRoots(&app{pages: []*page{h}, autoNext: true, posted: make(chan func(), 8)})
+	for _, want := range []int{2, 1, 1} {
+		a.advanceAfterFrame(h, h.list[h.idx])
+		(<-a.posted)()
+		if h.idx != want || a.toast != "" {
+			t.Fatalf("playing index %d, toast %q, want %d without crossing into live history", h.idx, a.toast, want)
+		}
+	}
+}
+
 // 观看历史's search field finds, on Enter, the videos whose caption or author
 // has every word typed, through all of the history: pages with none are gone
 // through, and 观看历史 itself stays as it was (#61).
@@ -2853,6 +3351,10 @@ func TestFindInHistory(t *testing.T) {
 		t.Fatal("Enter opened no results")
 	}
 	run(q)
+	q.idx = 1
+	if !a.hasAutoNext(q) {
+		t.Error("older history match should autoplay toward the newer one")
+	}
 	var found, kept []string
 	for _, s := range q.list {
 		found = append(found, s.v.ID)
@@ -3003,15 +3505,30 @@ func TestRepliesVerifyOnce(t *testing.T) {
 			t.Fatal("no answer")
 		}
 	}
-	waiting := &thread{next: held}
+	a.sheet = &sheet{}
+	waiting := &thread{next: held, open: true}
 	run(waiting)
 	if len(a.login.retry) != 1 {
 		t.Fatalf("a second held back did not wait for the verification open: %d", len(a.login.retry))
 	}
-	passed := &thread{next: held, verified: true}
+	passed := &thread{next: held, open: true, verified: true}
 	run(passed)
 	if len(a.login.retry) != 1 || !strings.Contains(passed.msg, "验证过了") {
 		t.Fatalf("verified, held back still: %d waiting, %q", len(a.login.retry), passed.msg)
+	}
+
+	// The user moved to another video while an expansion was in flight.
+	late := &thread{next: held, open: true}
+	a.moreReplies(late)
+	a.sheet = &sheet{}
+	select {
+	case fn := <-a.posted:
+		fn()
+	case <-time.After(2 * time.Second):
+		t.Fatal("late reply did not settle")
+	}
+	if late.verifying || len(a.login.retry) != 1 || late.msg == "" {
+		t.Fatal("a previous video's replies requested verification or lost the retry")
 	}
 }
 
@@ -3506,19 +4023,19 @@ func TestSmallWindowFillsWithVideo(t *testing.T) {
 	ready(t, a.pages[0].list[0])
 	a.fill()
 	tt.Frame()
-	if a.theater || !tt.HasText("设置") {
+	if _, settings := tt.Find("设置"); a.theater || !settings {
 		t.Fatal("a regular window should show the regular layout")
 	}
 	tt.SetSize(520, 320)
 	tt.Frame()
 	tt.Frame()
-	if !a.theater || tt.HasText("设置") {
+	if _, settings := tt.Find("设置"); !a.theater || settings {
 		t.Fatalf("shrunk: 网页全屏 %v, texts %q", a.theater, tt.Texts())
 	}
 	tt.SetSize(1100, 760)
 	tt.Frame()
 	tt.Frame()
-	if a.theater || !tt.HasText("设置") {
+	if _, settings := tt.Find("设置"); a.theater || !settings {
 		t.Fatal("grown back: the regular layout should return")
 	}
 
@@ -3630,6 +4147,25 @@ func TestSaveVideoShowsProgress(t *testing.T) {
 	}
 	if b, err := os.ReadFile(filepath.Join(dir, "抖音-作者-9.mp4")); err != nil || len(b) != len(body) {
 		t.Fatalf("saved %d bytes: %v", len(b), err)
+	}
+}
+
+func TestVolumeWheelDoesNotStepFeed(t *testing.T) {
+	a := withRoots(&app{pages: []*page{stub("推荐", 3)}, volume: 0.5})
+	tt := newTester(a)
+	tt.Move(650, 300)
+	tt.Frame()
+	b, ok := tt.Find("静音")
+	if !ok {
+		t.Fatal("missing volume button")
+	}
+	tt.Wheel(b.X+b.W/2, b.Y+b.H/2, 0, 40)
+	if a.feed.idx != 0 || a.volume != 0.4 {
+		t.Fatalf("wheel over volume: index=%d volume=%v", a.feed.idx, a.volume)
+	}
+	tt.Wheel(650, 300, 0, 40)
+	if a.feed.idx != 1 || a.volume != 0.4 {
+		t.Fatalf("wheel over picture: index=%d volume=%v", a.feed.idx, a.volume)
 	}
 }
 

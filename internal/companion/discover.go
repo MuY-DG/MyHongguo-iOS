@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"os"
 	"sort"
 	"strconv"
 	"strings"
@@ -38,7 +39,7 @@ type responder struct {
 func startResponder(peer func() Peer) *responder {
 	r := &responder{peer: peer}
 	mdnsBound := 0
-	for _, ifc := range multicastInterfaces() {
+	for _, ifc := range multicastInterfaces(LocalInterfaces()) {
 		ifc := ifc
 		if c, err := net.ListenMulticastUDP("udp4", &ifc, mdnsGroup); err == nil {
 			r.conns = append(r.conns, c)
@@ -62,31 +63,11 @@ func startResponder(peer func() Peer) *responder {
 	return r
 }
 
-func multicastInterfaces() []net.Interface {
-	ifs, err := net.Interfaces()
-	if err != nil {
-		return nil
-	}
+func multicastInterfaces(ifs []LANInterface) []net.Interface {
 	var out []net.Interface
 	for _, ifc := range ifs {
-		if ifc.Flags&net.FlagUp == 0 || ifc.Flags&net.FlagMulticast == 0 || ifc.Flags&net.FlagLoopback != 0 {
-			continue
-		}
-		addrs, err := ifc.Addrs()
-		if err != nil {
-			continue
-		}
-		for _, a := range addrs {
-			n, ok := a.(*net.IPNet)
-			if !ok {
-				continue
-			}
-			ip := n.IP.To4()
-			if ip == nil || ip.IsLoopback() || ip.IsLinkLocalUnicast() {
-				continue
-			}
-			out = append(out, ifc)
-			break
+		if ifc.Flags&net.FlagMulticast != 0 && ifc.Index > 0 {
+			out = append(out, ifc.Interface)
 		}
 	}
 	return out
@@ -227,7 +208,8 @@ func parseMDNS(b []byte, from *net.UDPAddr) (Peer, bool) {
 // probe, falling back to a private /24 unicast sweep when multicast and
 // broadcast get no reply (such as 5 GHz Wi-Fi routers isolating L2 broadcasts).
 func Discover(ctx context.Context, wait time.Duration) ([]Peer, error) {
-	return discoverWith(ctx, wait, DiscoveryPort, broadcastAddrs(), lanUnicastTargets, true)
+	ifs := LocalInterfaces()
+	return discoverWith(ctx, wait, DiscoveryPort, broadcastAddrs(ifs), func() []net.IP { return lanUnicastTargets(ifs) }, true)
 }
 
 func discoverWith(ctx context.Context, wait time.Duration, probePort int, bcasts []net.IP, unicastTargets func() []net.IP, sendMDNS bool) ([]Peer, error) {
@@ -369,14 +351,18 @@ func probeHostPort(ctx context.Context, host string, port int, wait time.Duratio
 	if dl, ok := ctx.Deadline(); ok && dl.Before(deadline) {
 		deadline = dl
 	}
-	_, _ = c.WriteToUDP([]byte(probeMessage), target)
+	if _, err := c.WriteToUDP([]byte(probeMessage), target); err != nil {
+		return Peer{}, err
+	}
 	lastSent := time.Now()
 	buf := make([]byte, 2048)
 
 	for time.Now().Before(deadline) && ctx.Err() == nil {
 		now := time.Now()
 		if now.Sub(lastSent) >= 400*time.Millisecond {
-			_, _ = c.WriteToUDP([]byte(probeMessage), target)
+			if _, err := c.WriteToUDP([]byte(probeMessage), target); err != nil {
+				return Peer{}, err
+			}
 			lastSent = now
 		}
 		step := now.Add(200 * time.Millisecond)
@@ -386,7 +372,10 @@ func probeHostPort(ctx context.Context, host string, port int, wait time.Duratio
 		_ = c.SetReadDeadline(step)
 		n, from, err := c.ReadFromUDP(buf)
 		if err != nil {
-			continue
+			if errors.Is(err, os.ErrDeadlineExceeded) {
+				continue
+			}
+			return Peer{}, err
 		}
 		if from == nil || (!from.IP.Equal(ip4) && !(ip4.IsLoopback() && from.IP.IsLoopback())) {
 			continue
@@ -406,33 +395,176 @@ func probeHostPort(ctx context.Context, host string, port int, wait time.Duratio
 	return Peer{}, ErrProbeTimeout
 }
 
+// LANAddr describes one private IPv4 address bound on a local network interface.
+type LANAddr struct {
+	Addr      string `json:"addr"`
+	Interface string `json:"interface"`
+	Virtual   bool   `json:"virtual,omitempty"`
+}
+
+// LocalLANAddrDetails returns this machine's non-loopback, non-link-local
+// private IPv4 addresses with interface metadata, sorting physical LAN
+// interfaces before virtual/container/bridge interfaces and common home LAN
+// ranges (192.168.x.x) first within each group.
+func LocalLANAddrDetails() []LANAddr {
+	var entries []LANAddr
+	for _, ifc := range LocalInterfaces() {
+		virt := isVirtualInterfaceName(ifc.Name)
+		for _, n := range ifc.IPv4 {
+			if ip4 := n.IP.To4(); isLANIPv4(ip4) {
+				entries = append(entries, LANAddr{
+					Addr:      ip4.String(),
+					Interface: ifc.Name,
+					Virtual:   virt,
+				})
+			}
+		}
+	}
+	return rankLANAddrDetails(entries)
+}
+
 // LocalLANAddrs returns this machine's non-loopback, non-link-local private
-// IPv4 addresses sorted with common home LAN ranges (192.168.x.x) first.
+// IPv4 addresses sorted with physical LAN interfaces and common home LAN ranges
+// (192.168.x.x) first. When at least one physical LAN address exists, virtual
+// container/bridge interfaces are omitted; otherwise virtual addresses are
+// returned as a fallback.
 func LocalLANAddrs() []string {
-	ifs, err := net.Interfaces()
-	if err != nil {
+	return selectLANAddrs(LocalLANAddrDetails())
+}
+
+func selectLANAddrs(details []LANAddr) []string {
+	if len(details) == 0 {
 		return nil
 	}
-	var ips []net.IP
-	for _, ifc := range ifs {
-		if ifc.Flags&net.FlagUp == 0 || ifc.Flags&net.FlagLoopback != 0 || ifc.Flags&net.FlagPointToPoint != 0 {
+	physical := make([]string, 0, len(details))
+	all := make([]string, 0, len(details))
+	for _, d := range details {
+		if d.Addr == "" {
 			continue
 		}
-		addrs, err := ifc.Addrs()
-		if err != nil {
-			continue
-		}
-		for _, a := range addrs {
-			n, ok := a.(*net.IPNet)
-			if !ok {
-				continue
-			}
-			if ip4 := n.IP.To4(); isLANIPv4(ip4) {
-				ips = append(ips, ip4)
-			}
+		all = append(all, d.Addr)
+		if !d.Virtual {
+			physical = append(physical, d.Addr)
 		}
 	}
-	return rankLANIPs(ips)
+	if len(physical) > 0 {
+		return physical
+	}
+	return all
+}
+
+var virtualInterfacePrefixes = []string{
+	"docker",
+	"br-",
+	"veth",
+	"cni",
+	"flannel",
+	"virbr",
+	"vboxnet",
+	"vmnet",
+	"podman",
+	"kube",
+	"cali",
+	"zt",
+	"tailscale",
+	"wg",
+	"tun",
+	"tap",
+	"utun",
+	"bridge",
+	"cilium",
+	"weave",
+	"lxcbr",
+	"lxdbr",
+	"incusbr",
+	"vxlan",
+	"dummy",
+	"awdl",
+	"llw",
+	"anpi",
+}
+
+func isVirtualInterfaceName(name string) bool {
+	lower := strings.ToLower(strings.TrimSpace(name))
+	if lower == "" || lower == "lo" {
+		return true
+	}
+	for _, p := range virtualInterfacePrefixes {
+		if strings.HasPrefix(lower, p) {
+			return true
+		}
+	}
+	return false
+}
+
+func physicalInterfacePriority(name string) int {
+	lower := strings.ToLower(strings.TrimSpace(name))
+	for _, p := range []string{"eth", "eno", "enp", "ens", "en", "wlan", "wl", "bond", "em", "team"} {
+		if strings.HasPrefix(lower, p) {
+			return 0
+		}
+	}
+	return 1
+}
+
+func rankLANAddrDetails(entries []LANAddr) []LANAddr {
+	type item struct {
+		detail LANAddr
+		ip4    net.IP
+	}
+	byAddr := make(map[string]item, len(entries))
+	for _, e := range entries {
+		ip4 := net.ParseIP(strings.TrimSpace(e.Addr)).To4()
+		if !isLANIPv4(ip4) {
+			continue
+		}
+		addr := ip4.String()
+		name := strings.TrimSpace(e.Interface)
+		virt := e.Virtual || isVirtualInterfaceName(name)
+		cand := item{
+			detail: LANAddr{
+				Addr:      addr,
+				Interface: name,
+				Virtual:   virt,
+			},
+			ip4: ip4,
+		}
+		if prev, exists := byAddr[addr]; exists {
+			// Prefer physical over virtual when the same IP appears twice.
+			if prev.detail.Virtual && !cand.detail.Virtual {
+				byAddr[addr] = cand
+			}
+			continue
+		}
+		byAddr[addr] = cand
+	}
+	list := make([]item, 0, len(byAddr))
+	for _, it := range byAddr {
+		list = append(list, it)
+	}
+	sort.Slice(list, func(i, j int) bool {
+		a, b := list[i], list[j]
+		if a.detail.Virtual != b.detail.Virtual {
+			return !a.detail.Virtual
+		}
+		if !a.detail.Virtual {
+			if pa, pb := physicalInterfacePriority(a.detail.Interface), physicalInterfacePriority(b.detail.Interface); pa != pb {
+				return pa < pb
+			}
+		}
+		if pi, pj := lanIPPriority(a.ip4), lanIPPriority(b.ip4); pi != pj {
+			return pi < pj
+		}
+		if a.detail.Addr != b.detail.Addr {
+			return a.detail.Addr < b.detail.Addr
+		}
+		return a.detail.Interface < b.detail.Interface
+	})
+	out := make([]LANAddr, len(list))
+	for i, it := range list {
+		out[i] = it.detail
+	}
+	return out
 }
 
 func isLANIPv4(ip net.IP) bool {
@@ -480,25 +612,10 @@ func rankLANIPs(ips []net.IP) []string {
 	return out
 }
 
-func lanUnicastTargets() []net.IP {
-	ifs, err := net.Interfaces()
-	if err != nil {
-		return nil
-	}
+func lanUnicastTargets(ifs []LANInterface) []net.IP {
 	var nets []*net.IPNet
 	for _, ifc := range ifs {
-		if ifc.Flags&net.FlagUp == 0 || ifc.Flags&net.FlagLoopback != 0 || ifc.Flags&net.FlagPointToPoint != 0 {
-			continue
-		}
-		addrs, err := ifc.Addrs()
-		if err != nil {
-			continue
-		}
-		for _, a := range addrs {
-			if n, ok := a.(*net.IPNet); ok {
-				nets = append(nets, n)
-			}
-		}
+		nets = append(nets, ifc.IPv4...)
 	}
 	return subnetUnicastTargets(nets, maxUnicastSubnets)
 }
@@ -573,17 +690,14 @@ func subnetUnicastTargets(nets []*net.IPNet, maxSubnets int) []net.IP {
 
 // broadcastAddrs is the limited broadcast and each IPv4 interface's
 // directed broadcast.
-func broadcastAddrs() []net.IP {
+func broadcastAddrs(ifs []LANInterface) []net.IP {
 	out := []net.IP{net.IPv4bcast}
-	ifs, _ := net.Interfaces()
 	for _, ifc := range ifs {
-		if ifc.Flags&net.FlagUp == 0 || ifc.Flags&net.FlagBroadcast == 0 {
+		if ifc.Flags&net.FlagBroadcast == 0 {
 			continue
 		}
-		addrs, _ := ifc.Addrs()
-		for _, a := range addrs {
-			n, ok := a.(*net.IPNet)
-			if !ok || n.IP.To4() == nil || n.IP.IsLoopback() {
+		for _, n := range ifc.IPv4 {
+			if !n.IP.IsGlobalUnicast() {
 				continue
 			}
 			ip, mask := n.IP.To4(), n.Mask

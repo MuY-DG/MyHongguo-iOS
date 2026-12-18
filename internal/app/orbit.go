@@ -289,6 +289,9 @@ func (a *app) prevOrbit() {
 }
 
 func (a *app) handleOrbitScroll(ev ui.InputEvent) bool {
+	if a.zoomWheel(ev) {
+		return true
+	}
 	if ev.Kind != ui.InputScroll || ev.Momentum || ev.DY == 0 || a.orbit.hidden {
 		return false
 	}
@@ -394,9 +397,35 @@ const (
 	dockEdgeW    = float32(10)
 )
 
-// dockAway reports whether 播放时隐藏侧栏 has the dock out of the way: a
-// video plays, and the page takes the room the dock had (#331).
-func (a *app) dockAway() bool { return a.dockAwayWhilePlaying && a.showsPlayer() }
+type dockAwayMode string
+
+const (
+	dockAwayOff     = ""
+	dockAwayPlaying = "playing"
+	dockAwayAlways  = "always"
+)
+
+func normalizeDockAwayMode(mode string, legacyBool bool) string {
+	switch mode {
+	case dockAwayAlways, dockAwayPlaying:
+		return mode
+	case "":
+		if legacyBool {
+			return dockAwayPlaying
+		}
+	}
+	return dockAwayOff
+}
+
+func (a *app) dockAway() bool {
+	if a.mode == modeLive || a.split.on && !a.split.detached && a.split.zoomed {
+		return false
+	}
+	if a.mode == modeFanqie && (a.fqBeside() || a.fq != nil && a.fq.top() != nil && a.fq.top().kind == fqPageReader) {
+		return false
+	}
+	return a.dockAwayMode == dockAwayAlways || a.dockAwayMode == dockAwayPlaying && a.showsPlayer()
+}
 
 // pageLeft is where a page's content starts: right of the dock at rest, or
 // near the window's edge while the dock is away.
@@ -512,6 +541,9 @@ func (a *app) pinButton(c *ui.Context) ui.Element {
 	b.ContextMenu(func(m *ui.Menu) { // 透明度 at a click, the keys' steps (#15)
 		for _, v := range seeThroughSteps {
 			if m.Item(seeThroughLabel(v)).Radio(a.seeThrough == v).Chosen() {
+				if a.pip == nil && v > 0.05 {
+					a.alwaysOnTop = true
+				}
 				a.pickSeeThrough(v)
 			}
 		}
@@ -898,8 +930,9 @@ func (a *app) windowTopControls(c *ui.Context, compact bool) {
 	if !compact {
 		a.updatePill(c)
 	}
-	themeIcon := onOff(pal.dark, iconSun, iconMoon)
-	themeLabel := onOff(pal.dark, "切换浅色主题", "切换深色主题")
+	dark := a.orbitIsDark()
+	themeIcon := onOff(dark, iconSun, iconMoon)
+	themeLabel := onOff(dark, "切换浅色主题", "切换深色主题")
 	if iconButton(c.Key("theme"), themeIcon, 16, pal.muted, themeLabel).Clicked() {
 		a.toggleOrbitTheme()
 	}
@@ -910,7 +943,7 @@ func (a *app) windowTopControls(c *ui.Context, compact bool) {
 		if iconButton(c.Key("settings"), iconSettings, 16, onOff(a.settingsOpen, pal.strong, pal.muted), "设置").Clicked() {
 			a.settingsOpen = true
 		}
-		if a.upd.found != nil && (a.upd.dismissed || compact) && !a.upd.busy {
+		if (a.upd.found != nil && (a.upd.dismissed || compact) && !a.upd.busy) || a.pluginUpdateCount() > 0 {
 			ui.Box(c).Absolute().Top(5).Right(5).Size(7, 7).Radius(4).Background(pal.accent).
 				HitTest(func(float32, float32, ui.Rect) bool { return false })
 		}
@@ -929,15 +962,40 @@ func (a *app) topRight(c *ui.Context) {
 	w, _ := a.roomSize(c)
 	if b := row.Bounds(); b.W > 0 {
 		measured(c, &a.topRightX, b.X)
-	} else {
+	} else if a.topRightX <= 0 {
 		measured(c, &a.topRightX, w-right)
 	}
-	nameW := onOff(w < 1100, float32(56), 100) // the search field's, in a narrow window
+	sv := c.Services()
+	row.Draw(func(_ *ui.Painter, r ui.Rect) {
+		if r.W > 0 {
+			measuredServices(sv, &a.topRightX, r.X)
+		}
+	})
+	availW := w - right
+	var nameW float32
+	switch {
+	case availW >= 1080:
+		nameW = 100
+	case availW >= 920:
+		nameW = 56
+	}
 	row.Children(func() {
 		if !horizSplit {
 			a.updatePill(c)
-			themeIcon := onOff(pal.dark, iconSun, iconMoon)
-			themeLabel := onOff(pal.dark, "切换浅色主题", "切换深色主题")
+			ui.Box(c.Key("top-dl-wrap")).Children(func() {
+				active := a.hasActiveDownloads()
+				if iconButton(c.Key("top-downloads"), iconDownload, 16, onOff(active, pal.accent, pal.muted), "下载列表").Clicked() {
+					a.openDownloadsList()
+				}
+				if active {
+					ui.Box(c).Absolute().Top(5).Right(5).Size(7, 7).Radius(4).
+						Background(pal.accent).
+						HitTest(func(float32, float32, ui.Rect) bool { return false })
+				}
+			})
+			dark := a.orbitIsDark()
+			themeIcon := onOff(dark, iconSun, iconMoon)
+			themeLabel := onOff(dark, "切换浅色主题", "切换深色主题")
 			if iconButton(c.Key("theme"), themeIcon, 16, pal.muted, themeLabel).Clicked() {
 				a.toggleOrbitTheme()
 			}
@@ -953,13 +1011,16 @@ func (a *app) topRight(c *ui.Context) {
 		}
 		if a.isShortVideo() {
 			if !a.isTikTok() {
-				if iconButton(c.Key("dm"), iconChat, 16, onOff(a.dms != nil, pal.strong, pal.muted), onOff(a.dms != nil, "收起私信", "私信")).Clicked() {
-					if a.dms != nil {
-						a.dms = nil
-					} else {
-						a.openDMs()
+				ui.Box(c.Key("dm-wrap")).Children(func() {
+					if iconButton(c.Key("dm"), iconChat, 16, onOff(a.dms != nil, pal.strong, pal.muted), onOff(a.dms != nil, "收起私信", "私信")).Clicked() {
+						if a.dms != nil {
+							a.dms = nil
+						} else {
+							a.openDMs()
+						}
 					}
-				}
+					countBadge(c, a.dmUnread())
+				})
 				ui.Box(c.Key("bell-wrap")).Children(func() {
 					if iconButton(c.Key("bell"), iconBell, 16, onOff(a.notes != nil, pal.strong, pal.muted), onOff(a.notes != nil, "收起通知", "通知")).Clicked() {
 						if a.notes != nil {
@@ -968,25 +1029,20 @@ func (a *app) topRight(c *ui.Context) {
 							a.openNotes()
 						}
 					}
-					if a.unread > 0 {
-						ui.Box(c).Absolute().Top(3).Right(2).MinWidth(15).Height(15).PaddingX(4).Radius(8).
-							Background(pal.accent).Center().
-							HitTest(func(float32, float32, ui.Rect) bool { return false }). // the bell under it takes the click
-							Children(func() {
-								ui.Text(c, tl(fmt.Sprint(min(a.unread, 99)))).FontSize(9.5).FontWeight(700).TextColor(white)
-							})
-					}
+					countBadge(c, a.unread)
 				})
 			}
 			switch {
 			case a.signedIn || a.me.Name != "":
 				mine := a.mine[a.mineTab]
 				on := a.isMine(a.pages[0])
-				b := ui.ButtonBase(c.Key("account")).Height(32).Padding(0, 11, 0, 5).Gap(7).Radius(16).
+				b := ui.ButtonBase(c.Key("account")).Height(32).Padding(0, onOff(nameW > 0, float32(11), 5), 0, 5).Gap(7).Radius(16).
 					AlignItems(ui.Center).FocusRing(false).Label(tl(onOff(mine != nil, "我的", a.me.Name))) // 我的 once it can open
 				b.Background(onOff(on || b.Hovered(), pal.pillHoverBg, pal.pillBg)).Border(1, onOff(on, pal.tabActiveBd, pal.pillBorder)).Children(func() {
 					a.avatar(c, pal, a.me.Avatar, a.me.Name, 22)
-					ui.Text(c, tl(a.me.Name)).FontSize(12.5).FontWeight(onOff(on, 600, 500)).TextColor(pal.text).SingleLine().MaxWidth(nameW)
+					if nameW > 0 {
+						ui.Text(c, tl(a.me.Name)).FontSize(12.5).FontWeight(onOff(on, 600, 500)).TextColor(pal.text).SingleLine().MaxWidth(nameW)
+					}
 				})
 				if b.Clicked() && mine != nil {
 					a.closeAccountCard()
@@ -1012,13 +1068,15 @@ func (a *app) topRight(c *ui.Context) {
 		} else if a.mode == modeBili && a.bili != nil {
 			b := a.bili
 			if b.signedIn {
-				btn := ui.ButtonBase(c.Key("bili-account")).Height(32).Padding(0, 11, 0, 5).Gap(7).Radius(16).
+				btn := ui.ButtonBase(c.Key("bili-account")).Height(32).Padding(0, onOff(nameW > 0, float32(11), 5), 0, 5).Gap(7).Radius(16).
 					AlignItems(ui.Center).FocusRing(false).Label(tl(biliFirstNonEmpty(b.account.Name, "B站账号")))
 				on := b.accountOpen
 				btn.Background(onOff(on || btn.Hovered(), pal.pillHoverBg, pal.pillBg)).
 					Border(1, onOff(on || b.account.IsVIP(), pal.accent.Alpha(0.5), pal.pillBorder)).Children(func() {
 					a.biliAvatar(c, b, b.account.Avatar, b.account.Name, 22)
-					ui.Text(c, tl(biliFirstNonEmpty(b.account.Name, "已登录"))).FontSize(12.5).FontWeight(onOff(on, 600, 500)).TextColor(pal.text).SingleLine().MaxWidth(nameW)
+					if nameW > 0 {
+						ui.Text(c, tl(biliFirstNonEmpty(b.account.Name, "已登录"))).FontSize(12.5).FontWeight(onOff(on, 600, 500)).TextColor(pal.text).SingleLine().MaxWidth(nameW)
+					}
 				})
 				if btn.Clicked() {
 					b.accountOpen = !b.accountOpen
@@ -1037,13 +1095,15 @@ func (a *app) topRight(c *ui.Context) {
 		} else if a.mode == modeYouTube && a.yt != nil {
 			y := a.yt
 			if y.signedIn {
-				btn := ui.ButtonBase(c.Key("yt-account")).Height(32).Padding(0, 11, 0, 5).Gap(7).Radius(16).
+				btn := ui.ButtonBase(c.Key("yt-account")).Height(32).Padding(0, onOff(nameW > 0, float32(11), 5), 0, 5).Gap(7).Radius(16).
 					AlignItems(ui.Center).FocusRing(false).Label(tl(ytFirstNonEmpty(y.account.Name, "YouTube 账号")))
 				on := y.accountOpen
 				btn.Background(onOff(on || btn.Hovered(), pal.pillHoverBg, pal.pillBg)).
 					Border(1, onOff(on, pal.accent.Alpha(0.5), pal.pillBorder)).Children(func() {
 					a.ytAvatar(c, y, y.account.Avatar, y.account.Name, 22)
-					ui.Text(c, tl(ytFirstNonEmpty(y.account.Name, "已登录"))).FontSize(12.5).FontWeight(onOff(on, 600, 500)).TextColor(pal.text).SingleLine().MaxWidth(nameW)
+					if nameW > 0 {
+						ui.Text(c, tl(ytFirstNonEmpty(y.account.Name, "已登录"))).FontSize(12.5).FontWeight(onOff(on, 600, 500)).TextColor(pal.text).SingleLine().MaxWidth(nameW)
+					}
 				})
 				if btn.Clicked() {
 					y.accountOpen = !y.accountOpen
@@ -1062,13 +1122,15 @@ func (a *app) topRight(c *ui.Context) {
 		} else if a.mode == modeRenren && a.rr != nil {
 			r := a.rr
 			if r.signedIn {
-				btn := ui.ButtonBase(c.Key("rr-account")).Height(32).Padding(0, 11, 0, 5).Gap(7).Radius(16).
+				btn := ui.ButtonBase(c.Key("rr-account")).Height(32).Padding(0, onOff(nameW > 0, float32(11), 5), 0, 5).Gap(7).Radius(16).
 					AlignItems(ui.Center).FocusRing(false).Label(tl(rrFirstNonEmpty(r.account.Nickname, "人人视频账号")))
 				on := r.accountOpen
 				btn.Background(onOff(on || btn.Hovered(), pal.pillHoverBg, pal.pillBg)).
 					Border(1, onOff(on || r.account.IsVIP, pal.accent.Alpha(0.5), pal.pillBorder)).Children(func() {
 					a.rrAvatar(c, r, r.account.Avatar, r.account.Nickname, 22)
-					ui.Text(c, tl(rrFirstNonEmpty(r.account.Nickname, "已登录"))).FontSize(12.5).FontWeight(onOff(on, 600, 500)).TextColor(pal.text).SingleLine().MaxWidth(nameW)
+					if nameW > 0 {
+						ui.Text(c, tl(rrFirstNonEmpty(r.account.Nickname, "已登录"))).FontSize(12.5).FontWeight(onOff(on, 600, 500)).TextColor(pal.text).SingleLine().MaxWidth(nameW)
+					}
 				})
 				if btn.Clicked() {
 					r.accountOpen = !r.accountOpen
@@ -1111,7 +1173,7 @@ func (a *app) topRight(c *ui.Context) {
 				if iconButton(c.Key("settings"), iconSettings, 16, onOff(a.settingsOpen, pal.strong, pal.muted), "设置").Clicked() {
 					a.settingsOpen = true
 				}
-				if a.upd.found != nil && a.upd.dismissed && !a.upd.busy {
+				if (a.upd.found != nil && a.upd.dismissed && !a.upd.busy) || a.pluginUpdateCount() > 0 {
 					ui.Box(c).Absolute().Top(5).Right(5).Size(7, 7).Radius(4).Background(pal.accent).
 						HitTest(func(float32, float32, ui.Rect) bool { return false })
 				}
@@ -1128,23 +1190,138 @@ type dockLook struct {
 	labelAlpha float32
 }
 
+type dockFrameMetrics struct {
+	key    string
+	top    float32
+	bottom float32
+	winH   float32
+	atEdge bool
+	shown  bool
+}
+
+type backToTopTarget struct {
+	list   *ui.ListState
+	scroll *ui.ScrollState
+}
+
+func (t backToTopTarget) scrolled() bool {
+	switch {
+	case t.list != nil:
+		first, last := t.list.Visible()
+		return last >= first && first > 0
+	case t.scroll != nil:
+		return t.scroll.Y > 180
+	default:
+		return false
+	}
+}
+
+func (t backToTopTarget) scrollToTop() {
+	switch {
+	case t.list != nil:
+		t.list.ScrollTo(0, ui.Start)
+	case t.scroll != nil:
+		t.scroll.ScrollTo(0, 0, ui.Smooth)
+	}
+}
+
+func (a *app) beginDockBackToTop() {
+	a.dockFrameRect = dockFrameMetrics{}
+	a.backToTop = backToTopTarget{}
+}
+
+func (a *app) finishDockBackToTop(c *ui.Context) {
+	if !a.dockBackToTopVisible {
+		return
+	}
+	shown := a.dockFrameRect.shown && !a.dockFrameRect.atEdge && a.backToTop.scrolled()
+	if !shown {
+		a.dockBackToTopKey = a.dockFrameRect.key
+		a.dockBackToTopVisible = false
+		c.Invalidate()
+	}
+}
+
+// registerBackToTopList and registerBackToTopScroll name the page's grid,
+// for 回到顶部 and the middle button's autoscroll.
+func (a *app) registerBackToTopList(l *ui.ListState) {
+	if l != nil {
+		a.backToTop = backToTopTarget{list: l}
+		a.scrollables.addList(l)
+	}
+}
+
+func (a *app) registerBackToTopScroll(s *ui.ScrollState) {
+	if s != nil {
+		a.backToTop = backToTopTarget{scroll: s}
+		a.scrollables.addScroll(s)
+	}
+}
+
+const (
+	dockMinTop        = float32(topBarHeight + 10)
+	dockBottomClear   = float32(16)
+	dockBackToTopSize = float32(44)
+	dockBackToTopGap  = float32(10)
+)
+
 // dockFrame starts a mode's left dock of rows entries and divs dividers,
 // centred down a window winH high, and tells its entries how to look.
+// When the dock is taller than the safe vertical band in shorter windows,
+// its height is capped and its container becomes vertically scrollable.
 func (a *app) dockFrame(c *ui.Context, key string, winH float32, rows, divs int) (ui.Element, dockLook) {
 	look := dockLook{stacked: a.dockLabels}
-	estH := 16 + float32(rows)*(onOff(look.stacked, dockStackedH, dockRowH)+5) + float32(divs)*9
-	dock := ui.Column(c.Key(key)).Absolute().Left(dockLeft).Top(max(66, (winH-estH)/2)).
+	rowH := onOff(look.stacked, dockStackedH, dockRowH)
+	estH := float32(16) + float32(rows)*rowH + float32(divs)*5
+	if children := rows + divs; children > 1 {
+		estH += float32(children-1) * 5
+	}
+	bottomReserve := dockBottomClear
+	if a.dockBackToTopKey == key && a.dockBackToTopVisible {
+		bottomReserve += dockBackToTopGap + dockBackToTopSize
+	}
+	if a.edgeModesOffered() {
+		bottomReserve += dockBackToTopGap + edgeModesH
+	}
+	maxH := max(rowH+16, winH-dockMinTop-bottomReserve)
+	overflow := estH > maxH
+	dockH := min(estH, maxH)
+	top := max(dockMinTop, min((winH-dockH)/2, winH-bottomReserve-dockH))
+	a.dockFrameRect = dockFrameMetrics{
+		key:    key,
+		top:    top,
+		bottom: top + dockH,
+		winH:   winH,
+		atEdge: a.pageDockAtEdge(),
+		shown:  true,
+	}
+	var dock ui.Element
+	if overflow {
+		dock = ui.Scroll(c.Key(key)).Height(dockH).ScrollbarInsets(14, 2, 14, 0)
+	} else {
+		dock = ui.Column(c.Key(key))
+	}
+	dock.Absolute().Left(dockLeft).Top(top).
 		Padding(8, 7).Gap(5).Radius(22).Clip().AlignItems(ui.Stretch).
 		Background(pal.dockTint).Border(1, pal.dockBorder).
 		InsetShadow(0, 1, 0, 0, pal.dockInset).Shadow(0, 16, 38, -8, pal.dockShadow).ZIndex(35)
-	if a.dockAway() {
+	if a.dockFrameRect.atEdge {
 		// Away, it waits past the window's left edge: the pointer at that edge
 		// brings it out over the page, until it leaves the dock.
 		edge := ui.Box(c.Key(key + "-edge")).Absolute().Left(0).Top(topBarHeight).Bottom(0).ZIndex(34)
-		out := edge.Hovered() || dock.Hovered()
+		modesHovered, drawModes := a.edgeModes(c, key, top+dockH, winH)
+		out := edge.Hovered() || dock.Hovered() || modesHovered
 		edge.Width(onOff(out, dockLeft+dockExpandedW, dockEdgeW))
 		shown := dock.AnimateTo("away", onOff(out, float32(1), 0), ui.Snappy)
-		dock.Translate(-(dockLeft+dockExpandedW+40)*(1-shown), 0)
+		dx := -(dockLeft + dockExpandedW + 40) * (1 - shown)
+		dock.Translate(dx, 0)
+		away := !out && shown < 0.01
+		if away && a.theater && !a.isShortVideo() {
+			// Put away over a video, the docks #890 brought to 全屏 take neither
+			// focus nor the pointer, as 全屏 had no dock before (#285).
+			dock.Invisible()
+		}
+		drawModes(dx, away, out, dock.Hovered())
 	}
 	if look.stacked {
 		return dock.Width(dockCollapsedW), look
@@ -1155,6 +1332,145 @@ func (a *app) dockFrame(c *ui.Context, key string, winH float32, rows, divs int)
 	return dock.Width(dockCollapsedW + (open-dockCollapsedW)*progress), look
 }
 
+// edgeModesH is 其他模式's height: one stacked dock entry and its frame.
+const edgeModesH = dockStackedH + 16
+
+// edgeModesOffered tells whether a dock at the left edge comes with 其他模式.
+func (a *app) edgeModesOffered() bool {
+	return a.pageDockAtEdge() && a.theater && a.showsPlayer() && !a.dockOff
+}
+
+// edgeModes is 其他模式, under a mode's dock come out of the left edge over
+// a video in 网页全屏 or 全屏 (#890): resting on it lists the other modes
+// beside it, so one edge gives the page's navigation and the switch to
+// another mode without leaving the video first. 边缘浮窗 off leaves it out.
+// hovered is whether the pointer is on the entry or its list; draw lays
+// them out dx along with the dock, given whether the dock is put away, out,
+// and under the pointer.
+func (a *app) edgeModes(c *ui.Context, key string, dockBottom, winH float32) (hovered bool, draw func(dx float32, away, out, onDock bool)) {
+	if !a.edgeModesOffered() {
+		a.edgeModesOpen = false
+		return false, func(float32, bool, bool, bool) {}
+	}
+	entryTop := max(dockMinTop, min(dockBottom+dockBackToTopGap, winH-dockBottomClear-edgeModesH))
+	entry := ui.Column(c.Key(key+"-modes")).Absolute().Left(dockLeft).Top(entryTop).Width(dockCollapsedW).
+		Padding(8, 3).Radius(22).Clip().AlignItems(ui.Stretch).
+		Background(pal.dockTint).Border(1, pal.dockBorder).
+		InsetShadow(0, 1, 0, 0, pal.dockInset).Shadow(0, 16, 38, -8, pal.dockShadow).ZIndex(35)
+	var modes []appMode
+	for _, g := range a.visibleModeGroups() {
+		modes = append(modes, g.modes...)
+	}
+	var list ui.Element
+	listed, onList := a.edgeModesOpen, false
+	if listed {
+		listH := float32(len(modes))*38 + 10
+		listTop := max(dockMinTop, min(entryTop+edgeModesH-listH, winH-dockBottomClear-listH))
+		list = ui.Scroll(c.Key(key+"-mode-list")).Absolute().Left(dockLeft+dockCollapsedW+6).Top(listTop).
+			MaxHeight(winH-listTop-dockBottomClear).Padding(5).Gap(4).Radius(14).
+			Background(pal.popover).Border(1, pal.popoverBd).Shadow(0, 10, 28, -8, pal.cardShadow).
+			ZIndex(66).Transition(dockMotion).Label(tl("切换到其他模式"))
+		onList = list.Hovered()
+	}
+	onEntry := entry.Hovered()
+	return onEntry || onList, func(dx float32, away, out, onDock bool) {
+		was := a.edgeModesOpen
+		switch {
+		case !out || onDock: // put away, or back on the page's navigation
+			a.edgeModesOpen = false
+		case onEntry:
+			a.edgeModesOpen = true
+		}
+		if a.edgeModesOpen != was {
+			c.Invalidate() // the list comes or goes next frame
+		}
+		if away {
+			entry.Invisible()
+		}
+		entry.Translate(dx, 0).Children(func() {
+			if dockRow(c, key+"-modes-open", iconGrid, "其他模式", a.edgeModesOpen, pal.strong, dockLook{stacked: true}, "") {
+				a.edgeModesOpen = true
+			}
+		})
+		if !listed {
+			return
+		}
+		list.Children(func() {
+			for _, m := range modes {
+				active := m == a.mode
+				name := a.modeAboutOf(m).short
+				if a.split.on && m == a.split.side {
+					name = name + "·副" // as edgeDock marks the side pane's
+				}
+				b := ui.ButtonBase(c.Key(key+"-mode:"+m.String())).Row().Height(34).Padding(0, 12, 0, 8).Gap(8).Radius(8).
+					AlignItems(ui.Center).FocusRing(false).Label(tl("切换到 " + a.modeTitle(m))).
+					Tooltip(tl(a.modeTitle(m) + "（" + a.modeKeyName(m) + "）"))
+				switch {
+				case b.Hovered():
+					b.Background(pal.hover)
+				case active:
+					b.Background(pal.press)
+				}
+				b.Children(func() {
+					ui.Image(c, a.modeLogo(m)).Size(22, 22)
+					ui.Text(c, tl(name)).FontSize(12.5).FontWeight(onOff(active, 600, 500)).
+						TextColor(onOff(active, pal.strong, pal.text)).SingleLine()
+				})
+				if b.Clicked() {
+					a.edgeModesOpen = false
+					if !active {
+						a.switchMode(m)
+					}
+				}
+			}
+		})
+	}
+}
+
+// renderDockBackToTop renders the standalone circular "回到顶部" button below
+// the left navigation dock once the active video grid/list has scrolled past
+// the top (#578).
+func (a *app) renderDockBackToTop(c *ui.Context) {
+	shown := a.dockFrameRect.shown && !a.dockFrameRect.atEdge && a.backToTop.scrolled()
+	prevVisible := a.dockBackToTopVisible
+	if a.dockBackToTopKey != a.dockFrameRect.key || prevVisible != shown {
+		a.dockBackToTopKey = a.dockFrameRect.key
+		a.dockBackToTopVisible = shown
+		if shown || prevVisible {
+			c.Invalidate()
+		}
+	}
+	if !shown {
+		return
+	}
+	left := dockLeft + (dockCollapsedW-dockBackToTopSize)/2
+	top := min(a.dockFrameRect.bottom+dockBackToTopGap, a.dockFrameRect.winH-dockBottomClear-dockBackToTopSize)
+	b := ui.ButtonBase(c.Key("dock-back-to-top")).Absolute().Left(left).Top(top).
+		Size(dockBackToTopSize, dockBackToTopSize).Radius(dockBackToTopSize/2).
+		Center().FocusRing(false).Label(tl("回到顶部")).Tooltip(tl("回到顶部")).
+		Border(1, pal.dockBorder).
+		InsetShadow(0, 1, 0, 0, pal.dockInset).
+		Shadow(0, 10, 26, -6, pal.dockShadow).
+		ZIndex(35)
+	hoverBg := pal.dockHoverBg.Over(pal.dockTint).Alpha(float32(pal.dockTint.A) / 255)
+	bg := onOff(b.Hovered(), hoverBg, pal.dockTint)
+	b.Background(b.AnimateColor("bg", bg, ui.Animation{Duration: 140 * time.Millisecond, Oklab: true}))
+	color := onOff(b.Hovered(), pal.strong, pal.muted)
+	iconScale := float32(1)
+	switch {
+	case b.Pressed():
+		iconScale = 0.9
+	case b.Hovered():
+		iconScale = 1.1
+	}
+	b.Children(func() {
+		ui.Icon(c, iconBackToTop).Size(18, 18).TextColor(color).AnimatePose(ui.Pose{Scale: iconScale}, ui.Snappy)
+	})
+	if b.Clicked() {
+		a.backToTop.scrollToTop()
+	}
+}
+
 // dockRow draws one entry of a mode's left dock and reports whether it was
 // clicked. A dot, when named, marks something new behind the entry.
 func dockRow(c *ui.Context, key string, icon *ui.SVG, label string, on bool, activeText ui.Color, look dockLook, dot string) bool {
@@ -1162,7 +1478,7 @@ func dockRow(c *ui.Context, key string, icon *ui.SVG, label string, on bool, act
 	if look.stacked {
 		b.Column().Height(dockStackedH).Gap(3).Justify(ui.Center)
 	} else {
-		b.Row().Height(dockRowH).PaddingX(11).Gap(10).Justify(ui.Start)
+		b.Row().Height(dockRowH).Padding(0, 6, 0, 11).Gap(10).Justify(ui.Start)
 	}
 	bg, color := ui.Transparent, pal.muted
 	switch {
@@ -1209,63 +1525,28 @@ func dockRow(c *ui.Context, key string, icon *ui.SVG, label string, on bool, act
 // shown is marked; pressed again it is refreshed, 引力场 bringing the next
 // ring of covers.
 func (a *app) dock(c *ui.Context, h float32) {
+	if !a.isTikTok() {
+		a.renderDouyinDock(c, h)
+		return
+	}
 	type dockItem struct {
 		key   string
 		icon  *ui.SVG
 		label string
 		page  *page
-		div   bool
 	}
 	var items []dockItem
-	if a.isTikTok() {
-		if a.ttFeed != nil {
-			items = append(items, dockItem{key: "tt-feed", icon: iconSpark, label: "For You", page: a.ttFeed})
-		}
-		if a.ttFollow != nil {
-			items = append(items, dockItem{key: "tt-follow", icon: iconFollow, label: "关注", page: a.ttFollow})
-		}
-		if a.ttLive != nil {
-			items = append(items, dockItem{key: "tt-live", icon: iconLive, label: "直播", page: a.ttLive})
-		}
-	} else {
-		items = []dockItem{{key: "home", icon: iconOrbit, label: "引力场", page: a.home}}
-		if a.picks != nil {
-			items = append(items, dockItem{key: "picks", icon: iconCompass, label: "精选", page: a.picks})
-		}
-		if a.feed != nil {
-			items = append(items, dockItem{key: "feed", icon: iconSpark, label: "推荐", page: a.feed})
-		}
-		if a.follow != nil || a.friends != nil {
-			items = append(items, dockItem{key: "div0", div: true})
-		}
-		if a.follow != nil {
-			items = append(items, dockItem{key: "follow", icon: iconFollow, label: "关注", page: a.follow})
-		}
-		if a.friends != nil {
-			items = append(items, dockItem{key: "friends", icon: iconFriends, label: "朋友", page: a.friends})
-		}
-		if a.live != nil || a.drama != nil {
-			items = append(items, dockItem{key: "div1", div: true})
-		}
-		if a.live != nil {
-			items = append(items, dockItem{key: "live", icon: iconLive, label: "直播", page: a.live})
-		}
-		if a.drama != nil {
-			items = append(items, dockItem{key: "drama", icon: iconDrama, label: "短剧", page: a.drama})
-		}
-		if a.lv.page != nil { // the videos of folders here (#273)
-			items = append(items, dockItem{key: "div2", div: true}, dockItem{key: "local", icon: iconFolder, label: "本地", page: a.lv.page})
-		}
+	if a.ttFeed != nil {
+		items = append(items, dockItem{key: "tt-feed", icon: iconSpark, label: "For You", page: a.ttFeed})
+	}
+	if a.ttFollow != nil {
+		items = append(items, dockItem{key: "tt-follow", icon: iconFollow, label: "关注", page: a.ttFollow})
+	}
+	if a.ttLive != nil {
+		items = append(items, dockItem{key: "tt-live", icon: iconLive, label: "直播", page: a.ttLive})
 	}
 
-	rows, divs := 2, 1 // 历史, 下载列表 and their divider
-	for _, it := range items {
-		if it.div {
-			divs++
-		} else {
-			rows++
-		}
-	}
+	rows, divs := 2+len(items), 1 // 历史, 下载列表 and their divider
 	root := a.pages[0]
 	dock, look := a.dockFrame(c, "dock", h, rows, divs)
 	dock.Children(func() {
@@ -1277,16 +1558,8 @@ func (a *app) dock(c *ui.Context, h float32) {
 		}
 		ui.Box(c.Key("div-hist")).Height(1).Margin(2, 10).Background(pal.hairline)
 		for _, it := range items {
-			if it.div {
-				ui.Box(c.Key(it.key)).Height(1).Margin(2, 10).Background(pal.hairline)
-				continue
-			}
 			if dockRow(c, "dock:"+it.key, it.icon, it.label, it.page == root, pal.strong, look, "") && it.page != nil {
-				if it.page == a.home && a.isHome(a.cur()) {
-					a.cycleOrbit()
-				} else {
-					a.root(it.page)
-				}
+				a.root(it.page)
 			}
 		}
 	})
@@ -1322,7 +1595,8 @@ func (a *app) orbitCenterHub(c *ui.Context, w, h float32) {
 			}
 			if a.query != "" {
 				if iconButton(c.Key("orbit-clear"), iconClose, 13, pal.muted, "清空搜索").Clicked() {
-					a.query = ""
+					a.cancelSuggestions()
+					a.query, a.sugFor, a.sugs = "", "", nil
 				}
 				return
 			}
@@ -1399,7 +1673,8 @@ func (a *app) orbitPopover(c *ui.Context, hw float32, q string, focused bool) {
 	// The hub's rows (every source, the recent searches) are for a box being
 	// typed in, as in every mode's dropdown; with neither them nor words,
 	// nothing shows under the tabs.
-	showHub := focused && a.hub != nil && (q != "" || len(a.hub.Searches(1)) > 0)
+	history := a.searchHistory(a.shortVideoSource())
+	showHub := focused && a.hub != nil && (q != "" || len(history.Searches(1)) > 0)
 	if len(words) == 0 && !showHub {
 		return
 	}
@@ -1408,7 +1683,7 @@ func (a *app) orbitPopover(c *ui.Context, hw float32, q string, focused bool) {
 		Background(pal.popover).Border(1, pal.popoverBd).Label(tl("搜索建议")).
 		Shadow(0, 20, 48, -8, pal.searchShadow).Children(func() {
 		if showHub && q == "" {
-			a.hubRecentRows(c, func(w string) {
+			a.hubRecentRows(c, history, func(w string) {
 				a.query = w
 				a.orbit.hotOpen = false
 				a.search(w)
@@ -1427,7 +1702,7 @@ func (a *app) orbitPopover(c *ui.Context, hw float32, q string, focused bool) {
 			})
 		}
 		for i, word := range words {
-			row := ui.Row(c.Key("pop:" + word)).Height(32).PaddingX(10).Gap(10).Radius(8).
+			row := ui.Row(c.Key(fmt.Sprintf("pop:%d:%s", i, word))).Height(32).PaddingX(10).Gap(10).Radius(8).
 				AlignItems(ui.Center).Cursor(ui.CursorPointer).Label(tl(word))
 			row.HandleInput(func(ev ui.InputEvent) bool {
 				if ev.Kind == ui.InputPointerDown && ev.Button == 0 {

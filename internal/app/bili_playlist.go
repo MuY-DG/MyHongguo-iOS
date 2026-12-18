@@ -18,6 +18,7 @@ type biliPlaylistSource uint8
 const (
 	biliPlaylistWatchLater biliPlaylistSource = iota
 	biliPlaylistFavFolder
+	biliPlaylistCollection
 )
 
 type biliPlayOrder uint8
@@ -45,12 +46,12 @@ func nextBiliPlaylistSeed() uint64 {
 	return uint64(time.Now().UnixNano()) ^ (biliPlaylistSeedSeq.Add(1) * 0x9e3779b97f4a7c15)
 }
 
-// biliPlaylist holds the playback queue for MyBili Watch Later or a favorite
-// folder across sequential, reverse, and deterministic shuffle orders (#397).
+// biliPlaylist holds the MyBili playback queue across sequential, reverse,
+// and deterministic shuffle orders (#397).
 type biliPlaylist struct {
 	source      biliPlaylistSource
 	folderID    int64
-	folderTitle string // non-empty for favorite folders
+	folderTitle string // favorite folder or collection name
 	items       []bili.Video
 	seen        map[string]bool
 	hasMore     bool
@@ -79,6 +80,9 @@ func newBiliPlaylist(source biliPlaylistSource, folderID int64, folderTitle stri
 	}
 	keepItemIdx := -1
 	for i, v := range items {
+		if v.Invalid {
+			continue
+		}
 		bvid := strings.TrimSpace(v.BVID)
 		if bvid == "" || pl.seen[bvid] {
 			continue
@@ -213,6 +217,9 @@ func (pl *biliPlaylist) appendItems(more []bili.Video, hasMore bool) int {
 	}
 	var added []int
 	for _, v := range more {
+		if v.Invalid {
+			continue
+		}
 		bvid := strings.TrimSpace(v.BVID)
 		if bvid == "" || pl.seen[bvid] {
 			continue
@@ -248,6 +255,9 @@ func (pl *biliPlaylist) headerTitle() string {
 	if pl == nil {
 		return ""
 	}
+	if pl.source == biliPlaylistCollection {
+		return biliFirstNonEmpty(pl.folderTitle, tl("合集与订阅"))
+	}
 	if pl.source == biliPlaylistFavFolder {
 		if pl.folderTitle != "" {
 			return tl("收藏夹") + " · " + pl.folderTitle
@@ -275,12 +285,31 @@ func (a *app) biliOpenWatchLaterPlaylist(items []bili.Video, startIdx int, order
 	a.biliOpenPlaylist(pl)
 }
 
+func (a *app) biliOpenCollectionPlaylist(col bili.Collection, items []bili.Video, startIdx int, order biliPlayOrder) {
+	pl := newBiliPlaylist(biliPlaylistCollection, col.ID, col.Title, items, startIdx, order, false, 0)
+	if pl == nil {
+		a.toast = "没有可播放的有效视频"
+		return
+	}
+	a.biliOpenPlaylist(pl)
+}
+
 func (a *app) biliOpenFavFolderPlaylist(folderID int64, folderTitle string, fl *biliVideoList, startIdx int, order biliPlayOrder) {
 	if fl == nil {
 		return
 	}
+	if startIdx >= 0 && startIdx < len(fl.items) {
+		v := fl.items[startIdx]
+		if v.Invalid || strings.TrimSpace(v.BVID) == "" {
+			a.toast = "该视频已失效"
+			return
+		}
+	}
 	pl := newBiliPlaylist(biliPlaylistFavFolder, folderID, folderTitle, fl.items, startIdx, order, fl.hasMore, 0)
 	if pl == nil {
+		if len(fl.items) > 0 {
+			a.toast = "没有可播放的有效视频"
+		}
 		return
 	}
 	a.biliOpenPlaylist(pl)
@@ -298,11 +327,23 @@ func (a *app) biliOpenPlaylist(pl *biliPlaylist) {
 }
 
 func (a *app) biliPlayPlaylistAt(pl *biliPlaylist, qIdx int) bool {
+	var bp *biliPlayer
+	if a.bili != nil {
+		bp = a.bili.player
+	}
+	return a.biliPlayPlaylistAtFor(bp, pl, qIdx)
+}
+
+func (a *app) biliPlayPlaylistAtFor(bp *biliPlayer, pl *biliPlaylist, qIdx int) bool {
 	v, ok := pl.jump(qIdx)
 	if !ok {
 		return false
 	}
-	a.biliOpenVideoWithPlaylist(v, 0, pl, false)
+	if bp != nil && bp.owner != nil {
+		a.biliOpenVideoInWindow(bp.owner, v, 0, pl, false)
+	} else {
+		a.biliOpenVideoInMain(v, 0, pl, false)
+	}
 	if pl.hasMore && len(pl.queue)-1-pl.pos <= 3 {
 		a.biliLoadPlaylistMore(pl)
 	}
@@ -310,15 +351,22 @@ func (a *app) biliPlayPlaylistAt(pl *biliPlaylist, qIdx int) bool {
 }
 
 func (a *app) biliStepPlaylist(delta int) bool {
-	if a.bili == nil || a.bili.player == nil || a.bili.player.playlist == nil || delta == 0 {
+	if a.bili == nil {
 		return false
 	}
-	pl := a.bili.player.playlist
+	return a.biliStepPlaylistFor(a.bili.player, delta)
+}
+
+func (a *app) biliStepPlaylistFor(bp *biliPlayer, delta int) bool {
+	if bp == nil || bp.playlist == nil || delta == 0 {
+		return false
+	}
+	pl := bp.playlist
 	nextPos := pl.pos + delta
 	if nextPos < 0 || nextPos >= len(pl.queue) {
 		return false
 	}
-	return a.biliPlayPlaylistAt(pl, nextPos)
+	return a.biliPlayPlaylistAtFor(bp, pl, nextPos)
 }
 
 func (a *app) biliLoadPlaylistMore(pl *biliPlaylist) {
@@ -373,6 +421,10 @@ func (a *app) biliLoadPlaylistMore(pl *biliPlaylist) {
 // biliPlaylistActionBar renders the "播放全部 / 倒序播放 / 随机播放" bar at the
 // top of MyBili Watch Later and favorite folder views (#397).
 func (a *app) biliPlaylistActionBar(c *ui.Context, key string, inset float32, total int, onPlay func(order biliPlayOrder)) {
+	a.biliPlaylistActionBarWithExtra(c, key, inset, total, onPlay, nil)
+}
+
+func (a *app) biliPlaylistActionBarWithExtra(c *ui.Context, key string, inset float32, total int, onPlay func(order biliPlayOrder), extra func()) {
 	ui.Row(c.Key("bili-pl-bar:"+key)).Padding(8, inset+barGutter, 4, inset).Gap(8).AlignItems(ui.Center).Children(func() {
 		playAll := ui.ButtonBase(c.Key("bili-pl-all:" + key)).Row().Height(32).PaddingX(14).Gap(6).Radius(16).
 			AlignItems(ui.Center).FocusRing(false).Label(tl("播放全部"))
@@ -410,6 +462,9 @@ func (a *app) biliPlaylistActionBar(c *ui.Context, key string, inset float32, to
 		if total > 0 {
 			ui.Text(c, tl(fmt.Sprintf("共 %d 个视频", total))).FontSize(12).TextColor(pal.faint).SingleLine()
 		}
+		if extra != nil {
+			extra()
+		}
 	})
 }
 
@@ -446,7 +501,7 @@ func (a *app) biliPlaylistDrawerBody(c *ui.Context, b *biliApp, bp *biliPlayer) 
 				})
 				if btn.Clicked() {
 					if pl.setOrder(ord) {
-						a.toast = "播放列表：" + ord.label()
+						a.biliNotify(bp, "播放列表："+ord.label())
 					}
 				}
 			}
@@ -467,14 +522,14 @@ func (a *app) biliPlaylistDrawerBody(c *ui.Context, b *biliApp, bp *biliPlayer) 
 			if !pl.hasPrev() {
 				prevBtn.Disabled(true)
 			} else if prevBtn.Clicked() {
-				a.biliStepPlaylist(-1)
+				a.biliStepPlaylistFor(bp, -1)
 			}
 
 			nextBtn := iconButton(c.Key("bili-pl-next"), iconNext, 14, onOff(pl.hasNext(), pal.text, pal.faint), "播放列表下一条")
 			if !pl.hasNext() {
 				nextBtn.Disabled(true)
 			} else if nextBtn.Clicked() {
-				a.biliStepPlaylist(1)
+				a.biliStepPlaylistFor(bp, 1)
 			}
 		})
 	})
@@ -520,7 +575,7 @@ func (a *app) biliPlaylistDrawerBody(c *ui.Context, b *biliApp, bp *biliPlayer) 
 				ui.Text(c, tl(biliClock(v.Duration))).FontSize(11.5).TextColor(pal.faint).SingleLine()
 			}
 		}) && !active {
-			a.biliPlayPlaylistAt(pl, row)
+			a.biliPlayPlaylistAtFor(bp, pl, row)
 		}
 	}).Grow(1).Padding(2, 8, 12, 8)
 }

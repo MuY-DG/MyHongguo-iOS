@@ -63,6 +63,7 @@ type tvPlayer struct {
 	epIdx         int
 	epGroup       int
 	wantRoute     string
+	pendingRoute  string // selected before the spider returned its episodes
 	wantEp        int
 	favorite      bool
 
@@ -103,18 +104,18 @@ type tvPlayer struct {
 	seekWait seekWait
 	dragAt   float32
 
+	dm            tvDanmaku
 	hud           hgStageHUD
 	speedOpen     bool
 	volumeOpen    bool
 	streamOpen    bool
 	audioMenuOpen bool
 	subMenuOpen   bool
-	skipOpen      bool
 	castOpen      bool
 
 	// 片头片尾: the title's skip rule, and where a freshly opened stream
 	// starts, settled once its duration is known (AVPlayer reports 0 at first).
-	skip         tvbox.SkipRule
+	skip         dramaSkip
 	introDone    bool // the intro was skipped once this episode
 	startPending bool
 	startAt      time.Duration
@@ -128,7 +129,7 @@ type tvPlayer struct {
 	drawerInit   bool
 	drawerFull   theaterDrawer
 	drawerTab    int
-	epList       ui.ListState
+	epScroll     ui.ScrollState
 	detailScroll ui.ScrollState
 	liveList     ui.ListState
 
@@ -161,6 +162,10 @@ type tvPlayer struct {
 
 	hintDismissed bool
 	lastSave      time.Time
+}
+
+func (tp *tvPlayer) failed() bool {
+	return tp != nil && (tp.errMsg != "" || tp.detailErr != "")
 }
 
 func (tp *tvPlayer) route() (tvbox.PlayRoute, bool) {
@@ -199,15 +204,51 @@ func (tp *tvPlayer) title() string {
 	return tvFirst(tp.vod.Title, tp.detail.Vod.Title, tp.vod.ID)
 }
 
-func (tp *tvPlayer) year() string { return tvFirst(tp.vod.Year, tp.detail.Vod.Year) }
+var tvEpSeasonRe = regexp.MustCompile(`(?i)\bs0*([1-9]\d?)e0*([1-9]\d?\d?)\b`)
 
-// series reports whether the VOD has episodes, so lookups ask for a TV show.
-func (tp *tvPlayer) series() bool { return tp.remoteLib == nil && len(tp.episodes()) > 1 }
+func (tp *tvPlayer) year() string {
+	if y := tvFirst(tp.vod.Year, tp.detail.Vod.Year); y != "" {
+		return y
+	}
+	for _, s := range []string{tp.vod.Title, tp.detail.Vod.Title} {
+		if _, _, y := tvbox.ParseVodTitle(s); y != "" {
+			return y
+		}
+	}
+	return ""
+}
+
+func (tp *tvPlayer) explicitSeason() int {
+	for _, s := range []string{tp.vod.Title, tp.detail.Vod.Title} {
+		if _, season, _ := tvbox.ParseVodTitle(s); season > 0 {
+			return season
+		}
+	}
+	return 0
+}
+
+// series reports whether the VOD has episodes or names a season, so lookups ask for a TV show.
+func (tp *tvPlayer) series() bool {
+	return tp.remoteLib == nil && (len(tp.episodes()) > 1 || tp.explicitSeason() > 0)
+}
 
 // seasonEpisode is the 1-based season and episode sent upstream; a movie is 1/1.
 func (tp *tvPlayer) seasonEpisode() (int, int) {
 	if tp.series() {
-		return 1, tp.epIdx + 1
+		season := tp.explicitSeason()
+		if season <= 0 {
+			if ep, ok := tp.episode(); ok {
+				if m := tvEpSeasonRe.FindStringSubmatch(ep.Name); m != nil {
+					s, _ := strconv.Atoi(m[1])
+					e, _ := strconv.Atoi(m[2])
+					if s > 0 && e > 0 {
+						return s, e
+					}
+				}
+			}
+			season = 1
+		}
+		return season, max(1, tp.epIdx+1)
 	}
 	return 1, 1
 }
@@ -291,6 +332,7 @@ func (tp *tvPlayer) releasePlayer() {
 		tp.cancel()
 		tp.cancel = nil
 	}
+	tp.dm.stop()
 	tp.loading = false
 	tp.loadGen++
 	tp.pl.close()
@@ -413,6 +455,7 @@ func (tp *tvPlayer) seekMedia(t time.Duration) {
 	if cp, ok := tp.pl.vp.(hgClockPlayer); ok {
 		cp.Seek(t)
 	}
+	tp.dm.field.seek(t)
 	tp.seekTo, tp.seeking = t, true
 	tp.lastAt, tp.resume = t, t
 	tp.finished = false
@@ -472,7 +515,7 @@ func (a *app) tvEnsurePlayerResumed() {
 		return
 	}
 	tp := t.player
-	if tp.pl.vp != nil || tp.loading || tp.detailLoading || tp.errMsg != "" || tp.finished || tp.ext == tvExtHanded {
+	if tp.pl.vp != nil || tp.loading || tp.detailLoading || tp.failed() || tp.finished || tp.ext == tvExtHanded {
 		return
 	}
 	switch {
@@ -567,6 +610,7 @@ func (a *app) tvTogglePlay() {
 	}
 	if tp.finished {
 		tp.finished = false
+		tp.dm.field = dmField{}
 		tp.seekMedia(0)
 		tp.seekWait.start()
 		tp.paused = false
@@ -587,7 +631,14 @@ func (a *app) tvSeek(tp *tvPlayer, target time.Duration) {
 	if tp == nil || tp.live || tp.pl.vp == nil {
 		return
 	}
-	if dur := tp.duration(); dur > time.Second {
+	dur := tp.duration()
+	if a.tv != nil && seekRunsOut(tp.paused, tp.currentPos(), target, dur) {
+		if !tp.finished {
+			a.tvFinish(tp)
+		}
+		return
+	}
+	if dur > time.Second {
 		target = min(target, dur-time.Second)
 	}
 	tp.seekMedia(max(0, target))
@@ -660,6 +711,7 @@ func (a *app) tvOpenVodAt(siteKey string, v tvbox.Vod, epIdx int, route string, 
 		}
 		t.pendingOpen = &tvOpenReq{siteKey: siteKey, vod: v, epIdx: epIdx, route: route, progress: progress}
 		a.tvEnsureActiveLoaded()
+		a.tvEnsureSubLoaded()
 		return
 	}
 	site, ok := t.site(siteKey)
@@ -775,26 +827,137 @@ func (a *app) tvSwitchAltSource(tp *tvPlayer, idx int) {
 	}
 }
 
-// tvFallbackVOD tries another untried direct route on the same site, then
-// another untried 片源 from altSources (up to 4 auto-switches).
-func (a *app) tvFallbackVOD(tp *tvPlayer) bool {
-	if tp == nil || tp.remoteLib != nil {
-		return false
-	}
+func (a *app) tvSwitchFallback(tp *tvPlayer, route, ep int, resume time.Duration) {
 	if tp.triedRoutes == nil {
 		tp.triedRoutes = map[int]bool{}
 	}
 	tp.triedRoutes[tp.routeIdx] = true
-	for i, r := range tp.detail.Routes {
-		if tp.triedRoutes[i] || len(r.Episodes) == 0 || !tvbox.IsDirectMediaURL(r.Episodes[0].URL) {
+	builtIn := tp.ext == tvExtBuiltIn
+	a.tvPlayEpisodeCore(tp, route, ep, resume, false)
+	if builtIn {
+		tp.ext = tvExtBuiltIn
+	}
+	tp.status = fmt.Sprintf("当前线路不可用，正在切换 %s…", tvFirst(tp.detail.Routes[route].Flag, fmt.Sprintf("线路 %d", route+1)))
+}
+
+// Keep season numbers when matching filenames, but allow EP02 and 第2集
+// on routes that omit the season. A duplicate episode number is ambiguous.
+func tvEpisodeNumbers(name string) (season, episode int) {
+	if m := tvEpSeasonEpRe.FindStringSubmatch(name); m != nil {
+		season, _ = strconv.Atoi(m[1])
+		episode, _ = strconv.Atoi(m[2])
+	} else if m := tvEpShortEpRe.FindStringSubmatch(name); m != nil {
+		episode, _ = strconv.Atoi(m[1])
+	} else if m := tvEpLeadNumRe.FindStringSubmatch(name); m != nil && len(m[1]) <= 3 {
+		episode, _ = strconv.Atoi(m[1])
+	}
+	return season, episode
+}
+
+// Transcoded episodes can arrive in a different order, or omit a file.
+func (tp *tvPlayer) transcodeEpisode(eps []tvbox.Episode) int {
+	current, ok := tp.episode()
+	if !ok {
+		return -1
+	}
+	name := tvCleanEpisodeRaw(current.Name)
+	match := -1
+	for i, ep := range eps {
+		if name == "" || !strings.EqualFold(tvCleanEpisodeRaw(ep.Name), name) {
 			continue
 		}
-		ep := tp.epIdx
-		if ep < 0 || ep >= len(r.Episodes) {
-			ep = 0
+		if match >= 0 {
+			return -1
 		}
-		a.tvPlayEpisode(i, ep, tp.resume)
-		tp.status = fmt.Sprintf("当前线路不可用，正在切换 %s…", tvFirst(r.Flag, fmt.Sprintf("线路 %d", i+1)))
+		match = i
+	}
+	if match >= 0 {
+		return match
+	}
+	if season, number := tvEpisodeNumbers(name); number > 0 {
+		for i, ep := range eps {
+			s, n := tvEpisodeNumbers(tvCleanEpisodeRaw(ep.Name))
+			if n != number || season != 0 && s != 0 && season != s {
+				continue
+			}
+			if match >= 0 {
+				return -1
+			}
+			match = i
+		}
+		return match
+	}
+	if !tp.series() && len(eps) == 1 {
+		// A single movie may be labelled 正片 on one route and by title on the other.
+		for _, s := range []string{name, tvCleanEpisodeRaw(eps[0].Name)} {
+			if tvEpShortEpRe.MatchString(s) || tvEpSeasonEpRe.MatchString(s) || tvEpLeadNumRe.MatchString(s) {
+				return -1
+			}
+		}
+		return 0
+	}
+	return match
+}
+
+var tvOriginalRoute = regexp.MustCompile(`原[画畫]|直[链鏈连連]`)
+
+func tvTranscodeRoute(flag string) bool {
+	name, _, _ := strings.Cut(flag, "#")
+	return strings.Contains(name, "转码") || strings.Contains(name, "轉碼") || strings.HasSuffix(name, "智") && tvMatchesPanApp(name, "夸克")
+}
+
+func (a *app) tvTryTranscode(tp *tvPlayer, resume time.Duration) bool {
+	if tp.live || tp.remoteLib != nil || tp.movy4K || tp.cast != nil {
+		return false
+	}
+	src, ok := tp.route()
+	if !ok || !tvOriginalRoute.MatchString(src.Flag) || tvTranscodeRoute(src.Flag) {
+		return false
+	}
+	name, group, _ := strings.Cut(src.Flag, "#")
+	bare := strings.Trim(tvOriginalRoute.ReplaceAllString(name, ""), " /、-_") == ""
+	route, episode := -1, -1
+	for i, r := range tp.detail.Routes {
+		if tp.triedRoutes[i] || !tvTranscodeRoute(r.Flag) {
+			continue
+		}
+		target, otherGroup, _ := strings.Cut(r.Flag, "#")
+		if group != "" && otherGroup != "" && group != otherGroup {
+			continue
+		}
+		if !bare && !tvMatchesPanApp(target, name) {
+			continue
+		}
+		if match := tp.transcodeEpisode(r.Episodes); match >= 0 {
+			if route >= 0 { // A bare direct link must have a unique counterpart.
+				return false
+			}
+			route, episode = i, match
+			if !bare {
+				break
+			}
+		}
+	}
+	if route < 0 {
+		return false
+	}
+	a.tvSwitchFallback(tp, route, episode, resume)
+	return true
+}
+
+// Try another direct route on the same site, then an untried 片源.
+func (a *app) tvFallbackVOD(tp *tvPlayer, resume time.Duration) bool {
+	if tp == nil || tp.remoteLib != nil {
+		return false
+	}
+	for i, r := range tp.detail.Routes {
+		if i == tp.routeIdx || tp.triedRoutes[i] || tvTranscodeRoute(r.Flag) {
+			continue
+		}
+		if tp.epIdx < 0 || tp.epIdx >= len(r.Episodes) || !tvbox.IsDirectMediaURL(r.Episodes[tp.epIdx].URL) {
+			continue
+		}
+		a.tvSwitchFallback(tp, i, tp.epIdx, resume)
 		return true
 	}
 	if len(tp.altSources) <= 1 {
@@ -917,16 +1080,31 @@ func (a *app) tvLoadDetail(tp *tvPlayer) {
 		return
 	}
 	tp.detailGen++
-	gen := tp.detailGen
+	gen, want := tp.detailGen, tp.pendingRoute
+	tp.pendingRoute = ""
 	tp.detailLoading, tp.detailErr = true, ""
 	svc, site, id := t.svc, tp.site, tp.vod.ID
 	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), tvRequestTimeout)
+		ctx, cancel := context.WithTimeout(context.Background(), tvSiteTimeout(site, false))
 		d, err := svc.Detail(ctx, site, id)
 		cancel()
 		a.post(func() {
 			if a.tv != t || t.player != tp || tp.detailGen != gen {
 				return
+			}
+			if want != "" && tp.detailLoaded {
+				// Keep the current stream if login was cancelled or the drive is still empty.
+				if err != nil || d == nil || !slices.ContainsFunc(d.Routes, func(r tvbox.PlayRoute) bool {
+					return r.Flag == want && len(r.Episodes) > 0
+				}) {
+					tp.detailLoading = false
+					a.toast = "片源未返回剧集。若是网盘资源，请在配置中心登录对应网盘后重试。"
+					return
+				}
+				tp.resume = tp.currentPos()
+			}
+			if want != "" {
+				tp.wantRoute = want
 			}
 			a.tvShowDetail(tp, d, err)
 		})
@@ -944,12 +1122,18 @@ func (a *app) tvShowDetail(tp *tvPlayer, d *tvbox.VodDetail, err error) {
 		tp.detailErr = tvErrorText(err)
 		return
 	}
-	tp.detailLoaded = true
 	tp.detail = *d
 	tp.vod = tvMergeVod(tp.vod, d.Vod)
+	if tp.meta == nil && a.tv != nil {
+		tp.meta = a.tv.lookupTMDBHint(tp.title(), tp.year(), tp.series())
+	}
 	routeIdx := tvbox.PickDefaultRoute(d.Routes, tp.wantRoute)
-	if len(d.Routes) == 0 || len(d.Routes[routeIdx].Episodes) == 0 {
+	tp.detailLoaded = len(d.Routes) > 0 && len(d.Routes[routeIdx].Episodes) > 0
+	if !tp.detailLoaded {
 		tp.detailErr = "这部影片没有可播放的剧集"
+		if tp.site.Type == tvbox.SiteSpider {
+			tp.detailErr = "片源未返回剧集。若是网盘资源，请在配置中心登录对应网盘后重试。"
+		}
 		return
 	}
 	epIdx, resume := tp.wantEp, tp.resume
@@ -982,6 +1166,7 @@ func (a *app) tvPlayEpisode(routeIdx, epIdx int, resume time.Duration) {
 		return
 	}
 	tp := t.player
+	tp.triedRoutes = nil
 	a.tvPlayEpisodeCore(tp, routeIdx, epIdx, resume, tp.movy4K || tp.movyLoading)
 }
 
@@ -999,6 +1184,9 @@ func (a *app) tvPlayEpisodeCore(tp *tvPlayer, routeIdx, epIdx int, resume time.D
 		a.tvCheckpoint(true)
 	}
 	tp.releasePlayer()
+	if epIdx != tp.epIdx || routeIdx != tp.routeIdx {
+		tp.dm = tvDanmaku{}
+	}
 	ep := tp.detail.Routes[routeIdx].Episodes[epIdx]
 	if file, ok := tp.remoteFiles[ep.URL]; ok && file.Path != tp.vod.ID {
 		tp.vod = tvRemoteVod(*tp.remoteLib, file)
@@ -1009,6 +1197,11 @@ func (a *app) tvPlayEpisodeCore(tp *tvPlayer, routeIdx, epIdx int, resume time.D
 			page.title = tp.title()
 		}
 	}
+	if tp.detailLoading {
+		tp.detailGen++
+		tp.detailLoading = false
+	}
+	tp.pendingRoute = ""
 	tp.routeIdx, tp.epIdx = routeIdx, epIdx
 	tp.epGroup = epIdx / tvEpisodeGroupSize
 	tp.wantRoute, tp.wantEp = tp.detail.Routes[routeIdx].Flag, epIdx
@@ -1025,7 +1218,14 @@ func (a *app) tvPlayEpisodeCore(tp *tvPlayer, routeIdx, epIdx int, resume time.D
 	tp.movyGen++
 	tp.ext, tp.extName = tvExtAuto, ""
 	if t.store != nil {
-		tp.skip = t.store.GetSkipRule(tp.site.Key, tp.vod.ID)
+		site, id := tp.site.Key, tp.vod.ID
+		tp.skip = dramaSkip{SkipRule: t.store.GetSkipRule(site, id), save: func(rule tvbox.SkipRule) error {
+			state, err := t.store.SetSkipRule(site, id, rule)
+			if err == nil {
+				t.state = state
+			}
+			return err
+		}}
 	}
 	if c := tp.cast; c != nil { // the renderer follows to this episode once it opens
 		c.releaseProxy()
@@ -1059,11 +1259,7 @@ func (a *app) tvResolve(tp *tvPlayer) {
 		a.tvStartCompanionUI()
 	}
 	go func() {
-		reqTimeout := tvRequestTimeout
-		if site.Type == tvbox.SiteSpider {
-			reqTimeout = 45 * time.Second
-		}
-		rctx, rcancel := context.WithTimeout(ctx, reqTimeout)
+		rctx, rcancel := context.WithTimeout(ctx, tvSiteTimeout(site, false))
 		var res *tvbox.PlayResult
 		var err error
 		if lib != nil && cine != nil {
@@ -1085,6 +1281,9 @@ func (a *app) tvResolve(tp *tvPlayer) {
 				err = tvbox.ErrNoPlayableURL
 			}
 			if err != nil {
+				if a.tvTryTranscode(tp, tp.resume) {
+					return
+				}
 				tp.errMsg = tvErrorText(err)
 				return
 			}
@@ -1096,19 +1295,15 @@ func (a *app) tvResolve(tp *tvPlayer) {
 				a.tvLoadSubtitle(tp, tvPickSubtitle(res.Subs))
 			}
 			if tp.streamURL() == "" {
+				if a.tvTryTranscode(tp, tp.resume) {
+					return
+				}
 				tp.errMsg = tvErrorText(onOff(res.Parse || res.JX, tvbox.ErrNeedWebSniff, tvbox.ErrNoPlayableURL))
 				return
 			}
 			if res.Parse && !tvbox.IsDirectMediaURL(tp.streamURL()) {
-				for i, r := range tp.detail.Routes {
-					if i != tp.routeIdx && len(r.Episodes) > 0 && tvbox.IsDirectMediaURL(r.Episodes[0].URL) {
-						ep := tp.epIdx
-						if ep >= len(r.Episodes) {
-							ep = 0
-						}
-						a.tvPlayEpisode(i, ep, tp.resume)
-						return
-					}
+				if a.tvTryTranscode(tp, tp.resume) || a.tvFallbackVOD(tp, tp.resume) {
+					return
 				}
 				tp.errMsg = tvErrorText(tvbox.ErrNeedWebSniff)
 				return
@@ -1186,6 +1381,9 @@ func (a *app) tvFinishStream(tp *tvPlayer, gen int, ctx context.Context, cancel 
 			tp.status = fmt.Sprintf("线路 %d 不可用，正在切换线路 %d…", (tp.lineIdx+len(tp.channel.URLs)-1)%len(tp.channel.URLs)+1, tp.lineIdx+1)
 			return
 		}
+		if a.tvTryTranscode(tp, resume) {
+			return
+		}
 		if !tp.live && errors.Is(err, media.ErrNeedsExternalPlayer) {
 			if _, ok := a.extPlayer(); ok && tp.ext != tvExtBuiltIn {
 				tp.resume = max(0, resume)
@@ -1196,7 +1394,7 @@ func (a *app) tvFinishStream(tp *tvPlayer, gen int, ctx context.Context, cancel 
 			tp.errMsg = "内置播放器暂不支持此片源（" + reason + "），请点击「" + a.tvHandoffLabel() + "」使用外部播放器"
 			return
 		}
-		if !tp.live && a.tvFallbackVOD(tp) {
+		if !tp.live && a.tvFallbackVOD(tp, resume) {
 			return
 		}
 		tp.errMsg = "播放失败：" + tvErrorText(err)
@@ -1287,7 +1485,7 @@ func (a *app) tvSyncMKVTracks(tp *tvPlayer) {
 	if tp.embedSubNum != 0 && !slices.ContainsFunc(subs, func(s media.SubtitleTrack) bool { return s.TrackNum == tp.embedSubNum }) {
 		tp.embedSubNum = 0
 	}
-	if len(subs) > 0 && tp.subIdx < 0 && !a.aiSub.on && !tp.embedSubAuto {
+	if len(subs) > 0 && tp.subIdx < 0 && !a.aiSub.manualOn && !tp.embedSubAuto {
 		tp.embedSubAuto = true
 		if pick := tvPickEmbeddedSubtitle(subs); pick != 0 {
 			tp.embedSubNum = pick
@@ -1379,32 +1577,80 @@ func (a *app) tvFetchMovy4K(tp *tvPlayer, episodeFallback bool) {
 		a.toast = "当前客户端不支持 4K 海外源"
 		return
 	}
+	rawTitle, year, series, key := tp.title(), tp.year(), tp.series(), tp.stageKey()
+	queryTitle, parsedSeason, parsedYear := tvbox.ParseVodTitle(rawTitle)
+	if queryTitle == "" {
+		queryTitle = rawTitle
+	}
+	if year == "" && parsedYear != "" {
+		year = parsedYear
+	}
+	if parsedSeason > 0 {
+		series = true
+	}
+	if tp.meta == nil {
+		tp.meta = t.lookupTMDBHint(rawTitle, year, series)
+	}
 	tp.movyLoading = true
 	tp.movyGen++
 	gen := tp.movyGen
-	title, year, series, key, meta := tp.title(), tp.year(), tp.series(), tp.stageKey(), tp.meta
+	meta := tp.meta
+	tmdbKey := strings.TrimSpace(t.state.TMDBKey)
 	node := tp.movyNode
 	season, ep := tp.seasonEpisode()
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 2*tvRequestTimeout)
 		defer cancel()
-		if meta == nil {
-			if m, err := extra.LookupEveryfilm(ctx, title, year, series); err == nil {
-				meta = m
-			}
-		}
 		var tmdbID int
 		var imdbID string
 		if meta != nil {
 			tmdbID, _ = strconv.Atoi(meta.TMDBID)
 			imdbID = meta.IMDbID
 		}
-		res, err := extra.FetchMovy4K(ctx, tmdbID, imdbID, title, year, series, node, season, ep)
+		var lookupErr error
+		if tmdbID <= 0 {
+			if m, err := extra.LookupEveryfilm(ctx, queryTitle, year, series); err == nil && m != nil {
+				meta = m
+				tmdbID, _ = strconv.Atoi(m.TMDBID)
+				imdbID = m.IMDbID
+			} else if err != nil {
+				lookupErr = err
+			}
+		}
+		if tmdbID <= 0 && tmdbKey != "" {
+			if m, err := extra.LookupTMDB(ctx, tmdbKey, queryTitle, year, series); err == nil && m != nil {
+				if meta == nil {
+					meta = m
+				} else {
+					cp := *meta
+					cp.TMDBID = tvFirst(cp.TMDBID, m.TMDBID)
+					cp.OriginalTitle = tvFirst(cp.OriginalTitle, m.OriginalTitle)
+					cp.Year = tvFirst(cp.Year, m.Year)
+					meta = &cp
+				}
+				tmdbID, _ = strconv.Atoi(meta.TMDBID)
+				imdbID = meta.IMDbID
+				lookupErr = nil
+			} else if err != nil {
+				lookupErr = err
+			}
+		}
+		var res *tvbox.MovyResult
+		var err error
+		if tmdbID <= 0 {
+			if lookupErr != nil && !errors.Is(lookupErr, tvbox.ErrEveryfilmNotFound) && !errors.Is(lookupErr, tvbox.ErrTMDBNotFound) {
+				err = fmt.Errorf("元数据查询失败（%s）", tvErrorText(lookupErr))
+			} else {
+				err = tvbox.ErrTMDBNotFound
+			}
+		} else {
+			res, err = extra.FetchMovy4K(ctx, tmdbID, imdbID, queryTitle, year, series, node, season, ep)
+		}
 		a.post(func() {
 			if a.tv != t || t.player != tp {
 				return
 			}
-			if tp.meta == nil {
+			if meta != nil && (tp.meta == nil || tp.meta.TMDBID == "") {
 				tp.meta = meta
 			}
 			if tp.movyGen != gen || tp.stageKey() != key {
@@ -1426,7 +1672,7 @@ func (a *app) tvFetchMovy4K(tp *tvPlayer, episodeFallback bool) {
 					a.tvResolve(tp)
 					return
 				}
-				a.toast = "没有找到「" + title + "」的 4K 海外源"
+				a.toast = "没有找到「" + rawTitle + "」的 4K 海外源"
 			}
 		})
 	}()
@@ -1496,7 +1742,15 @@ func (a *app) tvSearchOnlineSubs(tp *tvPlayer) {
 		a.toast = "当前客户端不支持在线字幕"
 		return
 	}
-	q := tvbox.OnlineSubQuery{Title: tp.title(), Year: tp.year(), IsTV: tp.series()}
+	if tp.meta == nil {
+		tp.meta = t.lookupTMDBHint(tp.title(), tp.year(), tp.series())
+	}
+	q := tvbox.OnlineSubQuery{
+		Title:   tp.title(),
+		Year:    tp.year(),
+		IsTV:    tp.series(),
+		TMDBKey: strings.TrimSpace(t.state.TMDBKey),
+	}
 	if q.IsTV {
 		q.Season, q.Episode = tp.seasonEpisode()
 	}
@@ -1543,6 +1797,14 @@ func (a *app) tvSearchOnlineSubs(tp *tvPlayer) {
 			a.toast = onOff(added > 0, fmt.Sprintf("找到 %d 条在线字幕，在字幕菜单里选择", added), "没有找到新的在线字幕")
 		})
 	}()
+}
+
+func (a *app) tvAfterPanLogin(tp *tvPlayer) {
+	if tp != nil && tp.pendingRoute != "" {
+		a.tvLoadDetail(tp)
+	} else if tp.failed() {
+		a.tvRetry(tp)
+	}
 }
 
 func (a *app) tvRetry(tp *tvPlayer) {
@@ -1816,35 +2078,42 @@ func (a *app) tvTick(tp *tvPlayer, at, dur time.Duration) {
 	if tp.paused || tp.finished {
 		return
 	}
-	outro := tvSec(tp.skip.OutroSec)
-	skipOutro := outro > 0 && dur > outro+30*time.Second && at >= dur-outro && tp.epIdx+1 < len(tp.episodes())
+	skipOutro := tp.skip.inOutro(at, dur) && tp.epIdx+1 < len(tp.episodes())
 	if skipOutro || tp.ended(at, dur) {
-		tp.finished = true
-		a.tvCheckpoint(true)
-		if tp.epIdx+1 < len(tp.episodes()) {
-			if skipOutro {
-				a.toast = "已跳过片尾，播放下一集"
-			}
-			gen := tp.loadGen
-			a.post(func() {
-				if a.tv != t || t.player != tp || tp.loadGen != gen || !tp.finished {
-					return
-				}
-				if next := tp.epIdx + 1; next < len(tp.episodes()) {
-					a.tvPlayEpisode(tp.routeIdx, next, 0)
-				} else {
-					tp.paused = true
-					tp.pauseMedia()
-				}
-			})
-		} else {
-			tp.paused = true
-			tp.pauseMedia()
+		if skipOutro {
+			a.toast = "已跳过片尾，播放下一集"
 		}
+		a.tvFinish(tp)
 		return
 	}
 	tp.lastAt, tp.resume = at, at
 	a.tvCheckpoint(false)
+}
+
+// tvFinish ends the episode playing: the next one plays, or it stops at the
+// end. Playback reaching the end calls it, and so does a seek that runs into
+// the end (#739).
+func (a *app) tvFinish(tp *tvPlayer) {
+	t := a.tv
+	tp.finished = true
+	a.tvCheckpoint(true)
+	if tp.epIdx+1 < len(tp.episodes()) {
+		gen := tp.loadGen
+		a.post(func() {
+			if a.tv != t || t.player != tp || tp.loadGen != gen || !tp.finished {
+				return
+			}
+			if next := tp.epIdx + 1; next < len(tp.episodes()) {
+				a.tvPlayEpisode(tp.routeIdx, next, 0)
+			} else {
+				tp.paused = true
+				tp.pauseMedia()
+			}
+		})
+	} else {
+		tp.paused = true
+		tp.pauseMedia()
+	}
 }
 
 // --- Views ---
@@ -1922,6 +2191,15 @@ func (a *app) tvWatchHeader(c *ui.Context, tp *tvPlayer) {
 }
 
 func (a *app) tvStage(c *ui.Context, t *tvApp, tp *tvPlayer) {
+	if tp.pl.vp != nil && !tp.live && !tp.finished && !tp.loading && tp.errMsg == "" {
+		if err := tp.pl.vp.Err(); err != nil && !errors.Is(err, io.EOF) {
+			pos := tp.currentPos()
+			if pos <= 0 {
+				pos = max(tp.lastAt, tp.startAt)
+			}
+			a.tvTryTranscode(tp, pos)
+		}
+	}
 	radius := onOff(a.theater && !tp.drawerOpen, float32(0), 10)
 	box := ui.Box(c.Key("tv-stage")).Grow(1).MinHeight(240).Clip().Radius(radius).Background(ui.RGB(0, 0, 0))
 	if nativePlayer(tp.pl.vp) {
@@ -1931,10 +2209,10 @@ func (a *app) tvStage(c *ui.Context, t *tvApp, tp *tvPlayer) {
 		picture := ui.Box(c.Key("tv-picture")).Absolute().Top(0).Left(0).Right(0).Bottom(0).HandleInput(a.videoInput(a.tvTogglePlay))
 		bounds := box.Bounds()
 		px, py, over := box.PointerPosition()
-		overBar := over && bounds.H > 0 && (py >= bounds.H-72 || a.overVideoRotation(px, py, bounds, onOff(tp.live, rotationLiveBottom, rotationVODBottom)))
-		pinned := tp.paused || tp.dragging || tp.loading || tp.errMsg != "" || tp.detailErr != "" ||
+		overBar := over && bounds.H > 0 && py >= bounds.H-96
+		pinned := tp.paused || tp.dragging || tp.errMsg != "" || tp.detailErr != "" ||
 			tp.menuOpen() || overBar || tp.hud.overlayHovered
-		wantControls, hideIn := tp.hud.want(tp.stageKey(), c.Now(), px, py, over, pinned)
+		wantControls, hideIn := tp.hud.want(c.Now(), px, py, over, pinned)
 		a.clearStage = true
 		if hideIn > 0 {
 			c.After(hideIn)
@@ -1968,12 +2246,14 @@ func (a *app) tvStage(c *ui.Context, t *tvApp, tp *tvPlayer) {
 			c.After(250 * time.Millisecond)
 		}
 
+		a.tvDanmakuLayer(c, tp, bounds, overBar || !wantControls) // a hidden cursor holds none (#889)
 		subBottom := onOff(wantControls, float32(76), 28)
-		hasNative := tp.hasSubtitleActive()
+		hasNative := tp.subLoading || tp.hasSubtitleActive()
 		if !a.syncAndDrawAISubtitle(c, "tv", tp.aiSubSource(), at, tp.paused, hasNative, subBottom, bounds.H) {
 			a.tvSubtitleOverlay(c, tp, at, subBottom, bounds.H)
 		}
 		a.tvStageStatus(c, tp)
+		a.boostBadge(c)
 		a.stageIndicator(c)
 
 		if a.theater && !a.fullScreen() {
@@ -1981,6 +2261,9 @@ func (a *app) tvStage(c *ui.Context, t *tvApp, tp *tvPlayer) {
 		}
 		tp.hud.overlayHovered = a.tvStageTop(c, tp, alpha, wantControls)
 		a.tvControls(c, tp, at, dur, bounds.W, alpha, wantControls)
+		if !a.clear && tp.pl.vp != nil {
+			a.miniProgress(c, "tv-mini-progress", tp.at, dur, !tp.paused, alpha, pal.accent)
+		}
 	})
 }
 
@@ -2112,7 +2395,7 @@ func (a *app) tvStageStatus(c *ui.Context, tp *tvPlayer) {
 					switch {
 					case prov == "config":
 						if tvPrimaryButton(c, "tv-err-pan-cfg", "打开内置配置中心", 32) {
-							a.tvOpenPanLogin("config")
+							a.tvOpenPanConfigOrInteractive(tvDetectPanApp(errMsg), tp)
 						}
 					case prov != "" && relogin:
 						p := tvPanProviderByID(prov)
@@ -2126,7 +2409,7 @@ func (a *app) tvStageStatus(c *ui.Context, tp *tvPlayer) {
 						}
 					case tvNeedsNetdiskLogin(errMsg):
 						if tvPrimaryButton(c, "tv-err-pan-cfg", "打开内置配置中心", 32) {
-							a.tvOpenPanLogin("config")
+							a.tvOpenPanConfigOrInteractive(tvDetectPanApp(errMsg), tp)
 						}
 					}
 				}
@@ -2139,7 +2422,7 @@ func (a *app) tvStageStatus(c *ui.Context, tp *tvPlayer) {
 				if ui.Button(c.Key("tv-err-retry"), tl("重试")).Clicked() {
 					a.tvRetry(tp)
 				}
-				if !tp.live && len(tp.detail.Routes) > 1 && ui.Button(c.Key("tv-err-route"), tl("换线路")).Clicked() {
+				if tp.detailLoaded && len(tp.detail.Routes) > 1 && ui.Button(c.Key("tv-err-route"), tl("换线路")).Clicked() {
 					tp.drawerOpen, tp.drawerTab = true, tvDrawerEpisodes
 				}
 				if len(tp.altSources) > 1 && ui.Button(c.Key("tv-err-alt"), tl("换片源")).Clicked() {
@@ -2184,9 +2467,11 @@ const (
 	tvBarSub
 	tvBarSpeed
 	tvBarCast
-	tvBarSplit // 分屏 (#166)
+	tvBarDanmaku
 	tvBarSkip
+	tvBarSplit // 分屏 (#166)
 	tvBarExt
+	tvBarRotate
 )
 
 const tvBarBase = 20 + 32 + 110 + 32 + 32 + 32 + 5*4 + 8
@@ -2202,16 +2487,18 @@ func (a *app) tvControls(c *ui.Context, tp *tvPlayer, at, dur time.Duration, w, 
 	winW, _ := a.roomSize(c)
 	fit := a.fitFor(c, tp.pl.vp, w, tvBarBase, sidePanel(&tp.drawerOpen, sideW(winW)))
 	show := fitBar(w-fit.width(), tvBarBase, []float32{
-		tvBarDrawer: 61,
-		tvBarNav:    onOff(multi, float32(70), 0),
-		tvBarStream: onOff(streams, float32(82), 0),
-		tvBarAudio:  onOff(hasMultiAudio, float32(64), 0),
-		tvBarSub:    onOff(subs, float32(64), 0),
-		tvBarSplit:  36,
-		tvBarSpeed:  onOff(!tp.live, float32(49), 0),
-		tvBarCast:   onOff(tp.cast != nil, float32(62), 49),
-		tvBarSkip:   onOff(!tp.live, float32(74), 0),
-		tvBarExt:    110,
+		tvBarDrawer:  onOff(uiEnglish.Load(), float32(112), 61),
+		tvBarNav:     onOff(multi, float32(70), 0),
+		tvBarStream:  onOff(streams, float32(82), 0),
+		tvBarAudio:   onOff(hasMultiAudio, float32(64), 0),
+		tvBarSub:     onOff(subs, float32(64), 0),
+		tvBarSplit:   36,
+		tvBarSpeed:   onOff(!tp.live, float32(49), 0),
+		tvBarCast:    onOff(tp.cast != nil, float32(62), 49),
+		tvBarDanmaku: onOff(!tp.live, onOff(uiEnglish.Load(), float32(95), 52), 0),
+		tvBarSkip:    onOff(!tp.live, dramaSkipWidth(), 0),
+		tvBarExt:     110,
+		tvBarRotate:  onOff(a.canShowRotateButton(), float32(rotationButtonSize+4), 0),
 	})
 	col := ui.Column(c.Key("tv-controls")).Absolute().Left(0).Right(0).Bottom(0).
 		Opacity(alpha).Translate(0, (1-alpha)*8).Gradient(ui.RGBA(0, 0, 0, 0), ui.RGBA(0, 0, 0, 0.65), 180)
@@ -2252,8 +2539,7 @@ func (a *app) tvControls(c *ui.Context, tp *tvPlayer, at, dur time.Duration, w, 
 				if tp.dragging {
 					shown = time.Duration(float64(dur) * float64(tp.dragAt))
 				}
-				ui.Text(c, tl(biliClock(shown)+" / "+biliClock(dur))).FontSize(12).FontWeight(500).
-					TextColor(ui.RGBA(255, 255, 255, 0.85)).Margin(0, 6, 0, 4).SingleLine()
+				playerClock(c, biliClock(shown), biliClock(dur)).Margin(0, 6, 0, 4)
 			}
 			ui.Box(c).Grow(1)
 			if show[tvBarExt] && chip(c.Key("tv-ext"), a.tvHandoffLabel(), true).Clicked() {
@@ -2268,14 +2554,17 @@ func (a *app) tvControls(c *ui.Context, tp *tvPlayer, at, dur time.Duration, w, 
 			if hasMultiAudio && show[tvBarAudio] {
 				a.tvAudioMenu(c, tp)
 			}
+			if !tp.live {
+				a.tvDanmakuMenu(c, tp, show[tvBarDanmaku])
+			}
 			if subs && show[tvBarSub] {
 				a.tvSubMenu(c, tp)
 			}
 			if !tp.live && show[tvBarSpeed] {
 				a.tvSpeedMenu(c, tp)
 			}
-			if !tp.live && show[tvBarSkip] {
-				a.tvSkipMenu(c, tp, at, dur)
+			if !tp.live {
+				a.dramaSkipMenu(c, show[tvBarSkip], "tv-skip", &tp.skip, at, dur, 0, func() { a.tvCloseMenus(tp) })
 			}
 			a.tvVolumeButton(c, tp)
 			a.fitButton(c, "tv-fit", fit)
@@ -2286,6 +2575,9 @@ func (a *app) tvControls(c *ui.Context, tp *tvPlayer, at, dur time.Duration, w, 
 				a.toggleTheater()
 			}
 			full := a.fullScreen()
+			if show[tvBarRotate] {
+				a.rotateVideoButton(c)
+			}
 			if iconButton(c.Key("tv-full"), onOff(full, iconShrink, iconExpand), 16, white, onOff(full, "退出全屏", "全屏")).Clicked() {
 				a.toggleFullScreen()
 			}
@@ -2293,7 +2585,6 @@ func (a *app) tvControls(c *ui.Context, tp *tvPlayer, at, dur time.Duration, w, 
 				tp.drawerOpen = !tp.drawerOpen
 			}
 		})
-		a.rotateVideoButton(c, onOff(tp.live, rotationLiveBottom, rotationVODBottom))
 	})
 }
 
@@ -2353,109 +2644,19 @@ func (a *app) tvProgress(c *ui.Context, tp *tvPlayer, at, dur time.Duration) {
 	})
 	if hot && dur > 0 && w > 0 {
 		bar.Children(func() {
-			const tipW = float32(60)
-			x := max(0, min(w-tipW, w*pointer-tipW/2))
-			ui.Box(c.Key("tv-tip")).Absolute().Bottom(20).Left(x).Width(tipW).Height(24).Radius(6).Center().
-				Background(ui.RGBA(0, 0, 0, 0.78)).PassThrough().Children(func() {
-				ui.Text(c, tl(biliClock(time.Duration(float64(dur)*float64(pointer))))).FontSize(11.5).FontWeight(600).TextColor(white).SingleLine()
-			})
+			hoverAt := time.Duration(float64(dur) * float64(pointer))
+			seekTip(c, nil, nil, w, pointer, hoverAt, biliClock(hoverAt)) // TVBox sources give no preview frames
 		})
 	}
 }
 
 func (tp *tvPlayer) menuOpen() bool {
-	return tp.speedOpen || tp.volumeOpen || tp.streamOpen || tp.audioMenuOpen || tp.subMenuOpen || tp.skipOpen || tp.castOpen
+	return tp.dm.open || tp.speedOpen || tp.volumeOpen || tp.streamOpen || tp.audioMenuOpen || tp.subMenuOpen || tp.skip.open || tp.castOpen
 }
 
 func (a *app) tvCloseMenus(tp *tvPlayer) {
 	tp.speedOpen, tp.volumeOpen, tp.streamOpen, tp.audioMenuOpen, tp.subMenuOpen = false, false, false, false, false
-	tp.skipOpen, tp.castOpen = false, false
-}
-
-// --- 片头 / 片尾 ---
-
-var tvSkipPresets = []int{0, 30, 60, 90, 120}
-
-func tvSec(n int) time.Duration { return time.Duration(n) * time.Second }
-
-// tvClock is m:ss, as in 「已跳过片头 1:30」.
-func tvClock(d time.Duration) string {
-	s := int(d / time.Second)
-	return fmt.Sprintf("%d:%02d", s/60, s%60)
-}
-
-// tvSetSkip saves the title's intro/outro rule; it applies from the next
-// episode opened, and to the outro of this one.
-func (a *app) tvSetSkip(tp *tvPlayer, rule tvbox.SkipRule) {
-	t := a.tv
-	if t == nil || t.store == nil || tp == nil || tp.live {
-		return
-	}
-	st, err := t.store.SetSkipRule(tp.site.Key, tp.vod.ID, rule)
-	if err != nil {
-		a.toast = "保存失败：" + err.Error()
-		return
-	}
-	t.state, tp.skip = st, rule
-	switch {
-	case rule.IntroSec == 0 && rule.OutroSec == 0:
-		a.toast = "已关闭跳过片头片尾"
-	default:
-		a.toast = tvJoin(onOff(rule.IntroSec > 0, "片头 "+tvClock(tvSec(rule.IntroSec)), ""), onOff(rule.OutroSec > 0, "片尾 "+tvClock(tvSec(rule.OutroSec)), "")) + "，整部影片生效"
-	}
-}
-
-func (a *app) tvSkipMenu(c *ui.Context, tp *tvPlayer, at, dur time.Duration) {
-	on := tp.skip.IntroSec > 0 || tp.skip.OutroSec > 0
-	btn := chip(c.Key("tv-skip"), "片头片尾", on)
-	if btn.Clicked() {
-		open := !tp.skipOpen
-		a.tvCloseMenus(tp)
-		tp.skipOpen = open
-	}
-	barMenu(c, "tv-skip-menu", btn, &tp.skipOpen, 256, func() {
-		for _, row := range []struct {
-			name  string
-			sec   int
-			apply func(int) tvbox.SkipRule
-		}{
-			{"片头", tp.skip.IntroSec, func(s int) tvbox.SkipRule { return tvbox.SkipRule{IntroSec: s, OutroSec: tp.skip.OutroSec} }},
-			{"片尾", tp.skip.OutroSec, func(s int) tvbox.SkipRule { return tvbox.SkipRule{IntroSec: tp.skip.IntroSec, OutroSec: s} }},
-		} {
-			ui.Row(c.Key("tv-skip-row:" + row.name)).Height(30).PaddingX(6).Gap(2).AlignItems(ui.Center).Children(func() {
-				ui.Text(c, tl(row.name+onOff(row.sec > 0, " "+tvClock(tvSec(row.sec)), ""))).FontSize(12.5).FontWeight(600).TextColor(vid.text).Width(68).SingleLine()
-				for _, s := range tvSkipPresets {
-					label := onOff(s == 0, "关", strconv.Itoa(s)+"s")
-					b := ui.ButtonBase(c.Key(fmt.Sprintf("tv-skip:%s:%d", row.name, s))).Height(24).PaddingX(6).Radius(6).Center().
-						FocusRing(false).Label(tl(row.name + " " + label))
-					if b.Hovered() {
-						b.Background(vid.press)
-					}
-					b.Children(func() {
-						ui.Text(c, tl(label)).FontSize(12).FontWeight(onOff(s == row.sec, 700, 500)).TextColor(onOff(s == row.sec, vid.accent, vid.text)).SingleLine()
-					})
-					if b.Clicked() {
-						a.tvSetSkip(tp, row.apply(s))
-					}
-				}
-			})
-		}
-		known := dur > 0 && tp.pl.vp != nil
-		intro := choice(c, "以当前进度设为片头"+onOff(known, "（"+tvClock(at)+"）", ""), false)
-		if !known {
-			intro.Disabled(true)
-		} else if intro.Clicked() {
-			tp.skipOpen = false
-			a.tvSetSkip(tp, tvbox.SkipRule{IntroSec: int(at / time.Second), OutroSec: tp.skip.OutroSec})
-		}
-		outro := choice(c, "以剩余时间设为片尾"+onOff(known, "（"+tvClock(dur-at)+"）", ""), false)
-		if !known {
-			outro.Disabled(true)
-		} else if outro.Clicked() {
-			tp.skipOpen = false
-			a.tvSetSkip(tp, tvbox.SkipRule{IntroSec: tp.skip.IntroSec, OutroSec: int((dur - at) / time.Second)})
-		}
-	})
+	tp.skip.open, tp.castOpen, tp.dm.open = false, false, false
 }
 
 // --- DLNA 投屏 ---
@@ -2811,7 +3012,7 @@ func (a *app) tvSubMenu(c *ui.Context, tp *tvPlayer) {
 	barMenu(c, "tv-sub-menu", btn, &tp.subMenuOpen, 300, func() {
 		if choice(c, "关闭字幕", !a.aiSub.on && !subOn).Clicked() {
 			tp.subMenuOpen = false
-			a.setAISubEnabled(false, key)
+			a.setAISubEnabled(false)
 			a.tvLoadSubtitle(tp, -1)
 			tp.embedSubNum = 0
 			tp.embedSubAuto = true
@@ -2829,7 +3030,7 @@ func (a *app) tvSubMenu(c *ui.Context, tp *tvPlayer) {
 				on := !a.aiSub.on && tp.embedSubNum == s.TrackNum
 				if tvEmbedSubChoice(c, s.TrackNum, title, n, on).Clicked() {
 					tp.subMenuOpen = false
-					a.setAISubEnabled(false, key)
+					a.preferNativeSubtitles(key)
 					if tp.embedSubNum != s.TrackNum {
 						a.tvSelectEmbeddedSubtitle(tp, s.TrackNum)
 					}
@@ -2842,7 +3043,7 @@ func (a *app) tvSubMenu(c *ui.Context, tp *tvPlayer) {
 				labels[label] = n
 				if tvSubChoice(c, i, label, n, !a.aiSub.on && tp.embedSubNum == 0 && i == tp.subIdx).Clicked() {
 					tp.subMenuOpen = false
-					a.setAISubEnabled(false, key)
+					a.preferNativeSubtitles(key)
 					if i != tp.subIdx || tp.embedSubNum != 0 {
 						a.tvLoadSubtitle(tp, i)
 					}
@@ -2854,7 +3055,7 @@ func (a *app) tvSubMenu(c *ui.Context, tp *tvPlayer) {
 				a.tvSearchOnlineSubs(tp)
 			}
 		}
-		a.aiSubMenuItems(c, "tv-sub", key, func() { tp.subMenuOpen = false }, func() { a.tvLoadSubtitle(tp, -1); tp.embedSubAuto = true })
+		a.aiSubMenuItems(c, "tv-sub", func() { tp.subMenuOpen = false }, func() { a.tvLoadSubtitle(tp, -1); tp.embedSubAuto = true })
 		a.subtitleSizeRow(c, "tv-sub-size")
 	})
 }
@@ -2883,30 +3084,16 @@ func (a *app) tvSpeedMenu(c *ui.Context, tp *tvPlayer) {
 }
 
 func (a *app) tvVolumeButton(c *ui.Context, tp *tvPlayer) {
-	btn := iconButton(c.Key("tv-volume"), onOff(a.muted || a.volume == 0, iconMuted, iconVolume), 17, white, "音量")
+	btn := iconButton(c.Key("tv-volume"), onOff(a.muted || a.volume == 0, iconMuted, iconVolume), 17, white, "音量").HandleInput(a.volumeWheel(a.nudgeVolume))
 	if btn.Clicked() {
 		open := !tp.volumeOpen
 		a.tvCloseMenus(tp)
 		tp.volumeOpen = open
 	}
-	barMenu(c, "tv-volume-menu", btn, &tp.volumeOpen, 48, func() {
-		ui.Text(c, tl(fmt.Sprint(int(math.Round(a.loudness()*100))))).FontSize(12).TextColor(vid.text).AlignSelf(ui.Center).Margin(4, 0)
-		const knob, track = 14, 4
-		v := onOff(a.muted, 0, a.volume)
-		sl := ui.SliderBase(c.Key("tv-volume-slider"), &v, 0, 1).Vertical().Size(knob+12, 110).PaddingY(knob / 2).Step(0.01).
-			AlignSelf(ui.Center).FocusRing(false).Label(tl("音量大小"))
-		if sl.Changed() {
+	a.volumeMenu(c, "tv-volume-menu", btn, &tp.volumeOpen, a.nudgeVolume, func() {
+		if v, ok := a.volumeControl(c, "tv-volume", "音量大小", a.loudness(), new(bool)); ok {
 			a.setVolume(v, false)
 		}
-		accent := pal.accent
-		sl.Draw(func(p *ui.Painter, rect ui.Rect) {
-			top, foot := rect.Y+knob/2, rect.Y+rect.H-knob/2
-			x := rect.X + (rect.W-track)/2
-			y := foot - (foot-top)*float32(v)
-			p.Fill(ui.Rect{X: x, Y: top - track/2, W: track, H: foot - top + track}, ui.RGBA(255, 255, 255, 0.2), track/2)
-			p.Fill(ui.Rect{X: x, Y: y, W: track, H: foot - y + track/2}, accent, track/2)
-			p.Fill(ui.Rect{X: rect.X + (rect.W-knob)/2, Y: y - knob/2, W: knob, H: knob}, white, knob/2)
-		})
 		m := iconButton(c.Key("tv-mute"), onOff(a.muted, iconMuted, iconVolume), 15, vid.text, onOff(a.muted, "取消静音", "静音")).AlignSelf(ui.Center)
 		if m.Clicked() {
 			if a.volume == 0 {
@@ -2914,7 +3101,7 @@ func (a *app) tvVolumeButton(c *ui.Context, tp *tvPlayer) {
 			}
 			a.setVolume(a.volume, !a.muted)
 		}
-	})
+	}, nil)
 }
 
 // --- Right drawer ---
@@ -3071,106 +3258,114 @@ func (a *app) movyOf(tp *tvPlayer) string {
 	return tp.movyNodeUsed
 }
 
+// tvEpisodesBody scrolls 源类型, 片源, 线路 and 选集 as one column, so a long
+// 片源 list in a short window pushes 线路 and the episodes down instead of
+// squeezing them out of sight (#826).
 func (a *app) tvEpisodesBody(c *ui.Context, tp *tvPlayer) {
-	a.tvMovyRow(c, tp)
-	a.tvAltSources(c, tp)
-	if len(tp.detail.Routes) == 0 {
-		ui.Column(c.Key("tv-ep-empty")).Grow(1).Center().Padding(20).Children(func() {
-			switch {
-			case tp.detailLoading:
-				ui.Text(c, tl("正在载入选集…")).FontSize(12.5).TextColor(pal.faint)
-			case tp.detailErr != "":
-				a.rrErrorBanner(c, "tv-ep", tp.detailErr, func() { a.tvLoadDetail(tp) })
-			default:
-				ui.Text(c, tl("暂无选集")).FontSize(12.5).TextColor(pal.faint)
-			}
-		})
-		return
-	}
-	if len(tp.detail.Routes) > 1 {
-		ui.Column(c.Key("tv-routes")).Padding(10, 14, 6, 14).Gap(6).Children(func() {
-			ui.Text(c, tl("线路")).FontSize(11.5).FontWeight(600).TextColor(pal.faint)
-			ui.Row(c.Key("tv-routes-wrap")).Wrap().Gap(6).Children(func() {
-				for i, r := range tp.detail.Routes {
-					label := tvFirst(r.Flag, fmt.Sprintf("线路 %d", i+1))
-					if a.rrPill(c, fmt.Sprintf("tv-route:%d", i), fmt.Sprintf("%s · %d", label, len(r.Episodes)), i == tp.routeIdx) && i != tp.routeIdx {
-						ep := min(max(0, tp.epIdx), max(0, len(r.Episodes)-1))
-						a.tvPlayEpisode(i, ep, tp.currentPos())
-						tp.epList = ui.ListState{}
+	ui.Scroll(c.Key("tv-ep-scroll")).Grow(1).MinHeight(0).TrackScroll(&tp.epScroll).Padding(0, 0, 12, 0).Children(func() {
+		a.tvMovyRow(c, tp)
+		a.tvAltSources(c, tp)
+		if len(tp.detail.Routes) > 1 || (tp.site.Type == tvbox.SiteSpider && len(tp.detail.Routes) == 1) {
+			ui.Column(c.Key("tv-routes")).Padding(10, 14, 6, 14).Gap(6).Children(func() {
+				ui.Text(c, tl("线路")).FontSize(11.5).FontWeight(600).TextColor(pal.faint)
+				ui.Row(c.Key("tv-routes-wrap")).Wrap().Gap(6).Children(func() {
+					for i, r := range tp.detail.Routes {
+						label := tvFirst(r.Flag, fmt.Sprintf("线路 %d", i+1))
+						if len(r.Episodes) == 0 {
+							if a.rrPill(c, fmt.Sprintf("tv-route:%d", i), label+" · "+tl("网盘配置"), false) {
+								tp.pendingRoute = r.Flag
+								a.tvOpenPanConfigOrInteractive(tvDetectPanApp(r.Flag), tp)
+							}
+							continue
+						}
+						if a.rrPill(c, fmt.Sprintf("tv-route:%d", i), fmt.Sprintf("%s · %d", label, len(r.Episodes)), i == tp.routeIdx) && i != tp.routeIdx {
+							ep := min(max(0, tp.epIdx), max(0, len(r.Episodes)-1))
+							a.tvPlayEpisode(i, ep, tp.currentPos())
+						}
+					}
+				})
+			})
+		}
+		eps := tp.episodes()
+		if len(eps) == 0 {
+			ui.Column(c.Key("tv-ep-empty")).Center().Padding(20).Children(func() {
+				switch {
+				case tp.detailLoading:
+					ui.Text(c, tl("正在载入选集…")).FontSize(12.5).TextColor(pal.faint)
+				case tp.detailErr != "":
+					a.rrErrorBanner(c, "tv-ep", tp.detailErr, func() { a.tvLoadDetail(tp) })
+				default:
+					ui.Text(c, tl("暂无选集")).FontSize(12.5).TextColor(pal.faint)
+				}
+			})
+			return
+		}
+		if len(tp.remoteFiles) > 1 {
+			ui.Row(c.Key("tv-ep-order")).Padding(4, 14, 6, 14).Justify(ui.End).Children(func() {
+				if a.rrPill(c, "tv-ep-reverse", onOff(tp.remoteReverse, "倒序", "正序"), tp.remoteReverse) {
+					slices.Reverse(eps)
+					tp.remoteReverse = !tp.remoteReverse
+					tp.epIdx = len(eps) - 1 - tp.epIdx
+					tp.wantEp = tp.epIdx
+					tp.epGroup = tp.epIdx / tvEpisodeGroupSize
+				}
+			})
+		}
+		grouped := len(eps) > tvEpisodeGroupMin
+		nGroups := 1
+		if grouped {
+			nGroups = (len(eps) + tvEpisodeGroupSize - 1) / tvEpisodeGroupSize
+			tp.epGroup = min(max(0, tp.epGroup), nGroups-1)
+			ui.Row(c.Key("tv-ep-groups")).Wrap().Padding(4, 14, 6, 14).Gap(6).Children(func() {
+				for g := range nGroups {
+					from, to := g*tvEpisodeGroupSize+1, min((g+1)*tvEpisodeGroupSize, len(eps))
+					if a.rrPill(c, fmt.Sprintf("tv-epg:%d", g), fmt.Sprintf("%d-%d", from, to), g == tp.epGroup) {
+						tp.epGroup = g
 					}
 				}
 			})
-		})
-	}
-	eps := tp.episodes()
-	if len(tp.remoteFiles) > 1 {
-		ui.Row(c.Key("tv-ep-order")).Padding(4, 14, 6, 14).Justify(ui.End).Children(func() {
-			if a.rrPill(c, "tv-ep-reverse", onOff(tp.remoteReverse, "倒序", "正序"), tp.remoteReverse) {
-				slices.Reverse(eps)
-				tp.remoteReverse = !tp.remoteReverse
-				tp.epIdx = len(eps) - 1 - tp.epIdx
-				tp.wantEp = tp.epIdx
-				tp.epGroup = tp.epIdx / tvEpisodeGroupSize
-				tp.epList = ui.ListState{}
-			}
-		})
-	}
-	grouped := len(eps) > tvEpisodeGroupMin
-	nGroups := 1
-	if grouped {
-		nGroups = (len(eps) + tvEpisodeGroupSize - 1) / tvEpisodeGroupSize
-		tp.epGroup = min(max(0, tp.epGroup), nGroups-1)
-		ui.Row(c.Key("tv-ep-groups")).Wrap().Padding(4, 14, 6, 14).Gap(6).Children(func() {
-			for g := range nGroups {
-				from, to := g*tvEpisodeGroupSize+1, min((g+1)*tvEpisodeGroupSize, len(eps))
-				if a.rrPill(c, fmt.Sprintf("tv-epg:%d", g), fmt.Sprintf("%d-%d", from, to), g == tp.epGroup) {
-					tp.epGroup = g
-					tp.epList = ui.ListState{}
-				}
-			}
-		})
-	}
-	start, end := 0, len(eps)
-	if grouped {
-		start = tp.epGroup * tvEpisodeGroupSize
-		end = min(start+tvEpisodeGroupSize, len(eps))
-	}
-	slice := eps[start:end]
-	labels := tvEpisodeLabels(eps)
-	sliceLabels := labels[start:end]
-	cols := tvEpisodeCols(sliceLabels)
-	rows := (len(slice) + cols - 1) / cols
-	tp.epList.KeepOffset = true
-	ui.List(c.Key(fmt.Sprintf("tv-ep-grid:%d:%d:%d", tp.routeIdx, tp.epGroup, cols)), &tp.epList, rows, func(row int) {
-		ui.Row(c).Padding(4, 14).Gap(8).AlignItems(ui.Center).Children(func() {
-			for j := range cols {
-				idx := start + row*cols + j
-				if idx >= end {
-					ui.Box(c).Grow(1).Basis(0)
-					continue
-				}
-				active := idx == tp.epIdx
-				label := labels[idx]
-				btn := ui.ButtonBase(c.Key(fmt.Sprintf("tv-ep:%d", idx))).Height(34).PaddingX(6).Radius(8).Grow(1).Basis(0).MinWidth(0).
-					Center().FocusRing(false).Label(tl(label))
-				switch {
-				case active:
-					btn.Background(pal.accent.Alpha(0.16)).Border(1, pal.accent.Alpha(0.5))
-				case btn.Hovered():
-					btn.Background(pal.pillHoverBg).Border(1, pal.cardBorder)
-				default:
-					btn.Background(pal.pillBg).Border(1, pal.cardBorder)
-				}
-				btn.Children(func() {
-					ui.Text(c, tl(label)).FontSize(12.5).FontWeight(onOff(active, 700, 500)).
-						TextColor(onOff(active, pal.accent, pal.text)).SingleLine()
+		}
+		start, end := 0, len(eps)
+		if grouped {
+			start = tp.epGroup * tvEpisodeGroupSize
+			end = min(start+tvEpisodeGroupSize, len(eps))
+		}
+		labels := tvEpisodeLabels(eps)
+		cols := tvEpisodeCols(labels[start:end])
+		rows := (end - start + cols - 1) / cols
+		ui.Column(c.Key("tv-ep-grid")).PaddingTop(4).Children(func() {
+			for row := range rows {
+				ui.Row(c.Key(fmt.Sprintf("tv-ep-row:%d", row))).Padding(4, 14).Gap(8).AlignItems(ui.Center).Children(func() {
+					for j := range cols {
+						idx := start + row*cols + j
+						if idx >= end {
+							ui.Box(c).Grow(1).Basis(0)
+							continue
+						}
+						active := idx == tp.epIdx
+						label := labels[idx]
+						btn := ui.ButtonBase(c.Key(fmt.Sprintf("tv-ep:%d", idx))).Height(34).PaddingX(6).Radius(8).Grow(1).Basis(0).MinWidth(0).
+							Center().FocusRing(false).Label(tl(label))
+						switch {
+						case active:
+							btn.Background(pal.accent.Alpha(0.16)).Border(1, pal.accent.Alpha(0.5))
+						case btn.Hovered():
+							btn.Background(pal.pillHoverBg).Border(1, pal.cardBorder)
+						default:
+							btn.Background(pal.pillBg).Border(1, pal.cardBorder)
+						}
+						btn.Children(func() {
+							ui.Text(c, tl(label)).FontSize(12.5).FontWeight(onOff(active, 700, 500)).
+								TextColor(onOff(active, pal.accent, pal.text)).SingleLine()
+						})
+						if btn.Clicked() && !active {
+							a.tvPlayEpisode(tp.routeIdx, idx, 0)
+						}
+					}
 				})
-				if btn.Clicked() && !active {
-					a.tvPlayEpisode(tp.routeIdx, idx, 0)
-				}
 			}
 		})
-	}).Grow(1).Padding(4, 0, 12, 0)
+	})
 }
 
 var (

@@ -15,7 +15,6 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/ui"
 
 	"douyin/internal/hub"
@@ -69,6 +68,17 @@ type xmAudioPlayer interface {
 	SetLoudnessNorm(bool)
 	Err() error
 	Close()
+}
+
+// openXMAudioStream opens rawURL as a Ximalaya track's player. A failed
+// open is a nil player: a nil *media.Music in the interface would pass the
+// callers' nil checks and panic in Close (#940).
+func openXMAudioStream(ctx context.Context, rawURL string, opts media.StreamOptions) (xmAudioPlayer, error) {
+	m, err := media.OpenAudio(ctx, rawURL, opts)
+	if err != nil {
+		return nil, err
+	}
+	return m, nil
 }
 
 type xmRootKind uint8
@@ -283,8 +293,7 @@ type xmPlayerState struct {
 	queueAscending bool
 	advanceGen     int
 
-	nowPlayingOwned bool
-	nowPlayingOff   func()
+	bgStop chan struct{}
 }
 
 func (pl *xmPlayerState) position() time.Duration {
@@ -514,7 +523,7 @@ func xmAlbumCols(listW, inset float32) int {
 
 func (a *app) xmListW(c *ui.Context) float32 {
 	w, _ := a.roomSize(c)
-	return max(320, w-contentLeft)
+	return max(320, w-a.pageLeft())
 }
 
 func xmDurationClock(sec int) string {
@@ -563,7 +572,7 @@ func (a *app) xmEnsureActiveLoaded() {
 	case xmRootCategory:
 		a.xmEnsureCategoryLoaded()
 	case xmRootRank:
-		a.xmEnsureRankLoaded()
+		a.xmEnsureRankLoaded(false)
 	case xmRootSub:
 		a.xmEnsureSubLoaded(false)
 	}
@@ -612,7 +621,7 @@ func (a *app) xmSelectRoot(root xmRootKind) {
 			x.catAlbums.reset()
 			a.xmLoadCategoryAlbums(true)
 		case xmRootRank:
-			a.xmLoadRankAlbums(true)
+			a.xmEnsureRankLoaded(true)
 		case xmRootSub:
 			a.xmEnsureSubLoaded(true)
 		}
@@ -849,12 +858,15 @@ func (a *app) xmLoadCategoryAlbums(reset bool) {
 	}()
 }
 
-func (a *app) xmEnsureRankLoaded() {
+func (a *app) xmEnsureRankLoaded(force bool) {
 	x := a.xm
 	if x == nil || x.svc == nil {
 		return
 	}
-	if !x.boardsLoaded && !x.boardsLoading {
+	if len(x.boards) == 0 {
+		if x.boardsLoading || (!force && (x.boardsLoaded || x.boardsErr != "")) {
+			return
+		}
 		x.boardsLoading = true
 		x.boardsErr = ""
 		svc := x.svc
@@ -873,6 +885,7 @@ func (a *app) xmEnsureRankLoaded() {
 				}
 				x.boardsLoaded = true
 				x.boards = boards
+				x.rankLoaded = len(boards) == 0
 				if x.boardIdx >= len(boards) {
 					x.boardIdx = 0
 				}
@@ -881,8 +894,8 @@ func (a *app) xmEnsureRankLoaded() {
 		}()
 		return
 	}
-	if !x.rankLoaded && !x.rankLoading && x.rankErr == "" && len(x.boards) > 0 {
-		a.xmLoadRankAlbums(false)
+	if force || (!x.rankLoaded && x.rankErr == "") {
+		a.xmLoadRankAlbums(force)
 	}
 }
 
@@ -1444,10 +1457,127 @@ func (a *app) xmActivelyPlaying() bool {
 	return pl.active && !pl.paused && pl.audio != nil && pl.audio.Playing()
 }
 
+// xmBgActive reports whether Ximalaya playback should stay ticked while the
+// user is in another mode (playing, pending end-of-track advance, or loading).
+func (a *app) xmBgActive() bool {
+	if a.xm == nil {
+		return false
+	}
+	pl := &a.xm.player
+	if !pl.active || pl.paused {
+		return false
+	}
+	if pl.loading || pl.advancing {
+		return true
+	}
+	return pl.audio != nil && !pl.ended && (pl.audio.Playing() || pl.audio.Ended())
+}
+
+// otherModeAudioPlaying reports whether another mode (or split side pane) is
+// actively outputting audio so background Ximalaya pauses instead of clashing.
+func (a *app) otherModeAudioPlaying() bool {
+	if sp, ok := a.sidePlayback(); ok && !sp.paused && sp.vp != nil && sp.vp.Playing() {
+		return true
+	}
+	switch {
+	case a.isShortVideo():
+		if !a.paused && len(a.pages) > 0 && a.cur().plays() {
+			return true
+		}
+	case a.hgPlaying():
+		if hp := a.hg.player; hp != nil && !hp.paused && !hp.finished {
+			return true
+		}
+	case a.biliPlaying():
+		if bp := a.bili.player; bp != nil && !bp.paused && !bp.finished {
+			return true
+		}
+	case a.biliLivePlaying():
+		if lp := a.bili.live; lp != nil && !lp.paused {
+			return true
+		}
+	case a.ytPlaying():
+		if yp := a.yt.player; yp != nil && !yp.paused && !yp.finished {
+			return true
+		}
+	case a.rrPlaying():
+		if rp := a.rr.player; rp != nil && !rp.paused && !rp.finished {
+			return true
+		}
+	case a.tvPlaying() || a.tvLivePlaying():
+		if tp := a.tv.player; tp != nil && !tp.paused && !tp.finished {
+			return true
+		}
+	case a.mode == modeLive && a.liveAnyCellPlaying():
+		return true
+	case a.mode == modeFanqie && a.fq != nil && a.fq.tts.state.Playing && !a.fq.tts.state.Paused:
+		return true
+	case a.pluginPlaying():
+		if p := a.activePlugin(); p != nil && p.player != nil && !p.player.paused && !p.player.finished {
+			return true
+		}
+	}
+	return false
+}
+
+// xmSyncBgLoop runs a lightweight background tick while Ximalaya plays outside
+// modeXimalaya so progress checkpoints, listen-time metering, auto-next, and
+// conflict detection against other modes' video players keep working (#463).
+func (a *app) xmSyncBgLoop() {
+	x := a.xm
+	if x == nil {
+		return
+	}
+	want := a.mode != modeXimalaya && a.xmBgActive()
+	pl := &x.player
+	switch {
+	case want && pl.bgStop == nil:
+		stop := make(chan struct{})
+		pl.bgStop = stop
+		go func() {
+			t := time.NewTicker(minimizedTick)
+			defer t.Stop()
+			for {
+				select {
+				case <-stop:
+					return
+				case <-t.C:
+					a.post(a.xmBgTick)
+				}
+			}
+		}()
+	case !want && pl.bgStop != nil:
+		close(pl.bgStop)
+		pl.bgStop = nil
+	}
+}
+
+func (a *app) xmStopBgLoop() {
+	if a.xm == nil || a.xm.player.bgStop == nil {
+		return
+	}
+	close(a.xm.player.bgStop)
+	a.xm.player.bgStop = nil
+}
+
+func (a *app) xmBgTick() {
+	if a.mode == modeXimalaya || !a.xmBgActive() {
+		a.xmSyncBgLoop()
+		return
+	}
+	if a.otherModeAudioPlaying() {
+		a.xmSetPaused(true)
+		return
+	}
+	a.xmTick()
+	a.xmSyncBgLoop()
+}
+
 func (a *app) xmSuspendAudio() {
 	if a.xm == nil {
 		return
 	}
+	a.xmStopBgLoop()
 	pl := &a.xm.player
 	if pl.cancel != nil {
 		pl.cancel()
@@ -1471,7 +1601,9 @@ func (a *app) xmStopAudio() {
 	a.xmSuspendAudio()
 	a.xm.player.active = false
 	a.xm.player.paused = true
-	a.xmClearNowPlaying(a.xm)
+	a.syncNowPlaying()
+	a.syncAwake()
+	a.syncFollowAway()
 }
 
 func (a *app) xmPlayFromDetail(d *xmDetailState, idx int, resume time.Duration) {
@@ -1646,7 +1778,7 @@ func (a *app) xmHydrateQueueForTrack(al xm.Album, trackID string, orderNo int) {
 					pl.queueAscending = true
 					if pl.track.Title == "" {
 						pl.track = item
-						a.xmSyncNowPlaying(x)
+						a.syncNowPlaying()
 					}
 					break
 				}
@@ -1738,9 +1870,7 @@ func (a *app) xmOpenTrackStream(al xm.Album, tr xm.Track, resume time.Duration, 
 	svc := x.svc
 	openFn := a.openXMAudio
 	if openFn == nil {
-		openFn = func(ctx context.Context, rawURL string, opts media.StreamOptions) (xmAudioPlayer, error) {
-			return media.OpenAudio(ctx, rawURL, opts)
-		}
+		openFn = openXMAudioStream
 	}
 	normOn := a.loudnessNorm
 
@@ -1790,7 +1920,8 @@ func (a *app) xmOpenTrackStream(al xm.Album, tr xm.Track, resume time.Duration, 
 				}
 				pl.loading = false
 				pl.errMsg = xmFriendlyPlayErr(err)
-				a.xmSyncNowPlaying(x)
+				a.syncNowPlaying()
+				a.xmSyncBgLoop()
 			})
 			return
 		}
@@ -1812,7 +1943,7 @@ func (a *app) xmOpenTrackStream(al xm.Album, tr xm.Track, resume time.Duration, 
 			return
 		}
 		a.post(func() {
-			if a.xm != x || pl.loadGen != gen || a.mode != modeXimalaya {
+			if a.xm != x || pl.loadGen != gen || !pl.active {
 				if aud != nil {
 					aud.Close()
 				}
@@ -1842,7 +1973,8 @@ func (a *app) xmOpenTrackStream(al xm.Album, tr xm.Track, resume time.Duration, 
 			}
 			if aerr != nil {
 				pl.errMsg = aerr.Error()
-				a.xmSyncNowPlaying(x)
+				a.syncNowPlaying()
+				a.xmSyncBgLoop()
 				return
 			}
 			pl.audio = aud
@@ -1864,7 +1996,7 @@ func (a *app) xmOpenTrackStream(al xm.Album, tr xm.Track, resume time.Duration, 
 					pl.lastPos = 0
 				}
 			}
-			if startPaused || pl.paused || shouldPauseOnOpen() {
+			if startPaused || pl.paused || shouldPauseOnOpen() || (a.mode != modeXimalaya && (modeAutoPlaysOnEnter(a.mode) || a.otherModeAudioPlaying())) {
 				pl.paused = true
 				aud.Pause()
 			} else {
@@ -1873,8 +2005,10 @@ func (a *app) xmOpenTrackStream(al xm.Album, tr xm.Track, resume time.Duration, 
 			}
 			pl.lastReportAt = time.Now()
 			a.xmCheckpoint(false)
-			a.xmSyncNowPlaying(x)
+			a.syncNowPlaying()
+			a.xmSyncBgLoop()
 			a.syncAwake()
+			a.syncFollowAway()
 		})
 	}()
 }
@@ -1918,6 +2052,9 @@ func (a *app) xmSetPaused(paused bool) {
 			}
 			a.xmOpenTrackStream(pl.album, pl.track, resume, false)
 		}
+		a.syncNowPlaying()
+		a.xmSyncBgLoop()
+		a.syncFollowAway()
 		return
 	}
 	if paused {
@@ -1937,8 +2074,10 @@ func (a *app) xmSetPaused(paused bool) {
 		pl.audio.SetSpeed(a.rateOf(modeXimalaya))
 		pl.audio.Play()
 	}
-	a.xmSyncNowPlaying(x)
+	a.syncNowPlaying()
+	a.xmSyncBgLoop()
 	a.syncAwake()
+	a.syncFollowAway()
 }
 
 func (a *app) xmSeek(target time.Duration) {
@@ -1957,7 +2096,7 @@ func (a *app) xmSeek(target time.Duration) {
 	if pl.audio != nil {
 		pl.audio.Seek(target)
 	}
-	a.xmSyncNowPlaying(x)
+	a.syncNowPlaying()
 }
 
 func (a *app) xmSeekRelative(delta time.Duration) {
@@ -1984,9 +2123,7 @@ func (a *app) xmApplySpeed(rate float64) {
 	if a.xm.player.audio != nil {
 		a.xm.player.audio.SetSpeed(rate)
 	}
-	if a.xm.player.nowPlayingOwned {
-		a.xmSyncNowPlaying(a.xm)
-	}
+	a.syncNowPlaying()
 }
 
 func (a *app) xmSetSpeed(rate float64) {
@@ -2066,6 +2203,7 @@ func (a *app) xmStepTrack(delta int) {
 				if err != nil {
 					a.toast = "加载下一分页失败：" + err.Error()
 				}
+				a.xmSyncBgLoop()
 				return
 			}
 			pl.queue = tp.Items
@@ -2101,7 +2239,7 @@ func (a *app) xmTick() {
 	aud := pl.audio
 	if err := aud.Err(); err != nil && pl.errMsg == "" {
 		pl.errMsg = err.Error()
-		a.xmSyncNowPlaying(x)
+		a.syncNowPlaying()
 	}
 	_ = pl.position()
 	_ = pl.duration()
@@ -2135,8 +2273,9 @@ func (a *app) xmTick() {
 			pl.lastPos = dur
 		}
 		a.xmCheckpoint(true)
-		a.xmSyncNowPlaying(x)
+		a.syncNowPlaying()
 		a.xmStepTrack(1)
+		a.xmSyncBgLoop()
 		return
 	}
 
@@ -2232,65 +2371,35 @@ func (a *app) xmCheckpoint(forceCloud bool) {
 	}
 }
 
-func (a *app) xmSyncNowPlaying(x *xmApp) {
+// xmMediaSession is Ximalaya as the system's media controls show it: in
+// modeXimalaya, and from other modes it plays on in, unless their own video
+// or sound plays or they auto-play their own (modeAutoPlaysOnEnter).
+func (a *app) xmMediaSession() (mediaSession, bool) {
+	x := a.xm
 	if x == nil {
-		return
+		return mediaSession{}, false
 	}
 	pl := &x.player
-	if !pl.active || a.mode != modeXimalaya || pl.track.ID == "" {
-		a.xmClearNowPlaying(x)
-		return
+	if !pl.active || pl.track.ID == "" ||
+		(a.mode != modeXimalaya && (modeAutoPlaysOnEnter(a.mode) || a.otherModeAudioPlaying() || (pl.audio == nil && !pl.loading && !pl.advancing))) {
+		return mediaSession{}, false
 	}
-	if !pl.nowPlayingOwned {
-		pl.nowPlayingOff = mygo.NowPlaying.OnCommand(func(cmd mygo.MediaCommand, pos time.Duration) {
-			a.post(func() {
-				if a.xm != x || !x.player.active || a.mode != modeXimalaya {
-					return
-				}
-				switch cmd {
-				case mygo.MediaPlay:
-					a.xmSetPaused(false)
-				case mygo.MediaPause:
-					a.xmSetPaused(true)
-				case mygo.MediaStop:
-					a.xmStopAudio()
-				case mygo.MediaNext:
-					a.xmStepTrack(1)
-				case mygo.MediaPrevious:
-					a.xmStepTrack(-1)
-				case mygo.MediaSeek:
-					a.xmSeek(pos)
-				}
-			})
-		})
-		pl.nowPlayingOwned = true
-	}
-	state := mygo.PlaybackPlaying
-	if pl.paused || pl.loading || pl.ended || pl.audio == nil {
-		state = mygo.PlaybackPaused
-	}
-	mygo.NowPlaying.Set(mygo.NowPlayingInfo{
-		Title:    rawStr(xmFirstNonEmpty(pl.track.Title, pl.album.Title, tl("喜马拉雅"))),
-		Artist:   xmFirstNonEmpty(pl.track.Author, pl.album.Author, tl("喜马拉雅")),
-		Album:    xmFirstNonEmpty(pl.album.Title, pl.track.AlbumTitle),
-		Duration: pl.duration(),
-		Position: pl.position(),
-		Rate:     a.rateOf(modeXimalaya),
-		State:    state,
-		Commands: mygo.MediaPlay | mygo.MediaPause | mygo.MediaStop | mygo.MediaNext | mygo.MediaPrevious | mygo.MediaSeek,
-	})
-}
-
-func (a *app) xmClearNowPlaying(x *xmApp) {
-	if x == nil || !x.player.nowPlayingOwned {
-		return
-	}
-	if x.player.nowPlayingOff != nil {
-		x.player.nowPlayingOff()
-		x.player.nowPlayingOff = nil
-	}
-	x.player.nowPlayingOwned = false
-	mygo.NowPlaying.Clear()
+	playing := !(pl.paused || pl.loading || pl.ended || pl.audio == nil)
+	return mediaSession{
+		title:   xmFirstNonEmpty(pl.track.Title, pl.album.Title, tl("喜马拉雅")),
+		artist:  xmFirstNonEmpty(pl.track.Author, pl.album.Author, tl("喜马拉雅")),
+		album:   xmFirstNonEmpty(pl.album.Title, pl.track.AlbumTitle),
+		at:      pl.position(),
+		dur:     pl.duration(),
+		rate:    a.rateOf(modeXimalaya),
+		playing: playing,
+		toggle:  func() { a.xmSetPaused(playing) },
+		stop:    a.xmStopAudio,
+		step:    a.xmStepTrack,
+		canPrev: pl.canStep(-1),
+		canNext: pl.canStep(1),
+		seek:    a.xmSeek,
+	}, true
 }
 
 func (a *app) xmToggleManuscript() {
@@ -2438,7 +2547,7 @@ func (a *app) xmView(c *ui.Context) {
 
 		ui.Column(c.Key("xm-shell")).Fill().Children(func() {
 			a.xmTopBar(c, x)
-			ui.Column(c.Key("xm-main-body")).Grow(1).MinHeight(0).PaddingStart(contentLeft).Children(func() {
+			ui.Column(c.Key("xm-main-body")).Grow(1).MinHeight(0).PaddingStart(a.pageLeft()).Children(func() {
 				if top := x.top(); top != nil {
 					switch top.kind {
 					case xmPageSearch:
@@ -2567,7 +2676,8 @@ func (a *app) xmSearchList(c *ui.Context) {
 		return
 	}
 	q := strings.TrimSpace(a.query)
-	hasRecent := a.hub != nil && len(a.hub.Searches(1)) > 0
+	history := a.searchHistory(hub.Ximalaya)
+	hasRecent := len(history.Searches(1)) > 0
 	hasHot := len(x.hotWords) > 0
 	if q == "" && !hasRecent && !hasHot {
 		return
@@ -2608,7 +2718,7 @@ func (a *app) xmSearchList(c *ui.Context) {
 			})
 		}
 		if q == "" && hasRecent {
-			a.hubRecentRows(c, func(w string) {
+			a.hubRecentRows(c, history, func(w string) {
 				a.query = w
 				a.xmSearch(w)
 			})
@@ -2819,12 +2929,12 @@ func (a *app) xmRankView(c *ui.Context, x *xmApp) {
 		ui.Text(c, tl("热门榜单")).FontSize(20).FontWeight(700).TextColor(pal.strong).SingleLine()
 		ui.Spacer(c)
 		if refreshIconButton(c.Key("xm-rank-refresh"), 14, pal.muted, "刷新榜单").Clicked() {
-			a.xmLoadRankAlbums(true)
+			a.xmEnsureRankLoaded(true)
 		}
 	})
 
 	if len(x.boards) > 0 {
-		ui.Row(c.Key("xm-rank-pills")).Padding(2, inset+barGutter, 10, inset).Gap(6).Wrap().Children(func() {
+		ui.ScrollHorizontal(c.Key("xm-rank-pills")).Height(42+barGutter).Padding(6, inset+barGutter, barGutter, inset).Gap(6).AlignItems(ui.Center).Children(func() {
 			for i, bd := range x.boards {
 				idx := i
 				title := xmFirstNonEmpty(bd.Title, bd.ID)
@@ -2856,11 +2966,7 @@ func (a *app) xmRankView(c *ui.Context, x *xmApp) {
 		if row == nRows {
 			errMsg := xmFirstNonEmpty(x.rankErr, x.boardsErr)
 			a.fqListFooter(c, "xm-rank", x.rankLoading || x.boardsLoading, x.rankLoaded, len(x.rankAlbums), false, errMsg, "暂无榜单数据", nil, func() {
-				if !x.boardsLoaded {
-					a.xmEnsureRankLoaded()
-				} else {
-					a.xmLoadRankAlbums(true)
-				}
+				a.xmEnsureRankLoaded(true)
 			})
 			return
 		}
@@ -3489,7 +3595,7 @@ func (a *app) xmPlayerBar(c *ui.Context, x *xmApp) {
 
 	ui.Column(c.Key("xm-player-bar-wrap")).ZIndex(40).Background(pal.raised).Children(func() {
 		ui.Box(c).Height(1).Background(pal.cardBorder)
-		ui.Row(c.Key("xm-player-bar")).Height(xmPlayerBarH).Padding(0, 18, 0, contentLeft+16).Gap(onOff[float32](compact, 10, 16)).
+		ui.Row(c.Key("xm-player-bar")).Height(xmPlayerBarH).Padding(0, 18, 0, a.pageLeft()+16).Gap(onOff[float32](compact, 10, 16)).
 			AlignItems(ui.Center).Children(func() {
 			infoBtn := ui.ButtonBase(c.Key("xm-bar-album")).Row().Gap(11).Padding(6, 8).Radius(10).
 				Width(onOff[float32](compact, 200, 268)).Shrink(1).MinWidth(140).
@@ -3619,7 +3725,7 @@ func (a *app) xmPlayerBar(c *ui.Context, x *xmApp) {
 					}
 				}
 				vol := a.loudness()
-				if ui.Slider(c.Key("xm-vol"), &vol, 0, 1).Step(0.02).Width(76).Label(tl("音量")).Changed() {
+				if ui.Slider(c.Key("xm-vol"), &vol, 0, a.maxVolume()).Step(0.02).Width(76).Label(tl("音量")).Changed() {
 					a.setVolume(vol, vol <= 0.001)
 				}
 			}
@@ -3633,7 +3739,7 @@ func (a *app) xmSideDrawer(c *ui.Context, x *xmApp) {
 	if x.player.active {
 		bottomOffset = xmPlayerBarH
 	}
-	drawerW := min(float32(420), max(300, winW-contentLeft-24))
+	drawerW := min(float32(420), max(300, winW-a.pageLeft()-24))
 
 	ui.Box(c.Key("xm-drawer-backdrop")).Absolute().Top(topBarHeight).Left(0).Right(0).Bottom(bottomOffset).ZIndex(48).
 		Background(ui.RGBA(0, 0, 0, 0.22)).
@@ -3700,12 +3806,11 @@ func (a *app) xmCommentsPanel(c *ui.Context, x *xmApp) {
 		}
 		return fmt.Sprintf("cm:%d:%s", row, cm.items[row].ID)
 	}
+	more := func() { a.xmLoadComments(cm.trackID, false) }
+	loadOnListEnd(&cm.list, len(cm.items) > 0 && cm.hasMore && !cm.loading && cm.err == "", more)
 	ui.List(c.Key("xm-cm-list:"+cm.trackID), &cm.list, total, func(row int) {
 		if row == len(cm.items) {
-			a.fqListFooter(c, "xm-cm", cm.loading, cm.loaded, len(cm.items), cm.hasMore, cm.err, "暂无评论",
-				func() { a.xmLoadComments(cm.trackID, false) },
-				func() { a.xmLoadComments(cm.trackID, false) },
-			)
+			a.fqListFooter(c, "xm-cm", cm.loading, cm.loaded, len(cm.items), cm.hasMore, cm.err, "暂无评论", more, more)
 			return
 		}
 		item := cm.items[row]

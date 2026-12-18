@@ -3,19 +3,23 @@ package hub
 import (
 	"encoding/json"
 	"errors"
+	"log"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
 	"time"
 )
 
-// maxWatched and maxSearches bound what the log keeps, newest first.
 const (
 	maxWatched  = 2000
-	maxSearches = 60
+	maxSearches = 60 // per source on disk and per dropdown when shared
 )
+
+// hubSaveDelay is the debounce window for coalescing hub log saves.
+var hubSaveDelay = 1500 * time.Millisecond
 
 // Query is one search typed into the app, and the mode it was typed in.
 type Query struct {
@@ -29,6 +33,7 @@ type Query struct {
 // the disk; Flush on the way out.
 type Log struct {
 	path     string
+	baseDir  string
 	mu       sync.Mutex
 	saveMu   sync.Mutex
 	watched  map[string]Item
@@ -46,6 +51,7 @@ type Log struct {
 	forgottenAt map[string]forgottenPos
 	dirty       bool
 	timer       *time.Timer
+	timerGen    uint64
 	now         func() time.Time
 	writeFn     func(path string, data []byte) error
 }
@@ -78,6 +84,7 @@ func OpenLog(path string) (*Log, error) {
 	if path == "" {
 		return l, nil
 	}
+	l.baseDir = existingAncestorDir(filepath.Dir(path))
 	data, err := os.ReadFile(path)
 	if errors.Is(err, os.ErrNotExist) {
 		return l, nil
@@ -87,7 +94,13 @@ func OpenLog(path string) (*Log, error) {
 	}
 	var f logFile
 	if err := json.Unmarshal(data, &f); err != nil {
-		return nil, err
+		// Keep the original path so the next record starts a clean history.
+		if moveErr := os.Rename(path, path+".corrupt"); moveErr != nil {
+			log.Printf("douyin: hub history: %v; could not save damaged file: %v", err, moveErr)
+		} else {
+			log.Printf("douyin: hub history: %v; saved damaged file as %s.corrupt", err, path)
+		}
+		return l, nil
 	}
 	for _, it := range f.Watched {
 		if it.ID == "" {
@@ -192,7 +205,7 @@ func (l *Log) RecordSearch(q string, source Source) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	for i, old := range l.searches {
-		if strings.EqualFold(old.Text, q) {
+		if old.Source == source && strings.EqualFold(old.Text, q) {
 			l.searches = append(l.searches[:i], l.searches[i+1:]...)
 			break
 		}
@@ -202,8 +215,15 @@ func (l *Log) RecordSearch(q string, source Source) {
 	l.searches = append(l.searches, Query{})
 	copy(l.searches[i+1:], l.searches[i:])
 	l.searches[i] = query
-	if len(l.searches) > maxSearches {
-		l.searches = l.searches[:maxSearches]
+	count := 0
+	for i, entry := range l.searches {
+		if entry.Source == source {
+			count++
+			if count > maxSearches {
+				l.searches = append(l.searches[:i], l.searches[i+1:]...)
+				break
+			}
+		}
 	}
 	l.scheduleLocked()
 }
@@ -286,9 +306,25 @@ func (l *Log) Visible(items []Item) []Item {
 	return out
 }
 
-// ForgetSearch drops q from the recent searches; ForgetSearch("") drops them
-// all.
+// SearchHistory is a view over the log. Isolation applies equally to reads,
+// deletion and clearing, even for a term typed in more than one mode.
+type SearchHistory struct {
+	Log      *Log
+	Source   Source
+	Isolated map[Source]bool
+}
+
+func (h SearchHistory) includes(src Source) bool {
+	return src == h.Source || !h.Isolated[h.Source] && !h.Isolated[src]
+}
+
 func (l *Log) ForgetSearch(q string) {
+	SearchHistory{Log: l}.ForgetSearch(q)
+}
+
+// ForgetSearch drops q, or the whole visible group when q is empty.
+func (h SearchHistory) ForgetSearch(q string) {
+	l := h.Log
 	if l == nil {
 		return
 	}
@@ -297,7 +333,7 @@ func (l *Log) ForgetSearch(q string) {
 	defer l.mu.Unlock()
 	kept := l.searches[:0]
 	for _, s := range l.searches {
-		if q != "" && !strings.EqualFold(s.Text, q) {
+		if !h.includes(s.Source) || q != "" && !strings.EqualFold(s.Text, q) {
 			kept = append(kept, s)
 		}
 	}
@@ -307,15 +343,31 @@ func (l *Log) ForgetSearch(q string) {
 
 // Searches is the recent searches, newest first.
 func (l *Log) Searches(limit int) []Query {
+	return SearchHistory{Log: l}.Searches(limit)
+}
+
+// Searches folds shared duplicates only after filtering, newest spelling first.
+func (h SearchHistory) Searches(limit int) []Query {
+	l := h.Log
 	if l == nil {
 		return nil
 	}
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	if limit > 0 && limit < len(l.searches) {
-		return append([]Query(nil), l.searches[:limit]...)
+	if limit <= 0 || limit > maxSearches {
+		limit = maxSearches
 	}
-	return append([]Query(nil), l.searches...)
+	var out []Query
+	for _, q := range l.searches {
+		if !h.includes(q.Source) || slices.ContainsFunc(out, func(prev Query) bool { return strings.EqualFold(prev.Text, q.Text) }) {
+			continue
+		}
+		out = append(out, q)
+		if len(out) == limit {
+			break
+		}
+	}
+	return out
 }
 
 // Flush writes anything still owed to disk.
@@ -328,6 +380,7 @@ func (l *Log) Flush() error {
 		l.timer.Stop()
 		l.timer = nil
 	}
+	l.timerGen++
 	l.mu.Unlock()
 	return l.write()
 }
@@ -337,15 +390,25 @@ func (l *Log) scheduleLocked() {
 	if l.path == "" || l.timer != nil {
 		return
 	}
-	l.timer = time.AfterFunc(1500*time.Millisecond, func() {
+	l.timerGen++
+	gen := l.timerGen
+	l.timer = time.AfterFunc(hubSaveDelay, func() {
 		l.mu.Lock()
+		if l.timer == nil || l.timerGen != gen {
+			l.mu.Unlock()
+			return
+		}
 		l.timer = nil
+		l.timerGen++
 		l.mu.Unlock()
-		_ = l.write()
+		_ = l.writeScheduled()
 	})
 }
 
-func (l *Log) write() error {
+func (l *Log) write() error          { return l.writeWithMode(false) }
+func (l *Log) writeScheduled() error { return l.writeWithMode(true) }
+
+func (l *Log) writeWithMode(scheduled bool) error {
 	l.saveMu.Lock()
 	defer l.saveMu.Unlock()
 
@@ -369,8 +432,14 @@ func (l *Log) write() error {
 		hidden[k] = t
 	}
 	l.dirty = false
-	path, writeFn := l.path, l.writeFn
+	path, baseDir, writeFn := l.path, l.baseDir, l.writeFn
 	l.mu.Unlock()
+
+	if scheduled && baseDir != "" {
+		if _, err := os.Stat(baseDir); errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+	}
 
 	data, err := json.Marshal(logFile{Version: 1, Watched: items, Searches: searches, Cleared: cleared, Hidden: hidden})
 	if err != nil {
@@ -397,6 +466,20 @@ func (l *Log) pruneLocked() {
 	for _, drop := range items[maxWatched:] {
 		delete(l.watched, drop.Key())
 	}
+}
+
+func existingAncestorDir(dir string) string {
+	for cur := filepath.Clean(dir); cur != ""; {
+		if info, err := os.Stat(cur); err == nil && info.IsDir() {
+			return cur
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			break
+		}
+		cur = parent
+	}
+	return ""
 }
 
 func writeAtomic(path string, data []byte) error {

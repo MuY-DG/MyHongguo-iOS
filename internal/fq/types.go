@@ -46,6 +46,15 @@ const (
 	LockReasonWebSVIP = "web_svip_required"
 	LockReasonPaid    = "paid"
 
+	// Video content types matching ByteDance's VideoContentType.
+	VideoContentShortSeries     = 1
+	VideoContentShortPlay       = 7
+	VideoContentPUGC            = 1001
+	VideoContentUnrealShortPlay = 1002
+	VideoContentAlbum           = 1003
+	VideoContentMotionComic     = 1004
+	VideoContentUnrealComic     = 1007
+
 	defaultWebBaseURL    = "https://fanqienovel.com"
 	defaultSearchBaseURL = "https://novel.snssdk.com"
 	defaultUserAgent     = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
@@ -57,23 +66,28 @@ const (
 )
 
 var (
-	ErrInvalidID          = errors.New("fq: invalid identifier")
-	ErrInvalidURL         = errors.New("fq: invalid url")
-	ErrSSRFBlocked        = errors.New("fq: address blocked by safety policy")
-	ErrNotFound           = errors.New("fq: not found")
-	ErrInvalidCookie      = errors.New("fq: invalid cookie")
-	ErrSecretNotFound     = errors.New("fq: secret not found")
-	ErrSidecarDisabled    = errors.New("fq: sidecar disabled")
-	ErrDecompressionLimit = errors.New("fq: decompressed font exceeds limit")
-	ErrInvalidWOFF        = errors.New("fq: invalid WOFF font data")
-	ErrFontUnmapped       = errors.New("fq: PUA font hash is not mapped")
-	ErrInvalidSource      = errors.New("fq: invalid book source rule")
-	ErrPayloadTooLarge    = errors.New("fq: response body exceeds limit")
-	ErrNotShelfBackup     = errors.New("fq: not a shelf backup")
-	ErrSessionExpired     = errors.New("fq: web session expired or invalid")
-	ErrAuthRequired       = errors.New("fq: authentication required")
-	ErrUnavailable        = errors.New("fq: upstream unavailable")
-	ErrReportCooling      = errors.New("fq: cloud progress report cooling down")
+	ErrInvalidID            = errors.New("fq: invalid identifier")
+	ErrInvalidURL           = errors.New("fq: invalid url")
+	ErrSSRFBlocked          = errors.New("fq: address blocked by safety policy")
+	ErrNotFound             = errors.New("fq: not found")
+	ErrInvalidCookie        = errors.New("fq: invalid cookie")
+	ErrSecretNotFound       = errors.New("fq: secret not found")
+	ErrSidecarDisabled      = errors.New("fq: sidecar disabled")
+	ErrDecompressionLimit   = errors.New("fq: decompressed font exceeds limit")
+	ErrInvalidWOFF          = errors.New("fq: invalid WOFF font data")
+	ErrFontUnmapped         = errors.New("fq: PUA font hash is not mapped")
+	ErrInvalidSource        = errors.New("fq: invalid book source rule")
+	ErrPayloadTooLarge      = errors.New("fq: response body exceeds limit")
+	ErrNotShelfBackup       = errors.New("fq: not a shelf backup")
+	ErrSessionExpired       = errors.New("fq: web session expired or invalid")
+	ErrAuthRequired         = errors.New("fq: authentication required")
+	ErrUnavailable          = errors.New("fq: upstream unavailable")
+	ErrReportCooling        = errors.New("fq: cloud progress report cooling down")
+	ErrToneNotFound         = errors.New("fq: audio tone not available for this book")
+	ErrNoChapterAudio       = errors.New("fq: chapter has no prebuilt audio for this tone")
+	ErrNoAudioTimePoint     = errors.New("fq: no audio timepoint data")
+	ErrNoAudioProduct       = errors.New("fq: book has no official audio product")
+	ErrStreamTTSAccountGate = errors.New("fq: stream tts requires signed-in account")
 )
 
 // Config configures Service. Call DefaultConfig(dir) to start with defaults
@@ -187,6 +201,7 @@ type SearchResult struct {
 // BookDetail extends BookSummary with SSR book page metadata and chapter list.
 type BookDetail struct {
 	BookSummary
+	ScoreCount       int64         `json:"score_count,omitempty"`
 	CategoryV2       string        `json:"category_v2,omitempty"`
 	Status           string        `json:"status,omitempty"`
 	LastChapterID    string        `json:"last_chapter_id,omitempty"`
@@ -238,29 +253,41 @@ type Directory struct {
 // ChapterContent holds sanitized plain-text paragraphs for a single chapter.
 // Raw HTML never leaves internal/fq.
 type ChapterContent struct {
-	BookID           string    `json:"book_id"`
-	ItemID           string    `json:"item_id"`
-	SourceID         string    `json:"source_id,omitempty"`
-	Title            string    `json:"title"`
-	BookName         string    `json:"book_name,omitempty"`
-	Author           string    `json:"author,omitempty"`
-	Order            int       `json:"order,omitempty"`
-	RealOrder        int       `json:"real_order,omitempty"`
-	PrevItemID       string    `json:"prev_item_id,omitempty"`
-	NextItemID       string    `json:"next_item_id,omitempty"`
-	Paragraphs       []string  `json:"paragraphs"`
-	ParagraphIndices []int     `json:"paragraph_indices,omitempty"`
-	Locked           bool      `json:"locked,omitempty"`
-	NeedPay          int       `json:"need_pay,omitempty"`
-	PaidPublication  bool      `json:"paid_publication,omitempty"`
-	PaidStory        bool      `json:"paid_story,omitempty"`
-	LockReason       string    `json:"lock_reason,omitempty"`
-	FontID           string    `json:"font_id,omitempty"`
-	FontUnmapped     bool      `json:"font_unmapped,omitempty"`
-	RawFontURL       string    `json:"raw_font_url,omitempty"`
-	SourceName       string    `json:"source_name,omitempty"`
-	Cached           bool      `json:"cached,omitempty"`
-	FetchedAt        time.Time `json:"fetched_at,omitempty"`
+	BookID           string   `json:"book_id"`
+	ItemID           string   `json:"item_id"`
+	SourceID         string   `json:"source_id,omitempty"`
+	Title            string   `json:"title"`
+	BookName         string   `json:"book_name,omitempty"`
+	Author           string   `json:"author,omitempty"`
+	Order            int      `json:"order,omitempty"`
+	RealOrder        int      `json:"real_order,omitempty"`
+	PrevItemID       string   `json:"prev_item_id,omitempty"`
+	NextItemID       string   `json:"next_item_id,omitempty"`
+	Paragraphs       []string `json:"paragraphs"`
+	ParagraphIndices []int    `json:"paragraph_indices,omitempty"`
+	// Images are pictures standing in empty paragraphs, by paragraph index.
+	// InlineImages are pictures inside a paragraph's text (rare characters a
+	// book has no glyph for), one for each U+FFFC in it, in order.
+	InlineImages    map[int][]ChapterImage `json:"inline_images,omitempty"`
+	Images          map[int]ChapterImage   `json:"images,omitempty"`
+	Locked          bool                   `json:"locked,omitempty"`
+	NeedPay         int                    `json:"need_pay,omitempty"`
+	PaidPublication bool                   `json:"paid_publication,omitempty"`
+	PaidStory       bool                   `json:"paid_story,omitempty"`
+	LockReason      string                 `json:"lock_reason,omitempty"`
+	FontID          string                 `json:"font_id,omitempty"`
+	FontUnmapped    bool                   `json:"font_unmapped,omitempty"`
+	RawFontURL      string                 `json:"raw_font_url,omitempty"`
+	SourceName      string                 `json:"source_name,omitempty"`
+	Cached          bool                   `json:"cached,omitempty"`
+	FetchedAt       time.Time              `json:"fetched_at,omitempty"`
+}
+
+// ChapterImage is a picture in a chapter; Ratio is its height over its
+// width, 0 when the source does not say.
+type ChapterImage struct {
+	URL   string  `json:"url"`
+	Ratio float64 `json:"ratio,omitempty"`
 }
 
 // RankBoard is a single ranked or curated book list.
@@ -352,6 +379,7 @@ type ShelfItem struct {
 	Author         string         `json:"author,omitempty"`
 	CoverURL       string         `json:"cover_url,omitempty"`
 	Category       string         `json:"category,omitempty"`
+	Score          string         `json:"score,omitempty"`
 	ChapterTotal   int            `json:"chapter_total,omitempty"`
 	LastItemID     string         `json:"last_item_id,omitempty"`
 	LastTitle      string         `json:"last_title,omitempty"`
@@ -380,12 +408,31 @@ type Bookmark struct {
 	UpdatedAt      time.Time `json:"updated_at"`
 }
 
+// CloudVideoFavorite tracks one video or motion-comic series synced from Fanqie's cloud shelf.
+type CloudVideoFavorite struct {
+	SeriesID     string    `json:"series_id"`
+	Title        string    `json:"title,omitempty"`
+	CoverURL     string    `json:"cover_url,omitempty"`
+	Abstract     string    `json:"abstract,omitempty"`
+	EpisodeCount int       `json:"episode_count,omitempty"`
+	ContentType  int       `json:"content_type,omitempty"`
+	BookType     int       `json:"book_type,omitempty"`
+	CollectedAt  time.Time `json:"collected_at,omitempty"`
+	UpdatedAt    time.Time `json:"updated_at,omitempty"`
+}
+
+// IsComic reports whether the favorite is a motion comic or unreal comic series.
+func (v CloudVideoFavorite) IsComic() bool {
+	return v.ContentType == VideoContentMotionComic || v.ContentType == VideoContentUnrealComic
+}
+
 // ShelfExport is the versioned JSON envelope for bookshelf backup/restore.
 type ShelfExport struct {
-	Version    int         `json:"version"`
-	ExportedAt time.Time   `json:"exported_at"`
-	Items      []ShelfItem `json:"items"`
-	Bookmarks  []Bookmark  `json:"bookmarks,omitempty"`
+	Version        int                  `json:"version"`
+	ExportedAt     time.Time            `json:"exported_at"`
+	Items          []ShelfItem          `json:"items"`
+	Bookmarks      []Bookmark           `json:"bookmarks,omitempty"`
+	VideoFavorites []CloudVideoFavorite `json:"video_favorites,omitempty"`
 }
 
 // CachedSearchHit represents a single paragraph match inside cached chapters.

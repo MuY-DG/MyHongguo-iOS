@@ -42,6 +42,41 @@ type ErrorInfo struct {
 	// CodecUnlicensed: the installed HEVC extension failed Windows' license
 	// check, so the install first removes it (#84).
 	CodecUnlicensed bool
+	// UnsupportedCodec is non-empty (for example "bytevc2") when every stream
+	// Hongguo returned uses a codec the built-in system player cannot decode,
+	// so callers show an external-player / copy-URL fallback instead of HEVC
+	// extension guidance (#486).
+	UnsupportedCodec string
+}
+
+// UnsupportedCodecError reports that every stream returned for an episode uses
+// a video codec the system's built-in decoder does not support (for example
+// bytevc2 / H.266 / VVC).
+type UnsupportedCodecError struct {
+	Codec string
+	Code  uint32
+	Cause error
+}
+
+func (e *UnsupportedCodecError) Error() string {
+	if e == nil {
+		return "hg: unsupported video codec"
+	}
+	codec := strings.TrimSpace(e.Codec)
+	if codec == "" {
+		codec = "bytevc2"
+	}
+	if e.Cause != nil {
+		return fmt.Sprintf("hg: unsupported video codec %s: %v", codec, e.Cause)
+	}
+	return fmt.Sprintf("hg: unsupported video codec %s", codec)
+}
+
+func (e *UnsupportedCodecError) Unwrap() error {
+	if e == nil {
+		return nil
+	}
+	return e.Cause
 }
 
 func ClassifyError(err error) ErrorInfo {
@@ -51,8 +86,26 @@ func ClassifyError(err error) ErrorInfo {
 	mf, isMF := parseMFFailure(err)
 	var gw *PlaybackGatewayError
 	isGatewayErr := errors.As(err, &gw)
+	var uc *UnsupportedCodecError
+	isUnsupportedCodec := errors.As(err, &uc)
 
 	switch {
+	case isUnsupportedCodec:
+		codec := strings.TrimSpace(uc.Codec)
+		if codec == "" {
+			codec = "bytevc2"
+		}
+		msg := "该集仅提供 ByteVC2（H.266/VVC）编码，系统内置解码器暂不支持。可点「用外部播放器打开」（如 mpv / PotPlayer / VLC）或「复制播放地址」播放"
+		if !isByteVC2Codec(codec) {
+			msg = fmt.Sprintf("该集仅提供 %s 编码，系统内置解码器暂不支持。可点「用外部播放器打开」或「复制播放地址」播放", codec)
+		}
+		return ErrorInfo{
+			Kind:             ErrKindCodecUnsupported,
+			Message:          msg,
+			Retryable:        true,
+			UnsupportedCodec: codec,
+			Code:             uc.Code,
+		}
 	case errors.Is(err, sdk.ErrSignerUnavailable):
 		return ErrorInfo{
 			Kind:            ErrKindSignerUnavailable,
@@ -73,6 +126,13 @@ func ClassifyError(err error) ErrorInfo {
 			Message:        "匿名设备已被拒绝，请重置设备后重试",
 			Retryable:      true,
 			CanResetDevice: true,
+		}
+	case isGatewayErr && gw != nil && gw.transientFailure:
+		return ErrorInfo{
+			Kind:            ErrKindNetwork,
+			Message:         "部分播放线路返回空响应，其他线路连接失败或服务异常，请稍后重试",
+			Retryable:       true,
+			CanOpenSettings: true,
 		}
 	case isGatewayErr:
 		msg := "匿名访问受限，可尝试重置设备或配置签名服务"
@@ -230,7 +290,8 @@ type mfFailure struct {
 	hr   uint32
 }
 
-var mfFailurePattern = regexp.MustCompile(`could not play the video \(error (\d+), 0x([0-9a-fA-F]{1,8})\)`)
+// Source Reader reports the same HRESULT without a Media Engine error code.
+var mfFailurePattern = regexp.MustCompile(`(?:could not play the video \(error (\d+), |media: set RGB32 output failed \()0x([0-9a-fA-F]{1,8})\)`)
 
 func parseMFFailure(err error) (mfFailure, bool) {
 	m := mfFailurePattern.FindStringSubmatch(err.Error())

@@ -14,12 +14,49 @@ const expirySafetyMargin = 30 * time.Second
 // bytevc2 is ByteDance's own VVC-family codec, which neither AVPlayer nor
 // Media Foundation decodes; an empty or unknown codec is assumed playable.
 func IsSupportedCodec(codec string) bool {
+	return !isByteVC2Codec(codec)
+}
+
+func isByteVC2Codec(codec string) bool {
 	c := strings.NewReplacer(".", "", "-", "", "_", "", " ", "").Replace(strings.ToLower(strings.TrimSpace(codec)))
 	switch c {
 	case "bytevc2", "vvc", "vvc1", "vvi1", "h266":
-		return false
+		return true
 	}
-	return true
+	return false
+}
+
+// HasDecodableStream reports whether pb has at least one stream with an
+// address and a codec the built-in system players can decode.
+func HasDecodableStream(pb Playback) bool {
+	for _, s := range pb.Streams {
+		if strings.TrimSpace(s.URL) == "" && strings.TrimSpace(s.BackupURL) == "" {
+			continue
+		}
+		if IsSupportedCodec(s.Codec) {
+			return true
+		}
+	}
+	return false
+}
+
+// UnsupportedCodec returns the first undecodable codec name (for example
+// "bytevc2") when pb has usable stream addresses but none in a codec the
+// built-in system players decode; otherwise "".
+func UnsupportedCodec(pb Playback) string {
+	var first string
+	for _, s := range pb.Streams {
+		if strings.TrimSpace(s.URL) == "" && strings.TrimSpace(s.BackupURL) == "" {
+			continue
+		}
+		if IsSupportedCodec(s.Codec) {
+			return ""
+		}
+		if first == "" {
+			first = strings.TrimSpace(s.Codec)
+		}
+	}
+	return first
 }
 
 // PlayableStreams is the streams with an address and a decodable codec. When
@@ -40,6 +77,49 @@ func PlayableStreams(pb Playback) []Stream {
 		return decodable
 	}
 	return usable
+}
+
+// PreferredDefinition applies a saved resolution within the preferred codec.
+// A manual player choice goes straight to OrderedStreams instead.
+func PreferredDefinition(pb Playback, limit int, legacyHEVC bool) string {
+	if limit == 0 && !legacyHEVC {
+		return ""
+	}
+	streams := OrderedStreams(pb, "", true)
+	if len(streams) == 0 {
+		return ""
+	}
+	avc := isH264Codec(streams[0].Codec)
+	if limit == 0 {
+		if avc {
+			return ""
+		}
+		// Leave headroom for HEVC on pre-N TVs (#734, #735).
+		limit = 540
+	}
+	var best int
+	var definition string
+	for _, s := range streams {
+		if isH264Codec(s.Codec) != avc {
+			break
+		}
+		name := strings.TrimSpace(s.Definition)
+		if name == "" {
+			name = strings.TrimSpace(s.Quality)
+		}
+		resolution := leadingDigits(name)
+		if resolution == 0 {
+			resolution = min(s.Width, s.Height)
+		}
+		if name == "" || resolution <= 0 {
+			continue
+		}
+		// Prefer the highest at or below the limit, otherwise the smallest above it.
+		if best == 0 || (best > limit && resolution < best) || (resolution <= limit && resolution > best) {
+			best, definition = resolution, name
+		}
+	}
+	return definition
 }
 
 // OrderedStreams returns playable streams in preference order: the quality

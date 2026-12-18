@@ -141,11 +141,20 @@ func TestAdminAPIContractAndUXWiring(t *testing.T) {
 		"/admin/api/tvbox/sources/activate",
 		"/admin/api/tvbox/tmdb",
 		"/admin/api/tvbox/engine",
+		"/admin/api/tvbox/probe",
+		"/admin/api/plugins",
+		"/verify",
 		"/admin/api/accounts",
 		"/qr/start",
 		"/qr/poll?qrId=",
 		"/cookie",
 		"/admin/api/settings",
+		"/admin/api/backup/export",
+		"/admin/api/backup/import",
+		"/admin/api/webdav",
+		"/admin/api/webdav/test",
+		"/admin/api/webdav/push",
+		"/admin/api/webdav/pull",
 	}
 	for _, ep := range requiredEndpoints {
 		if !strings.Contains(doc, ep) {
@@ -159,7 +168,7 @@ func TestAdminAPIContractAndUXWiring(t *testing.T) {
 		"encodeURIComponent",
 		"退出管理",
 		"伴侣配对",
-		"订阅源与引擎",
+		"片源与扩展",
 		"平台账号",
 		"网络与 TTS",
 		"在 Android TV 端「设置 → 客厅伴侣 → 手动输入地址」填写上方 IP:端口 与 6 位配对码即可跨网段连接",
@@ -169,6 +178,12 @@ func TestAdminAPIContractAndUXWiring(t *testing.T) {
 		"TVBox 源引擎",
 		"解除配对",
 		"设为当前",
+		"测速",
+		"一键检测",
+		"动态插件管理",
+		"安装 / 更新插件",
+		"测试可用性",
+		"卸载",
 		"下载安装引擎",
 		"启动引擎",
 		"停止引擎",
@@ -176,6 +191,12 @@ func TestAdminAPIContractAndUXWiring(t *testing.T) {
 		"刷新二维码",
 		"导入 Cookie",
 		"退出账号",
+		"配置备份与 WebDAV 同步",
+		"导出备份 JSON",
+		"导入还原备份",
+		"上传到云端",
+		"从云端同步还原",
+		"edge-tts",
 		"__clear__",
 	}
 	for _, tok := range requiredTokens {
@@ -373,5 +394,16 @@ func assertBalancedJS(t *testing.T, src string) {
 	if len(stack) != 0 {
 		last := stack[len(stack)-1]
 		t.Fatalf("unclosed %q opened at byte %d", last.ch, last.pos)
+	}
+}
+
+// The TVBox tab manages OpenList / WebDAV libraries through their API (#872).
+func TestTVBoxLibrariesWired(t *testing.T) {
+	doc := string(webui.HTML())
+	for _, tok := range []string{"网盘影库（OpenList / WebDAV）", "/admin/api/tvbox/libraries", "'/admin/api/tvbox/libraries?id=' + encodeURIComponent(lib.id)",
+		`<option value="webdav">`, "renderLibraries(", "留空则保留原值"} {
+		if !strings.Contains(doc, tok) {
+			t.Errorf("index.html missing %q", tok)
+		}
 	}
 }

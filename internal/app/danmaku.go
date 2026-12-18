@@ -18,7 +18,11 @@ import (
 // flight is how long a bullet comment takes to cross the video at 1x speed.
 const flight = 8 * time.Second
 
-const dmLanes, dmLanesMax, dmGap = 7, 24, 24 // default/max lanes over the video; px kept between two in a lane
+// dmSeekJump is the minimum playback timestamp jump that triggers a clean
+// dmField layout rebuild instead of smoothing across existing lanes (#476).
+const dmSeekJump = 2 * time.Second
+
+const dmLanes, dmGap = 7, 24 // default lanes over the video; px kept between two in a lane
 
 const (
 	dmTop, dmLaneH = 14, 30 // default first lane offset and lane height
@@ -217,7 +221,17 @@ func (a *app) dmRealFlight() time.Duration {
 // dmVideoFlight is the video-time span of one crossing, compensated by playback
 // speed so 2x playback keeps bullet comments moving at the same readable speed.
 func (a *app) dmVideoFlight() time.Duration {
-	return time.Duration(float64(a.dmRealFlight()) * a.rate())
+	return a.dmVideoFlightFor(a.rate())
+}
+
+// dmVideoFlightFor is dmVideoFlight for an explicit playback rate, used by
+// players whose speed or hold-boost is independent of a.rate() (such as
+// Bilibili child windows, #475).
+func (a *app) dmVideoFlightFor(rate float64) time.Duration {
+	if rate <= 0 {
+		rate = 1
+	}
+	return time.Duration(float64(a.dmRealFlight()) * rate)
 }
 
 func (a *app) dmLaneHeight() int {
@@ -227,13 +241,13 @@ func (a *app) dmLaneHeight() int {
 func (a *app) dmLaneCount(h float32) int {
 	st := a.danmakuStyle()
 	if h <= 0 {
-		return max(2, min(dmLanesMax, int(math.Round(float64(dmLanes*2)*float64(st.Area)))))
+		return max(2, int(math.Round(float64(dmLanes*2)*float64(st.Area))))
 	}
 	usable := h*st.Area - dmTop
 	if usable <= 0 {
 		return 2
 	}
-	return max(2, min(dmLanesMax, int(usable)/max(1, a.dmLaneHeight())))
+	return max(2, int(usable)/max(1, a.dmLaneHeight()))
 }
 
 func dmChoiceLabels[T comparable](choices []dmChoice[T]) []string {
@@ -268,6 +282,7 @@ func dmValueFor[T comparable](choices []dmChoice[T], label string, fallback T) T
 type laneTail struct {
 	at   time.Duration
 	w    float32
+	minW float32 // optional minimum occupied width (e.g. carried merged bullet with badge)
 	g    *dmGroup
 	used bool
 }
@@ -276,6 +291,9 @@ type laneTail struct {
 func (t laneTail) room() float32 {
 	if t.g != nil {
 		return t.g.w
+	}
+	if t.minW > t.w {
+		return t.minW
 	}
 	return t.w
 }
@@ -320,26 +338,166 @@ type dmGroup struct {
 	behind laneTail
 }
 
+// dmCarried is an in-flight bullet carried across a playback seek so it keeps
+// crossing in its existing lane instead of vanishing on seek (#512).
+type dmCarried struct {
+	bullet  dmBullet
+	lane    int
+	startAt time.Duration
+	tw      float32
+	room    float32
+	n       int
+}
+
 // dmField is where the bullet comments over a video fly: the lane each took
 // as it set off, kept as it flies.
 type dmField struct {
-	lane         map[any]int // -1: blocked, folded into a repeat, or no room: not shown
-	tail         [dmLanesMax]laneTail
-	topPin       [dmLanesMax]pinTail
-	botPin       [dmLanesMax]pinTail
-	own          dy.Danmaku // the user's last sent: shown even when the lanes are full
-	ownBullet    dmBullet
-	hasOwnBullet bool
-	flight       time.Duration // flight duration used when these lanes were computed
-	size         float32       // font size used when these lanes were computed
-	lanes        int           // active lane count used when these lanes were computed
-	merge        bool          // repeats merging when these lanes were computed
-	mergeText    bool          // and their counts in 同色括号, which are not as wide as pills
-	block        []string      // blocked words when these lanes were computed
-	group        map[any]*dmGroup
-	repeat       map[dmRepeatKey]*dmGroup // by mode + dmFoldKey: the latest shown, which repeats fold into
-	linger       time.Duration            // how long past its flight a merged comment's pill can be on screen
-	held         map[any]*dmHeld          // those the pointer held still, until they have flown on and gone
+	lane          map[any]int           // -1: blocked, folded into a repeat, or no room: not shown
+	start         map[any]time.Duration // effective launch time when rescaled across a flight-duration change
+	carried       []dmCarried           // in-flight bullets carried across seeks until they exit
+	lastActive    []dmCarried           // visible bullets from the previous layout pass, snapshotted for seek carry-over
+	tail          []laneTail            // per lane, as many as the layer's height holds (sizeLanes)
+	topPin        []pinTail
+	botPin        []pinTail
+	own           dy.Danmaku // the user's last sent: shown even when the lanes are full
+	ownBullet     dmBullet
+	hasOwnBullet  bool
+	flight        time.Duration // flight duration used when these lanes were computed
+	size          float32       // font size used when these lanes were computed
+	lanes         int           // active lane count used when these lanes were computed
+	merge         bool          // repeats merging when these lanes were computed
+	mergeText     bool          // and their counts in 同色括号, which are not as wide as pills
+	block         []string      // blocked words when these lanes were computed
+	group         map[any]*dmGroup
+	repeat        map[dmRepeatKey]*dmGroup // by mode + dmFoldKey: the latest shown, which repeats fold into
+	linger        time.Duration            // how long past its flight a merged comment's pill can be on screen
+	held          map[any]*dmHeld          // those the pointer held still, until they have flown on and gone
+	hasAt         bool                     // lastAt and highWater have been recorded
+	lastAt        time.Duration            // playback timestamp of the previous layout pass
+	highWater     time.Duration            // highest playback timestamp seen since the last layout reset
+	hasSpawnFloor bool                     // suppress newly spawning unseen bullets older than spawnFloor
+	spawnFloor    time.Duration
+	carryAnchor   bool      // carried bullets were just anchored at a seek target and await forward playback
+	wallAt        time.Time // frame clock of the previous danmakuLayer paint (zero outside layer)
+	wallMove      bool      // whether playback was moving at wallAt
+	wallRate      float64   // playback rate at wallAt
+}
+
+// resetLayout clears transient lane assignments, repeat folds, held comments,
+// and clock watermarks while preserving the user's own sent bullet markers.
+func (f *dmField) resetLayout() {
+	f.lane, f.start, f.group, f.repeat, f.held = nil, nil, nil, nil, nil
+	f.carried, f.lastActive = nil, nil
+	clear(f.tail)
+	clear(f.topPin)
+	clear(f.botPin)
+	f.linger = 0
+	f.hasAt, f.lastAt, f.highWater = false, 0, 0
+	f.hasSpawnFloor, f.spawnFloor = false, 0
+	f.carryAnchor = false
+	f.wallAt, f.wallMove = time.Time{}, false
+}
+
+// sizeLanes makes room for n lanes in each lane stack, keeping those placed.
+func (f *dmField) sizeLanes(n int) {
+	if len(f.tail) < n {
+		f.tail = append(f.tail, make([]laneTail, n-len(f.tail))...)
+	}
+	if len(f.topPin) < n {
+		f.topPin = append(f.topPin, make([]pinTail, n-len(f.topPin))...)
+	}
+	if len(f.botPin) < n {
+		f.botPin = append(f.botPin, make([]pinTail, n-len(f.botPin))...)
+	}
+}
+
+func (f *dmField) rebuildCarriedTails() {
+	clear(f.tail)
+	clear(f.topPin)
+	clear(f.botPin)
+	pinDur := dmPinMaxDwell
+	if f.flight > 0 && f.flight < pinDur {
+		pinDur = f.flight
+	}
+	for _, c := range f.carried {
+		if c.lane < 0 {
+			continue
+		}
+		f.sizeLanes(c.lane + 1)
+		switch dmEffectiveMode(c.bullet.Mode) {
+		case dmModeTop:
+			until := c.startAt + pinDur
+			if !f.topPin[c.lane].used || until > f.topPin[c.lane].until {
+				f.topPin[c.lane] = pinTail{until: until, used: true}
+			}
+		case dmModeBottom:
+			until := c.startAt + pinDur
+			if !f.botPin[c.lane].used || until > f.botPin[c.lane].until {
+				f.botPin[c.lane] = pinTail{until: until, used: true}
+			}
+		default:
+			t := f.tail[c.lane]
+			if !t.used || c.startAt > t.at || (c.startAt == t.at && c.room > t.room()) {
+				f.tail[c.lane] = laneTail{at: c.startAt, w: c.tw, minW: c.room, used: true}
+			}
+		}
+	}
+}
+
+// carryOverTo transitions f across a playback seek to target: bullets visibly
+// on screen right before the seek keep their exact lanes and pixel positions
+// and finish crossing naturally, lane tails are rebuilt around them so new
+// bullets spawning from target onward never collide, and spawnFloor prevents
+// historical [target - flightDur, target) comments from plastering mid-screen (#512).
+func (f *dmField) carryOverTo(target time.Duration) {
+	shift := target - f.lastAt
+	carried := make([]dmCarried, 0, len(f.lastActive))
+	for _, c := range f.lastActive {
+		c.startAt += shift
+		carried = append(carried, c)
+	}
+	f.lane, f.start, f.group, f.repeat, f.held = nil, nil, nil, nil, nil
+	f.linger = 0
+	f.carried = carried
+	f.rebuildCarriedTails()
+	f.lastActive = append(f.lastActive[:0], carried...)
+	f.hasAt, f.lastAt, f.highWater = true, target, target
+	f.hasSpawnFloor, f.spawnFloor = true, target
+	f.carryAnchor = true
+	f.wallAt, f.wallMove = time.Time{}, false
+}
+
+// reanchorCarried adjusts freshly carried bullets when a seek lands on a
+// keyframe slightly before the requested target (< dmSeekJump) or frame-latency
+// compensation pulls the first post-seek timestamp just below target. Keeping
+// their age constant prevents carried bullets from jumping backwards or
+// blinking out while preserving spawnFloor at the requested target (#475).
+func (f *dmField) reanchorCarried(at time.Duration) {
+	shift := at - f.lastAt
+	for i := range f.carried {
+		f.carried[i].startAt += shift
+	}
+	f.lane, f.start, f.group, f.repeat, f.held = nil, nil, nil, nil, nil
+	f.linger = 0
+	f.rebuildCarriedTails()
+	f.lastActive = append(f.lastActive[:0], f.carried...)
+	f.lastAt, f.highWater = at, at
+}
+
+// seek updates f for a playback seek to target and reports whether it triggered
+// a seek transition. Jumps of at least dmSeekJump carry currently visible
+// bullets smoothly across the seek while starting fresh spawns from target
+// onward; smaller micro-adjustments keep existing lanes intact.
+func (f *dmField) seek(target time.Duration) bool {
+	if !f.hasAt {
+		return false
+	}
+	delta := target - f.lastAt
+	if delta >= dmSeekJump || delta <= -dmSeekJump || f.highWater-target >= dmSeekJump {
+		f.carryOverTo(target)
+		return true
+	}
+	return false
 }
 
 // dmPointer is where the pointer is over the comments' layer, when over it.
@@ -356,12 +514,46 @@ type dmHeld struct {
 	still bool
 }
 
-// age is how far into its flight b, held as h, is at at.
-func (h *dmHeld) age(b dmBullet, at time.Duration) time.Duration {
+// age is how far into its flight a bullet starting at startAt, held as h, is at at.
+func (h *dmHeld) age(startAt, at time.Duration) time.Duration {
 	if h.still {
 		at = h.since
 	}
-	return at - b.At - h.by
+	return at - startAt - h.by
+}
+
+func (f *dmField) bulletStart(b dmBullet, mk any) time.Duration {
+	if s, ok := f.start[mk]; ok {
+		return s
+	}
+	return b.At
+}
+
+func (f *dmField) hasStart(mk any) bool {
+	_, ok := f.start[mk]
+	return ok
+}
+
+func (f *dmField) setStart(mk any, startAt time.Duration) {
+	if f.start == nil {
+		f.start = map[any]time.Duration{}
+	}
+	f.start[mk] = startAt
+}
+
+func dmRescaleTime(t, pivot time.Duration, ratio float64) time.Duration {
+	return pivot + time.Duration(math.Round(float64(t-pivot)*ratio))
+}
+
+func dmCompareKeys(ka, kb any) int {
+	x, y := dmBulletFromKey(ka), dmBulletFromKey(kb)
+	return cmp.Or(
+		cmp.Compare(x.At, y.At),
+		cmp.Compare(x.Seq, y.Seq),
+		strings.Compare(x.Text, y.Text),
+		cmp.Compare(x.Mode, y.Mode),
+		cmp.Compare(x.Color, y.Color),
+	)
 }
 
 func (f *dmField) isOwn(b dmBullet) bool {
@@ -380,7 +572,7 @@ func (f *dmField) hide(b dmBullet) {
 
 func (f *dmField) drop(b dmBullet) {
 	mk := b.mapKey()
-	if f.held[mk] != nil {
+	if f.held[mk] != nil || f.hasStart(mk) {
 		return
 	}
 	delete(f.lane, mk)
@@ -396,14 +588,14 @@ func (f *dmField) prune(at, flightDur time.Duration) {
 	gone := at - flightDur - f.linger
 	for k := range f.lane {
 		b := dmBulletFromKey(k)
-		if b.At <= gone && f.held[k] == nil {
+		if b.At <= gone && f.held[k] == nil && !f.hasStart(k) {
 			delete(f.lane, k)
 			delete(f.group, k)
 		}
 	}
 	for k := range f.group {
 		b := dmBulletFromKey(k)
-		if b.At <= gone && f.held[k] == nil {
+		if b.At <= gone && f.held[k] == nil && !f.hasStart(k) {
 			delete(f.group, k)
 		}
 	}
@@ -600,7 +792,7 @@ func (a *app) dmSetOff(f *dmField, b dmBullet, w float32, flightDur, pinDur time
 		return place()
 	}
 	rk := dmRepeatKey{mode: mode, key: dmFoldKey(b.Text)}
-	if g := f.repeat[rk]; g != nil && b.At <= g.until && a.dmFold(f, g, b.At, w, flightDur) {
+	if g := f.repeat[rk]; g != nil && b.At >= g.d.At && b.At <= g.until && a.dmFold(f, g, b.At, w, flightDur) {
 		place()
 		f.hide(b)
 		return -1
@@ -634,7 +826,8 @@ func (a *app) dmFold(f *dmField, g *dmGroup, at time.Duration, w float32, flight
 	if room > g.w {
 		if dmEffectiveMode(g.d.Mode) == 0 {
 			tw := a.danmakuText(g.d.Text).w
-			if b := g.behind; b.used && !(laneTail{at: g.d.At, w: tw, used: true}).keepsClear(room, at, b.at, b.w, w, flightDur) {
+			gStart := f.bulletStart(g.d, g.d.mapKey())
+			if b := g.behind; b.used && !(laneTail{at: gStart, w: tw, used: true}).keepsClear(room, at, b.at, b.w, w, flightDur) {
 				return false
 			}
 			f.linger = max(f.linger, time.Duration(float64(flightDur)*float64(room-tw)/float64(w+tw)))
@@ -663,7 +856,7 @@ func (f *dmField) placeBulletIn(b dmBullet, tw, w float32, flightDur time.Durati
 	if maxLanes <= 0 {
 		maxLanes = dmLanes
 	}
-	maxLanes = min(maxLanes, dmLanesMax)
+	f.sizeLanes(maxLanes)
 	lane := -1
 	for i := range maxLanes {
 		if t := f.tail[i]; t.keepsClear(t.room(), b.At, b.At, tw, w, flightDur) {
@@ -700,10 +893,10 @@ func (f *dmField) placePin(b dmBullet, pinDur time.Duration, maxLanes int) int {
 	if maxLanes <= 0 {
 		maxLanes = dmLanes
 	}
-	maxLanes = min(maxLanes, dmLanesMax)
-	pins := &f.topPin
+	f.sizeLanes(maxLanes)
+	pins := f.topPin
 	if dmEffectiveMode(b.Mode) == dmModeBottom {
-		pins = &f.botPin
+		pins = f.botPin
 	}
 	lane := -1
 	for i := range maxLanes {
@@ -762,6 +955,19 @@ func flyDanmakuArea[D any](a *app, f *dmField, list []D, key func(D) dy.Danmaku,
 	return flyDanmakuIn(a, f, list, key, at, w, h, a.dmVideoFlight(), pt)
 }
 
+// flyDanmakuAreaForRate is flyDanmakuArea with an explicit playback rate so
+// independent players (such as Bilibili child windows) scale flight duration
+// and detect implicit seeks against their own rate instead of a.rate() (#475).
+func flyDanmakuAreaForRate[D any](a *app, f *dmField, list []D, key func(D) dy.Danmaku, at time.Duration, w, h float32, rate float64, pt dmPointer) (out []dmFlying, next time.Duration) {
+	if rate <= 0 {
+		rate = 1
+	}
+	return flyDanmakuBulletsByRate(a, f, list, func(item D) dmBullet {
+		d := key(item)
+		return dmBullet{At: d.At, Text: d.Text}
+	}, at, w, h, a.dmVideoFlightFor(rate), rate, pt)
+}
+
 // flyDanmakuIn returns the comments of list flying at at over a video w×h.
 func flyDanmakuIn[D any](a *app, f *dmField, list []D, key func(D) dy.Danmaku, at time.Duration, w, h float32, flightDur time.Duration, pt dmPointer) (out []dmFlying, next time.Duration) {
 	return flyDanmakuBulletsBy(a, f, list, func(item D) dmBullet {
@@ -782,6 +988,176 @@ func flyDanmakuBulletsIn(a *app, f *dmField, list []dmBullet, at time.Duration, 
 	return flyDanmakuBulletsBy(a, f, list, func(b dmBullet) dmBullet { return b }, at, w, h, flightDur, pt)
 }
 
+func (a *app) dmExpiredAt(f *dmField, b dmBullet, mk any, at time.Duration, w float32, flightDur, pinDur time.Duration) bool {
+	age := at - f.bulletStart(b, mk)
+	if dmEffectiveMode(b.Mode) != 0 {
+		return age >= pinDur
+	}
+	tw := a.danmakuText(b.Text).w
+	room := tw
+	if g := f.group[mk]; g != nil {
+		room = g.w
+	}
+	x := w - float32(age)/float32(flightDur)*(w+tw)
+	return x+room <= 0
+}
+
+// dmRescaleFlight reparameterizes all currently active bullets, lane tails,
+// pin timers, and repeat fold windows from oldFlight into newFlight around
+// pivot so playback-speed or danmaku-speed changes preserve exact lanes and
+// on-screen positions without rebuilding the screen or resurrecting exited
+// bullets (#511).
+func (a *app) dmRescaleFlight(f *dmField, pivot, oldFlight, newFlight time.Duration, w float32) {
+	if oldFlight <= 0 || newFlight <= 0 || oldFlight == newFlight {
+		f.flight = newFlight
+		return
+	}
+	oldPin := min(oldFlight, dmPinMaxDwell)
+	newPin := min(newFlight, dmPinMaxDwell)
+	scrollRatio := float64(newFlight) / float64(oldFlight)
+	pinRatio := float64(newPin) / float64(oldPin)
+	oldGone := pivot - oldFlight - f.linger
+
+	for mk, l := range f.lane {
+		b := dmBulletFromKey(mk)
+		if l < 0 {
+			if b.At < oldGone {
+				delete(f.lane, mk)
+			}
+			continue
+		}
+		mode := dmEffectiveMode(b.Mode)
+		ratio := scrollRatio
+		if mode != 0 {
+			ratio = pinRatio
+		}
+		oldStart := f.bulletStart(b, mk)
+		if h := f.held[mk]; h != nil {
+			oldAge := h.age(oldStart, pivot)
+			expired := oldAge < 0
+			if !expired {
+				if mode != 0 {
+					expired = oldAge >= oldPin
+				} else {
+					tw := a.danmakuText(b.Text).w
+					room := tw
+					if g := f.group[mk]; g != nil {
+						room = g.w
+					}
+					expired = w-float32(oldAge)/float32(oldFlight)*(w+tw)+room <= 0
+				}
+			}
+			if expired {
+				delete(f.held, mk)
+				delete(f.start, mk)
+				delete(f.lane, mk)
+				delete(f.group, mk)
+				continue
+			}
+			newAge := time.Duration(math.Round(float64(oldAge) * ratio))
+			f.setStart(mk, pivot-newAge)
+			h.by = 0
+			if h.still {
+				h.since = pivot
+			}
+			continue
+		}
+		if oldStart > pivot {
+			// Placed during a brief pre-jitter excursion ahead of pivot; let it
+			// spawn fresh when playback reaches its timestamp at the new speed.
+			delete(f.start, mk)
+			delete(f.lane, mk)
+			delete(f.group, mk)
+			continue
+		}
+		expired := a.dmExpiredAt(f, b, mk, pivot, w, oldFlight, oldPin) ||
+			(f.highWater > pivot && a.dmExpiredAt(f, b, mk, f.highWater, w, oldFlight, oldPin))
+		if expired {
+			delete(f.start, mk)
+			delete(f.lane, mk)
+			delete(f.group, mk)
+			continue
+		}
+		f.setStart(mk, dmRescaleTime(oldStart, pivot, ratio))
+	}
+
+	if len(f.carried) > 0 {
+		kept := f.carried[:0]
+		for _, c := range f.carried {
+			age := pivot - c.startAt
+			if age < 0 {
+				continue
+			}
+			if dmEffectiveMode(c.bullet.Mode) != 0 {
+				if age >= oldPin {
+					continue
+				}
+				c.startAt = dmRescaleTime(c.startAt, pivot, pinRatio)
+			} else {
+				x := w - float32(age)/float32(oldFlight)*(w+c.tw)
+				if x+c.room <= 0 {
+					continue
+				}
+				c.startAt = dmRescaleTime(c.startAt, pivot, scrollRatio)
+			}
+			kept = append(kept, c)
+		}
+		f.carried = kept
+	}
+
+	for _, g := range f.group {
+		ratio := scrollRatio
+		if dmEffectiveMode(g.d.Mode) != 0 {
+			ratio = pinRatio
+		}
+		g.until = dmRescaleTime(g.until, pivot, ratio)
+		if g.behind.used {
+			g.behind.at = dmRescaleTime(g.behind.at, pivot, scrollRatio)
+		}
+	}
+	for rk, g := range f.repeat {
+		if f.group[g.d.mapKey()] == nil || g.until < pivot {
+			delete(f.repeat, rk)
+		}
+	}
+	for i := range f.tail {
+		if !f.tail[i].used {
+			continue
+		}
+		if f.tail[i].g != nil && f.group[f.tail[i].g.d.mapKey()] == nil {
+			f.tail[i] = laneTail{}
+			continue
+		}
+		f.tail[i].at = dmRescaleTime(f.tail[i].at, pivot, scrollRatio)
+	}
+	for i := range f.topPin {
+		if !f.topPin[i].used {
+			continue
+		}
+		if f.topPin[i].until <= pivot {
+			f.topPin[i] = pinTail{}
+			continue
+		}
+		f.topPin[i].until = dmRescaleTime(f.topPin[i].until, pivot, pinRatio)
+	}
+	for i := range f.botPin {
+		if !f.botPin[i].used {
+			continue
+		}
+		if f.botPin[i].until <= pivot {
+			f.botPin[i] = pinTail{}
+			continue
+		}
+		f.botPin[i].until = dmRescaleTime(f.botPin[i].until, pivot, pinRatio)
+	}
+	f.linger = time.Duration(math.Round(float64(f.linger) * scrollRatio))
+	f.flight = newFlight
+	if !f.hasSpawnFloor || pivot > f.spawnFloor {
+		f.spawnFloor = pivot
+		f.hasSpawnFloor = true
+	}
+}
+
 // flyDanmakuBulletsBy returns the comments of list active at at over a video
 // w×h, scrolling right-to-left in flightDur (Mode 0/1) or pinned stationary at
 // top (Mode 5) / bottom (Mode 4) for min(flightDur, 4s). The one under pt
@@ -789,6 +1165,10 @@ func flyDanmakuBulletsIn(a *app, f *dmField, list []dmBullet, at time.Duration, 
 // (holdUnder). Those held come last, over the rest. next is how long until the
 // next one sets off, -1 when none is to come.
 func flyDanmakuBulletsBy[D any](a *app, f *dmField, list []D, key func(D) dmBullet, at time.Duration, w, h float32, flightDur time.Duration, pt dmPointer) (out []dmFlying, next time.Duration) {
+	return flyDanmakuBulletsByRate(a, f, list, key, at, w, h, flightDur, a.rate(), pt)
+}
+
+func flyDanmakuBulletsByRate[D any](a *app, f *dmField, list []D, key func(D) dmBullet, at time.Duration, w, h float32, flightDur time.Duration, playRate float64, pt dmPointer) (out []dmFlying, next time.Duration) {
 	next = -1
 	if w <= 0 {
 		return nil, next
@@ -800,12 +1180,51 @@ func flyDanmakuBulletsBy[D any](a *app, f *dmField, list []D, key func(D) dmBull
 	st := a.danmakuStyle()
 	lanes := a.dmLaneCount(h)
 	merge := !a.dmMergeOff
-	if f.flight != flightDur || f.size != st.Size || f.lanes != lanes || f.merge != merge || f.mergeText != a.dmMergeText || !slices.Equal(f.block, a.dmBlock) {
-		f.lane, f.group, f.repeat, f.held = nil, nil, nil, nil
-		f.tail = [dmLanesMax]laneTail{}
-		f.topPin = [dmLanesMax]pinTail{}
-		f.botPin = [dmLanesMax]pinTail{}
+	wallNow, wallMoving := a.dmSprites.layerNow, a.dmSprites.layerMoving
+	f.sizeLanes(lanes)
+	if f.flight == 0 || f.size != st.Size || f.lanes != lanes || f.merge != merge || f.mergeText != a.dmMergeText || !slices.Equal(f.block, a.dmBlock) {
+		f.resetLayout()
 		f.flight, f.size, f.lanes, f.merge, f.mergeText, f.block = flightDur, st.Size, lanes, merge, a.dmMergeText, a.dmBlock
+	} else {
+		if f.hasAt {
+			delta := at - f.lastAt
+			implicitSeek := delta <= -dmSeekJump || f.highWater-at >= dmSeekJump
+			if !implicitSeek && !wallNow.IsZero() && !f.wallAt.IsZero() && delta >= dmSeekJump {
+				wallDt := max(0, wallNow.Sub(f.wallAt))
+				var expected time.Duration
+				if wallMoving || f.wallMove {
+					// A boost can end just before paint. The elapsed interval
+					// may have played entirely at the previous rate.
+					rate := max(playRate, f.wallRate)
+					if rate <= 0 {
+						rate = 1
+					}
+					expected = time.Duration(float64(wallDt) * rate)
+				}
+				implicitSeek = delta-expected >= dmSeekJump
+			}
+			if implicitSeek {
+				if len(f.lastActive) > 0 || len(f.held) > 0 {
+					f.carryOverTo(at)
+				} else {
+					f.resetLayout()
+					f.flight = flightDur
+				}
+			} else if f.carryAnchor {
+				if at < f.lastAt {
+					f.reanchorCarried(at)
+				} else if at > f.lastAt {
+					f.carryAnchor = false
+				}
+			}
+		}
+		if f.flight != flightDur {
+			if f.hasAt {
+				a.dmRescaleFlight(f, f.lastAt, f.flight, flightDur, w)
+			} else {
+				f.flight = flightDur
+			}
+		}
 	}
 	laneH := a.dmLaneHeight()
 	fly := func(b dmBullet, mk any, l int, age time.Duration) {
@@ -833,6 +1252,43 @@ func flyDanmakuBulletsBy[D any](a *app, f *dmField, list []D, key func(D) dmBull
 			out = append(out, dmFlying{d: d, bullet: b, x: x, y: float32(dmTop + l*laneH), n: 1})
 		}
 	}
+	if len(f.carried) > 0 {
+		kept := f.carried[:0]
+		for _, c := range f.carried {
+			age := at - c.startAt
+			if age < 0 {
+				kept = append(kept, c)
+				continue
+			}
+			mode := dmEffectiveMode(c.bullet.Mode)
+			if mode != 0 {
+				if age < pinDur {
+					out = append(out, dmFlying{
+						d:      dy.Danmaku{At: c.bullet.At, Text: c.bullet.Text},
+						bullet: c.bullet,
+						x:      (w - a.danmakuWidth(c.bullet.Text, c.n)) / 2,
+						y:      dmPinnedLaneY(mode, c.lane, lanes, laneH, h),
+						n:      c.n,
+					})
+					kept = append(kept, c)
+				}
+				continue
+			}
+			x := w - float32(age)/float32(flightDur)*(w+c.tw)
+			if x+c.room > 0 {
+				out = append(out, dmFlying{
+					d:      dy.Danmaku{At: c.bullet.At, Text: c.bullet.Text},
+					bullet: c.bullet,
+					x:      x,
+					y:      float32(dmTop + c.lane*laneH),
+					n:      c.n,
+				})
+				kept = append(kept, c)
+			}
+		}
+		f.carried = kept
+	}
+	carriedCount := len(out)
 	// list is time-ordered: jump straight to the first comment still in flight.
 	from := at - flightDur - f.linger
 	start := sort.Search(len(list), func(i int) bool { return key(list[i]).At > from })
@@ -844,15 +1300,23 @@ func flyDanmakuBulletsBy[D any](a *app, f *dmField, list []D, key func(D) dmBull
 			break
 		}
 		mk := b.mapKey()
-		if f.held[mk] != nil { // flies behind its time, below
+		if f.held[mk] != nil || f.hasStart(mk) { // flies in the rescaled / held passes below
 			continue
 		}
 		dur := flightDur
 		if dmEffectiveMode(b.Mode) != 0 {
 			dur = pinDur
 		}
+		// On a small backward micro-adjustment (< dmSeekJump), skip items that
+		// already exited by highWater so they never resurrect on top of active lanes.
+		if f.hasAt && at < f.highWater && a.dmExpiredAt(f, b, mk, f.highWater, w, flightDur, pinDur) {
+			continue
+		}
 		l, ok := f.lane[mk]
 		if !ok {
+			if f.hasSpawnFloor && b.At < f.spawnFloor {
+				continue
+			}
 			if age >= dur { // crossed before it was seen: skipped past
 				continue
 			}
@@ -862,36 +1326,55 @@ func flyDanmakuBulletsBy[D any](a *app, f *dmField, list []D, key func(D) dmBull
 			fly(b, mk, l, age)
 		}
 	}
+	if len(f.start) > 0 {
+		for _, mk := range slices.SortedFunc(maps.Keys(f.start), dmCompareKeys) {
+			if f.held[mk] != nil { // flies behind its time, below
+				continue
+			}
+			l, ok := f.lane[mk]
+			if !ok || l < 0 {
+				delete(f.start, mk)
+				continue
+			}
+			b := dmBulletFromKey(mk)
+			age := at - f.start[mk]
+			if age < 0 {
+				continue
+			}
+			if f.hasAt && at < f.highWater && a.dmExpiredAt(f, b, mk, f.highWater, w, flightDur, pinDur) {
+				continue
+			}
+			if !a.dmExpiredAt(f, b, mk, at, w, flightDur, pinDur) {
+				fly(b, mk, l, age)
+				continue
+			}
+			delete(f.start, mk)
+			delete(f.lane, mk)
+			delete(f.group, mk)
+		}
+	}
 	if len(f.held) > 0 {
-		for _, mk := range slices.SortedFunc(maps.Keys(f.held), func(ka, kb any) int {
-			x, y := dmBulletFromKey(ka), dmBulletFromKey(kb)
-			return cmp.Or(
-				cmp.Compare(x.At, y.At),
-				cmp.Compare(x.Seq, y.Seq),
-				strings.Compare(x.Text, y.Text),
-				cmp.Compare(x.Mode, y.Mode),
-				cmp.Compare(x.Color, y.Color),
-			)
-		}) {
+		for _, mk := range slices.SortedFunc(maps.Keys(f.held), dmCompareKeys) {
 			b := dmBulletFromKey(mk)
 			hh := f.held[mk]
 			dur := flightDur + f.linger
 			if dmEffectiveMode(b.Mode) != 0 {
 				dur = pinDur
 			}
-			if age := hh.age(b, at); age >= 0 && age < dur {
+			if age := hh.age(f.bulletStart(b, mk), at); age >= 0 && age < dur {
 				fly(b, mk, f.lane[mk], age)
 				continue
 			}
 			// crossed, or a seek went back before it: on its own time again
 			delete(f.held, mk)
-			if b.At <= from {
+			if b.At <= from || f.hasStart(mk) {
+				delete(f.start, mk)
 				delete(f.lane, mk)
 				delete(f.group, mk)
 			}
 		}
 	}
-	for i := range out { // counted now, with the repeats that set off after it this frame
+	for i := carriedCount; i < len(out); i++ { // counted now, with the repeats that set off after it this frame
 		mk := out[i].bullet.mapKey()
 		if g := f.group[mk]; g != nil {
 			out[i].n = g.n
@@ -900,7 +1383,53 @@ func flyDanmakuBulletsBy[D any](a *app, f *dmField, list []D, key func(D) dmBull
 			}
 		}
 	}
-	out = f.holdUnder(a, out, pt, at, w, flightDur, pinDur, lanes, laneH)
+	out = f.holdUnder(a, out, carriedCount, pt, at, w, flightDur, pinDur, lanes, laneH)
+	f.lastActive = f.lastActive[:0]
+	for _, c := range f.carried {
+		if at-c.startAt >= 0 {
+			f.lastActive = append(f.lastActive, c)
+		}
+	}
+	for i := carriedCount; i < len(out); i++ {
+		fl := out[i]
+		b := fl.bullet
+		mk := b.mapKey()
+		l, ok := f.lane[mk]
+		if !ok || l < 0 {
+			continue
+		}
+		startAt := f.bulletStart(b, mk)
+		if h := f.held[mk]; h != nil {
+			if h.still {
+				startAt = at - h.age(startAt, at)
+			} else {
+				startAt += h.by
+			}
+		}
+		tw := a.danmakuText(b.Text).w
+		room := tw
+		if g := f.group[mk]; g != nil {
+			room = g.w
+		}
+		f.lastActive = append(f.lastActive, dmCarried{
+			bullet:  b,
+			lane:    l,
+			startAt: startAt,
+			tw:      tw,
+			room:    room,
+			n:       fl.n,
+		})
+	}
+	if !f.hasAt || at > f.highWater {
+		f.highWater = at
+	}
+	f.hasAt = true
+	f.lastAt = at
+	if !wallNow.IsZero() {
+		f.wallAt = wallNow
+		f.wallMove = wallMoving
+		f.wallRate = playRate
+	}
 	if len(f.lane) > dmPruneLaneLimit || len(f.repeat) > dmPruneRepeatLimit {
 		f.prune(at, flightDur)
 	}
@@ -913,11 +1442,12 @@ func flyDanmakuBulletsBy[D any](a *app, f *dmField, list []D, key func(D) dmBull
 // all the way across. Where one in its lane came up on it as it stood, it
 // moves to the nearest lane it flies clear in (fliesClear), and when none is
 // clear it flies on in its own, over the rest; it never just goes.
-func (f *dmField) holdUnder(a *app, out []dmFlying, pt dmPointer, at time.Duration, w float32, flightDur, pinDur time.Duration, lanes, laneH int) []dmFlying {
+func (f *dmField) holdUnder(a *app, out []dmFlying, carriedCount int, pt dmPointer, at time.Duration, w float32, flightDur, pinDur time.Duration, lanes, laneH int) []dmFlying {
 	still := func(b dmBullet) bool { h := f.held[b.mapKey()]; return h != nil && h.still }
 	hit := -1
 	if pt.over {
-		for i, fl := range out {
+		for i := carriedCount; i < len(out); i++ {
+			fl := out[i]
 			if pt.x >= fl.x && pt.x < fl.x+a.danmakuWidth(fl.bullet.Text, fl.n) && pt.y >= fl.y && pt.y < fl.y+float32(laneH) && (hit < 0 || !still(out[hit].bullet)) {
 				hit = i
 			}
@@ -928,23 +1458,31 @@ func (f *dmField) holdUnder(a *app, out []dmFlying, pt dmPointer, at time.Durati
 			continue
 		}
 		b := dmBulletFromKey(mk)
-		was := b.At + h.by
+		baseStart := f.bulletStart(b, mk)
+		was := baseStart + h.by
 		h.by += max(0, at-h.since)
 		h.still = false
 		l := f.lane[mk]
 		if mode := dmEffectiveMode(b.Mode); mode != 0 {
-			if l >= 0 && l < dmLanesMax {
-				pins := &f.topPin
+			if l >= 0 {
+				pins := f.topPin
 				if mode == dmModeBottom {
-					pins = &f.botPin
+					pins = f.botPin
 				}
-				if until := b.At + h.by + pinDur; !pins[l].used || pins[l].until < until {
+				if until := baseStart + h.by + pinDur; !pins[l].used || pins[l].until < until {
 					pins[l] = pinTail{until: until, used: true}
 				}
 			}
 			continue
 		}
-		if i := slices.IndexFunc(out, func(fl dmFlying) bool { return fl.bullet.mapKey() == mk }); i >= 0 && l >= 0 && !f.fliesClear(a, out, i, h, at, w, flightDur) {
+		idx := -1
+		for i := carriedCount; i < len(out); i++ {
+			if out[i].bullet.mapKey() == mk {
+				idx = i
+				break
+			}
+		}
+		if idx >= 0 && l >= 0 && !f.fliesClear(a, out, carriedCount, idx, h, at, w, flightDur) {
 			for k := 1; k <= 2*lanes; k++ { // the nearest clear lane: one below, one above, two below…
 				to := l - k/2
 				if k%2 == 1 {
@@ -953,22 +1491,22 @@ func (f *dmField) holdUnder(a *app, out []dmFlying, pt dmPointer, at time.Durati
 				if to < 0 || to >= lanes {
 					continue
 				}
-				out[i].y = float32(dmTop + to*laneH)
-				if f.fliesClear(a, out, i, h, at, w, flightDur) {
+				out[idx].y = float32(dmTop + to*laneH)
+				if f.fliesClear(a, out, carriedCount, idx, h, at, w, flightDur) {
 					f.lane[mk] = to
-					if t := f.tail[to]; !t.used || t.at < b.At+h.by { // the next to set off there keeps clear of it
-						f.tail[to] = laneTail{at: b.At + h.by, w: a.danmakuText(b.Text).w, g: f.group[mk], used: true}
+					if t := f.tail[to]; !t.used || t.at < baseStart+h.by { // the next to set off there keeps clear of it
+						f.tail[to] = laneTail{at: baseStart + h.by, w: a.danmakuText(b.Text).w, g: f.group[mk], used: true}
 					}
 					break
 				}
-				out[i].y = float32(dmTop + l*laneH)
+				out[idx].y = float32(dmTop + l*laneH)
 			}
 			if f.lane[mk] != l {
 				continue
 			}
 		}
 		if l >= 0 && f.tail[l].used && f.tail[l].at == was { // the next to set off in its lane keeps clear of where it is
-			f.tail[l].at = b.At + h.by
+			f.tail[l].at = baseStart + h.by
 		}
 	}
 	if hit >= 0 {
@@ -992,7 +1530,7 @@ func (f *dmField) holdUnder(a *app, out []dmFlying, pt dmPointer, at time.Durati
 // fliesClear reports whether out[i], let go at at and flying on behind its
 // time by h.by, stays clear of the others of out in the lane at its y: those
 // behind it, and those ahead of it, as ones that flew past it as it stood.
-func (f *dmField) fliesClear(a *app, out []dmFlying, i int, h *dmHeld, at time.Duration, w float32, flightDur time.Duration) bool {
+func (f *dmField) fliesClear(a *app, out []dmFlying, carriedCount, i int, h *dmHeld, at time.Duration, w float32, flightDur time.Duration) bool {
 	b := out[i].bullet
 	mk := b.mapKey()
 	tw := a.danmakuText(b.Text).w
@@ -1000,19 +1538,31 @@ func (f *dmField) fliesClear(a *app, out []dmFlying, i int, h *dmHeld, at time.D
 	if g := f.group[mk]; g != nil {
 		room = g.w
 	}
-	me := laneTail{at: b.At + h.by, w: tw, used: true}
-	for _, o := range out {
-		omk := o.bullet.mapKey()
-		if dmEffectiveMode(o.bullet.Mode) != 0 || o.y != out[i].y || omk == mk {
+	me := laneTail{at: f.bulletStart(b, mk) + h.by, w: tw, used: true}
+	for j, o := range out {
+		if j == i || dmEffectiveMode(o.bullet.Mode) != 0 || o.y != out[i].y {
 			continue
 		}
-		them := laneTail{at: o.bullet.At, w: a.danmakuText(o.bullet.Text).w, used: true}
-		if hb := f.held[omk]; hb != nil {
-			them.at += hb.by
+		var them laneTail
+		var oRoom float32
+		if j < carriedCount {
+			c := f.carried[j]
+			them = laneTail{at: c.startAt, w: c.tw, used: true}
+			oRoom = c.room
+		} else {
+			omk := o.bullet.mapKey()
+			if omk == mk {
+				continue
+			}
+			them = laneTail{at: f.bulletStart(o.bullet, omk), w: a.danmakuText(o.bullet.Text).w, used: true}
+			if hb := f.held[omk]; hb != nil {
+				them.at += hb.by
+			}
+			oRoom = a.danmakuWidth(o.bullet.Text, o.n)
 		}
 		clear := me.keepsClear(room, at, them.at, them.w, w, flightDur) // one behind keeps clear of it
 		if o.x <= out[i].x {
-			clear = them.keepsClear(a.danmakuWidth(o.bullet.Text, o.n), at, me.at, tw, w, flightDur) // it keeps clear of one ahead
+			clear = them.keepsClear(oRoom, at, me.at, tw, w, flightDur) // it keeps clear of one ahead
 		}
 		if !clear {
 			return false
@@ -1022,12 +1572,13 @@ func (f *dmField) fliesClear(a *app, out []dmFlying, i int, h *dmHeld, at time.D
 }
 
 const (
-	dmSpritePad        = 6   // DIPs around text for outline, drop shadow, and glyph overhang
-	dmBadgePad         = 8   // DIPs around a count pill for its drop shadow
-	dmMaxSprites       = 96  // upper bound on retained bullet-comment GPU canvases
-	dmMaxBadges        = 64  // upper bound on cached repeat-count badge canvases
-	dmPruneLaneLimit   = 512 // prune expired lane/group entries once map exceeds this size
-	dmPruneRepeatLimit = 256 // prune expired repeat entries once map exceeds this size
+	dmSpritePad        = 6    // DIPs around text for outline, drop shadow, and glyph overhang
+	dmBadgePad         = 8    // DIPs around a count pill for its drop shadow
+	dmMaxSprites       = 256  // soft cap on retained bullet-comment GPU canvases
+	dmMaxBadges        = 64   // upper bound on cached repeat-count badge canvases
+	dmShapeCacheCap    = 1024 // LRU capacity for shaped bullet layouts
+	dmPruneLaneLimit   = 512  // prune expired lane/group entries once map exceeds this size
+	dmPruneRepeatLimit = 256  // prune expired repeat entries once map exceeds this size
 )
 
 // dmShaped is a bullet comment's text shaped once to paint in every frame
@@ -1066,46 +1617,93 @@ type dmSprite struct {
 	picsReady   []bool
 	picsMissing int
 	used        uint64
+	usedFrame   uint64
 	bakedNow    time.Time
 	bakedPass   uint32
 }
 
+type dmShapeEntry struct {
+	key        emojiKey
+	shape      *dmShaped
+	prev, next *dmShapeEntry
+}
+
 type danmakuShapeCache struct {
-	items map[emojiKey]*dmShaped
-	order []emojiKey
-	next  int
+	items      map[emojiKey]*dmShapeEntry
+	head, tail *dmShapeEntry // head = most recently used, tail = least recently used
+}
+
+func (c *danmakuShapeCache) get(key emojiKey, stroke string) *dmShaped {
+	e := c.items[key]
+	if e == nil || e.shape.stroke != stroke {
+		return nil
+	}
+	c.moveToFront(e)
+	return e.shape
 }
 
 func (c *danmakuShapeCache) put(key emojiKey, shape *dmShaped) {
-	const capacity = 512
 	if c.items == nil {
-		c.items = make(map[emojiKey]*dmShaped)
+		c.items = make(map[emojiKey]*dmShapeEntry, 64)
 	}
-	if _, ok := c.items[key]; !ok {
-		if len(c.order) < capacity {
-			c.order = append(c.order, key)
-		} else {
-			delete(c.items, c.order[c.next])
-			c.order[c.next] = key
-			c.next = (c.next + 1) % capacity
-		}
+	if e := c.items[key]; e != nil {
+		e.shape = shape
+		c.moveToFront(e)
+		return
 	}
-	c.items[key] = shape
+	var e *dmShapeEntry
+	if len(c.items) >= dmShapeCacheCap && c.tail != nil {
+		e = c.tail
+		delete(c.items, e.key)
+		e.key, e.shape = key, shape
+	} else {
+		e = &dmShapeEntry{key: key, shape: shape}
+	}
+	c.moveToFront(e)
+	c.items[key] = e
+}
+
+func (c *danmakuShapeCache) moveToFront(e *dmShapeEntry) {
+	if c.head == e {
+		return
+	}
+	if e.prev != nil {
+		e.prev.next = e.next
+	}
+	if e.next != nil {
+		e.next.prev = e.prev
+	} else if c.tail == e {
+		c.tail = e.prev
+	}
+	e.prev = nil
+	e.next = c.head
+	if c.head != nil {
+		c.head.prev = e
+	} else {
+		c.tail = e
+	}
+	c.head = e
 }
 
 type dmSpriteCache struct {
-	m         map[any]*dmSprite
-	scale     float32
-	seq       uint64
-	frameNow  time.Time
-	framePass uint32
+	m            map[any]*dmSprite
+	scale        float32
+	seq          uint64
+	bakes        uint64
+	frame        uint64
+	noEvictFrame uint64
+	frameNow     time.Time
+	framePass    uint32
 	// frameLayers are the layers painted in frameNow's pass: a second layer
 	// of the same frame, as 分屏's other pane, is not a repaint.
 	frameLayers []string
+	layerNow    time.Time // non-zero only while danmakuLayer invokes its fly callback
+	layerMoving bool
 }
 
 func (c *dmSpriteCache) clear() {
 	c.m = nil
+	c.noEvictFrame = 0
 }
 
 func (a *app) clearDanmakuCanvases() {
@@ -1117,6 +1715,10 @@ func (a *app) beginDanmakuFrame(now time.Time, layer string) {
 	c := &a.dmSprites
 	switch {
 	case c.frameNow.IsZero() || !now.Equal(c.frameNow):
+		if c.frame > 0 && len(c.m) > dmMaxSprites {
+			c.trim(dmMaxSprites, c.frame)
+		}
+		c.frame++
 		c.frameNow = now
 		c.framePass = 0
 		c.frameLayers = c.frameLayers[:0]
@@ -1124,6 +1726,10 @@ func (a *app) beginDanmakuFrame(now time.Time, layer string) {
 		// Same-frame recovery repaint (e.g. after MyGo's glyph atlas MakeRoom):
 		// canvases baked in an earlier pass of this frame lack the glyphs the
 		// full atlas left out, so they must re-bake before present.
+		if c.frame > 0 && len(c.m) > dmMaxSprites {
+			c.trim(dmMaxSprites, c.frame)
+		}
+		c.frame++
 		c.framePass++
 		c.frameLayers = c.frameLayers[:0]
 	}
@@ -1151,7 +1757,7 @@ func (a *app) danmakuSprite(p *ui.Painter, sh *dmShaped, color uint32) *dmSprite
 	scale := painterScale(p)
 	c := &a.dmSprites
 	if c.scale != scale {
-		c.m = nil
+		c.clear()
 		c.scale = scale
 	}
 	c.seq++
@@ -1168,8 +1774,10 @@ func (a *app) danmakuSprite(p *ui.Painter, sh *dmShaped, color uint32) *dmSprite
 	}
 	if !needBake {
 		sp.used = c.seq
+		sp.usedFrame = c.frame
 		return sp
 	}
+	c.bakes++
 	dipW := float32(math.Ceil(float64(sh.w))) + 2*dmSpritePad
 	dipH := float32(math.Ceil(float64(sh.h))) + 2*dmSpritePad
 	pxW := max(1, int(math.Ceil(float64(dipW*scale))))
@@ -1218,34 +1826,65 @@ func (a *app) danmakuSprite(p *ui.Painter, sh *dmShaped, color uint32) *dmSprite
 		picsReady:   ready,
 		picsMissing: missing,
 		used:        c.seq,
+		usedFrame:   c.frame,
 		bakedNow:    c.frameNow,
 		bakedPass:   c.framePass,
 	}
 	if c.m == nil {
 		c.m = make(map[any]*dmSprite, 32)
 	}
-	if len(c.m) >= dmMaxSprites {
-		c.evict()
+	if _, exists := c.m[cacheKey]; !exists && len(c.m) >= dmMaxSprites && (c.frame == 0 || c.noEvictFrame != c.frame) {
+		keepFrom := uint64(0)
+		if c.frame > 0 {
+			keepFrom = max(uint64(1), c.frame-1)
+		}
+		if !c.trim(dmMaxSprites*3/4, keepFrom) && c.frame > 0 {
+			c.noEvictFrame = c.frame
+		}
 	}
 	c.m[cacheKey] = sp
 	return sp
 }
 
-func (c *dmSpriteCache) evict() {
-	if len(c.m) == 0 {
-		return
+// trim evicts the oldest sprites not used in keepFrom or later until len(c.m)
+// is at most target. When keepFrom is 0 (no frame tracking), all sprites are
+// eligible. It returns whether any sprite was evicted.
+func (c *dmSpriteCache) trim(target int, keepFrom uint64) bool {
+	if len(c.m) <= target {
+		return false
 	}
-	used := make([]uint64, 0, len(c.m))
+	need := len(c.m) - target
+	evictable := 0
 	for _, sp := range c.m {
-		used = append(used, sp.used)
+		if keepFrom == 0 || sp.usedFrame < keepFrom {
+			evictable++
+		}
+	}
+	if evictable == 0 {
+		return false
+	}
+	if evictable <= need {
+		for k, sp := range c.m {
+			if keepFrom == 0 || sp.usedFrame < keepFrom {
+				delete(c.m, k)
+			}
+		}
+		return true
+	}
+	used := make([]uint64, 0, evictable)
+	for _, sp := range c.m {
+		if keepFrom == 0 || sp.usedFrame < keepFrom {
+			used = append(used, sp.used)
+		}
 	}
 	slices.Sort(used)
-	cutoff := used[len(used)/2]
+	cutoff := used[need-1]
 	for k, sp := range c.m {
-		if sp.used <= cutoff {
+		if (keepFrom == 0 || sp.usedFrame < keepFrom) && sp.used <= cutoff {
 			delete(c.m, k)
 		}
 	}
+	return true
 }
 
 var (
@@ -1278,7 +1917,7 @@ func (a *app) danmakuTextSized(text string, size float32) *dmShaped {
 	st := a.danmakuStyle()
 	st.Size = size
 	key := emojiKey{text: text, size: st.Size, weight: st.Weight}
-	if shape := a.dmShapes.items[key]; shape != nil && shape.stroke == st.Stroke {
+	if shape := a.dmShapes.get(key, st.Stroke); shape != nil {
 		return shape
 	}
 	a.emojiSpans(text, st.Size, st.Weight)
@@ -1333,6 +1972,53 @@ func (a *app) danmakuTextSized(text string, size float32) *dmShaped {
 	return sh
 }
 
+// dmHidden reports whether m's bullet comments are off: its own 弹 once
+// toggled there, else the one 弹 all modes shared before (#771).
+func (a *app) dmHidden(m appMode) bool {
+	if off, ok := a.dmOffBy[m.String()]; ok {
+		return off
+	}
+	return a.dmOff
+}
+
+// setDanmakuHidden sets m's 弹 alone. Turning it off drops the cached
+// canvases, which a pane still showing its own re-bakes once.
+func (a *app) setDanmakuHidden(m appMode, off bool) {
+	if off && !a.dmHidden(m) {
+		a.clearDanmakuCanvases()
+	}
+	if a.dmOffBy == nil {
+		a.dmOffBy = map[string]bool{}
+	}
+	a.dmOffBy[m.String()] = off
+}
+
+func (a *app) toggleDanmaku(m appMode) { a.setDanmakuHidden(m, !a.dmHidden(m)) }
+
+// dmShows reports whether m's bullet comments fly over the short-video
+// stage: its 弹 on, and in 清屏 only once the user kept them there (#902).
+func (a *app) dmShows(m appMode) bool { return !a.dmHidden(m) && (!a.clear || a.clearDanmaku) }
+
+// toggleStageDanmaku is the stage's 弹幕 switch and B. In 清屏 it turns
+// the comments on or off there, remembered as clearDanmaku, and leaves the
+// caption and rail hidden; turning them on there turns m's 弹 on too.
+// Elsewhere it is m's 弹 (#902).
+func (a *app) toggleStageDanmaku(m appMode) {
+	if !a.clear {
+		a.toggleDanmaku(m)
+		return
+	}
+	on := !a.dmShows(m)
+	a.clearDanmaku = on
+	if on {
+		a.setDanmakuHidden(m, false)
+	}
+}
+
+// shortMode is the mode whose videos the short-video surface holds:
+// TikTok's while it shows, else Douyin's (swapVideoState).
+func (a *app) shortMode() appMode { return onOff(a.mode == modeTikTok, modeTikTok, modeDouyin) }
+
 // danmakuLayer paints over the video the bullet comments fly gives for the
 // layer's size and, while they move, where the pointer is over it, the one it
 // holds still on a dark pill. They move in repaint-only frames at the
@@ -1348,10 +2034,6 @@ func (a *app) danmakuTextSized(text string, size float32) *dmShaped {
 // During a pending seek, fly skips layout because the player clock can still
 // report the old position and fill the lanes that the seek just reset.
 func (a *app) danmakuLayer(c *ui.Context, key string, moving bool, fly func(w, h float32, late time.Duration, pt dmPointer) ([]dmFlying, time.Duration)) {
-	if a.dmOff {
-		a.clearDanmakuCanvases()
-		return
-	}
 	st := a.danmakuStyle()
 	var tint ui.Color
 	if st.Opacity < 0.999 {
@@ -1366,7 +2048,11 @@ func (a *app) danmakuLayer(c *ui.Context, key string, moving bool, fly func(w, h
 			late = a.clockNow().Sub(p.Now())
 			pt.x, pt.y, pt.over = canvas.PointerPosition()
 		}
+		a.dmSprites.layerNow = p.Now()
+		a.dmSprites.layerMoving = moving
 		flying, next := fly(r.W, r.H, late, pt)
+		a.dmSprites.layerNow = time.Time{}
+		a.dmSprites.layerMoving = false
 		for _, f := range flying {
 			sh := a.danmakuText(f.d.Text)
 			if f.x+a.danmakuWidth(f.d.Text, f.n) <= 0 || f.x >= r.W {
@@ -1422,106 +2108,110 @@ func (a *app) danmakuLayer(c *ui.Context, key string, moving bool, fly func(w, h
 // danmakuSettingsButton draws the compact gear trigger beside the 弹幕 chip
 // and rises a popover to tune speed, size, weight, stroke, opacity, and area live.
 func (a *app) danmakuSettingsButton(c *ui.Context, key string, open *bool, onOpen func()) {
-	b := iconButton(c.Key(key), iconSettings, 14, onOff(*open, vid.accent, ui.RGBA(255, 255, 255, 0.78)), "弹幕设置")
+	b := iconButton(c.Key(key), iconSettings, 14, onOff(*open, vid.accent, ui.RGBA(255, 255, 255, 0.78)), "弹幕设置").Tooltip(tl("弹幕设置"))
 	if b.Clicked() {
 		*open = !*open
 		if *open && onOpen != nil {
 			onOpen()
 		}
 	}
-	barMenu(c, key+"-menu", b, open, 268, func() {
-		st := a.danmakuStyle()
-		ui.Column(c).Padding(6, 8).Gap(9).Children(func() {
-			ui.Row(c).AlignItems(ui.Center).Children(func() {
-				ui.Text(c, tl("弹幕设置")).FontSize(13).FontWeight(700).TextColor(white).Grow(1)
-				if st != defaultDanmakuStyle {
-					r := ui.ButtonBase(c.Key(key + "-reset")).Height(22).PaddingX(7).Radius(6).Center().FocusRing(false).Label(tl("重置弹幕设置"))
-					if r.Hovered() {
-						r.Background(vid.hover)
+	barMenu(c, key+"-menu", b, open, 268, func() { a.danmakuSettingsPanel(c, key, open) })
+}
+
+// danmakuSettingsPanel is what 弹幕设置 tunes, shared by every mode's
+// popover; open is the popover it sits in, closed to manage 屏蔽词.
+func (a *app) danmakuSettingsPanel(c *ui.Context, key string, open *bool) {
+	st := a.danmakuStyle()
+	ui.Column(c).Padding(6, 8).Gap(9).Children(func() {
+		ui.Row(c).AlignItems(ui.Center).Children(func() {
+			ui.Text(c, tl("弹幕设置")).FontSize(13).FontWeight(700).TextColor(white).Grow(1)
+			if st != defaultDanmakuStyle {
+				r := ui.ButtonBase(c.Key(key + "-reset")).Height(22).PaddingX(7).Radius(6).Center().FocusRing(false).Label(tl("重置弹幕设置"))
+				if r.Hovered() {
+					r.Background(vid.hover)
+				}
+				r.Children(func() {
+					ui.Text(c, tl("重置")).FontSize(11.5).TextColor(vid.muted)
+				})
+				if r.Clicked() {
+					a.setDanmakuStyle(defaultDanmakuStyle)
+				}
+			}
+		})
+		dmOptionRow(c, key+"-stroke", "描边", dmStrokeChoices, st.Stroke, func(v string) {
+			st.Stroke = v
+			a.setDanmakuStyle(st)
+		})
+		ui.Column(c.Key(key + "-size")).Gap(5).Children(func() {
+			ui.Row(c).AlignItems(ui.Center).Gap(6).Children(func() {
+				ui.Text(c, tl("字号")).FontSize(11.5).FontWeight(600).TextColor(vid.muted).Grow(1)
+				ui.Text(c, strconv.Itoa(int(st.Size))).FontSize(11.5).TextColor(vid.text)
+				bold := st.Weight >= dmWeightBold
+				if dmToggle(c, key+"-bold", "粗体", "字重：粗体", bold).Clicked() {
+					if bold {
+						st.Weight = dmWeightNormal
+					} else {
+						st.Weight = dmWeightBold
 					}
-					r.Children(func() {
-						ui.Text(c, tl("重置")).FontSize(11.5).TextColor(vid.muted)
-					})
-					if r.Clicked() {
-						a.setDanmakuStyle(defaultDanmakuStyle)
-					}
+					a.setDanmakuStyle(st)
 				}
 			})
-			dmOptionRow(c, key+"-stroke", "描边", dmStrokeChoices, st.Stroke, func(v string) {
-				st.Stroke = v
+			size := float64(st.Size)
+			if dmSlider(c, key+"-size", "弹幕字号", &size, dmMinSize, dmMaxSize, 1) {
+				st.Size = float32(size)
 				a.setDanmakuStyle(st)
-			})
-			ui.Column(c.Key(key + "-size")).Gap(5).Children(func() {
-				ui.Row(c).AlignItems(ui.Center).Gap(6).Children(func() {
-					ui.Text(c, tl("字号")).FontSize(11.5).FontWeight(600).TextColor(vid.muted).Grow(1)
-					ui.Text(c, strconv.Itoa(int(st.Size))).FontSize(11.5).TextColor(vid.text)
-					bold := st.Weight >= dmWeightBold
-					if dmToggle(c, key+"-bold", "粗体", "字重：粗体", bold).Clicked() {
-						if bold {
-							st.Weight = dmWeightNormal
-						} else {
-							st.Weight = dmWeightBold
-						}
-						a.setDanmakuStyle(st)
-					}
-				})
-				size := float64(st.Size)
-				if dmSlider(c, key+"-size", "弹幕字号", &size, dmMinSize, dmMaxSize, 1) {
-					st.Size = float32(size)
+			}
+		})
+		var overBars func() // where danmakuBand places the comments: B站's, 人人's and MyTV's wide pictures
+		if a.mode == modeBili || a.mode == modeRenren || a.mode == modeTVBox || a.mode.isPlugin() {
+			overBars = func() {
+				if dmToggle(c, key+"-over-bars", "占上方黑边", "弹幕占用画面上方黑边", a.dmOverBars).Clicked() {
+					a.dmOverBars = !a.dmOverBars
+				}
+			}
+		}
+		for _, r := range []struct {
+			key, title, label string
+			v                 *float32
+			lo, hi, step      float64
+			text              func(float32) string
+			extra             func() // beside the value
+		}{
+			{"-opacity", "不透明度", "弹幕不透明度", &st.Opacity, dmMinOpacity, 1, 0.05, dmPercent, nil},
+			{"-area", "显示区域", "弹幕显示区域", &st.Area, dmMinArea, 1, 0.05, dmPercent, overBars},
+		} {
+			ui.Column(c.Key(key + r.key)).Gap(5).Children(func() {
+				dmSliderTitle(c, r.title, r.text(*r.v), r.extra)
+				v := float64(*r.v)
+				if dmSlider(c, key+r.key, r.label, &v, r.lo, r.hi, r.step) {
+					*r.v = float32(v)
 					a.setDanmakuStyle(st)
 				}
 			})
-			var overBars func() // where danmakuBand places the comments: B站's and 人人's wide pictures
-			if a.mode == modeBili || a.mode == modeRenren || a.mode.isPlugin() {
-				overBars = func() {
-					if dmToggle(c, key+"-over-bars", "占上方黑边", "弹幕占用画面上方黑边", a.dmOverBars).Clicked() {
-						a.dmOverBars = !a.dmOverBars
-					}
-				}
+		}
+		ui.Column(c.Key(key + "-speed")).Gap(5).Children(func() {
+			dmSliderTitle(c, "速度", strconv.FormatFloat(st.Speed, 'f', -1, 64)+"x", nil)
+			if dmSlider(c, key+"-speed", "弹幕速度", &st.Speed, dmMinSpeed, dmMaxSpeed, 0.05) {
+				a.setDanmakuStyle(st)
 			}
-			for _, r := range []struct {
-				key, title, label string
-				v                 *float32
-				lo, hi, step      float64
-				text              func(float32) string
-				extra             func() // beside the value
-			}{
-				{"-opacity", "不透明度", "弹幕不透明度", &st.Opacity, dmMinOpacity, 1, 0.05, dmPercent, nil},
-				{"-area", "显示区域", "弹幕显示区域", &st.Area, dmMinArea, 1, 0.05, dmPercent, overBars},
-			} {
-				ui.Column(c.Key(key + r.key)).Gap(5).Children(func() {
-					dmSliderTitle(c, r.title, r.text(*r.v), r.extra)
-					v := float64(*r.v)
-					if dmSlider(c, key+r.key, r.label, &v, r.lo, r.hi, r.step) {
-						*r.v = float32(v)
-						a.setDanmakuStyle(st)
-					}
-				})
+		})
+		ui.Text(c, tl("倍速播放时自动保持弹幕阅读速度")).FontSize(11).TextColor(vid.faint)
+		ui.Row(c.Key(key + "-filter")).Gap(6).AlignItems(ui.Center).Children(func() {
+			ui.Text(c, tl("过滤")).FontSize(11.5).FontWeight(600).TextColor(vid.muted).Grow(1)
+			if dmToggle(c, key+"-merge", "合并重复", "合并重复弹幕", !a.dmMergeOff).Clicked() {
+				a.dmMergeOff = !a.dmMergeOff
 			}
-			ui.Column(c.Key(key + "-speed")).Gap(5).Children(func() {
-				dmSliderTitle(c, "速度", strconv.FormatFloat(st.Speed, 'f', -1, 64)+"x", nil)
-				if dmSlider(c, key+"-speed", "弹幕速度", &st.Speed, dmMinSpeed, dmMaxSpeed, 0.05) {
-					a.setDanmakuStyle(st)
-				}
-			})
-			ui.Text(c, tl("倍速播放时自动保持弹幕阅读速度")).FontSize(11).TextColor(vid.faint)
-			ui.Row(c.Key(key + "-filter")).Gap(6).AlignItems(ui.Center).Children(func() {
-				ui.Text(c, tl("过滤")).FontSize(11.5).FontWeight(600).TextColor(vid.muted).Grow(1)
-				if dmToggle(c, key+"-merge", "合并重复", "合并重复弹幕", !a.dmMergeOff).Clicked() {
-					a.dmMergeOff = !a.dmMergeOff
-				}
-				if !a.dmMergeOff && dmToggle(c, key+"-merge-text", "同色括号", "合并计数显示为同色括号", a.dmMergeText).Clicked() {
-					a.dmMergeText = !a.dmMergeText
-				}
-				block := "屏蔽词"
-				if n := len(a.dmBlock); n > 0 {
-					block += " " + strconv.Itoa(n)
-				}
-				if dmToggle(c, key+"-block", block, "管理屏蔽词", len(a.dmBlock) > 0).Clicked() {
-					*open = false
-					a.openSettings(settingsWatch)
-				}
-			})
+			if !a.dmMergeOff && dmToggle(c, key+"-merge-text", "同色括号", "合并计数显示为同色括号", a.dmMergeText).Clicked() {
+				a.dmMergeText = !a.dmMergeText
+			}
+			block := "屏蔽词"
+			if n := len(a.dmBlock); n > 0 {
+				block += " " + strconv.Itoa(n)
+			}
+			if dmToggle(c, key+"-block", block, "管理屏蔽词", len(a.dmBlock) > 0).Clicked() {
+				*open = false
+				a.openSettings(settingsWatch)
+			}
 		})
 	})
 }

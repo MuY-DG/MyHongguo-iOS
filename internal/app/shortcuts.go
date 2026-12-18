@@ -9,6 +9,8 @@ import (
 	"time"
 
 	"github.com/egoist/mygo/ui"
+
+	"douyin/internal/plugin"
 )
 
 // The players' keys are Douyin's web player's, as its list under ? has them
@@ -32,6 +34,7 @@ const (
 	scopeHG                         // 红果短剧's episodes
 	scopeBili                       // MyBili's videos and live rooms
 	scopeFanqie                     // 番茄小说阅读
+	scopeSearch                     // the window outside the Fanqie reader
 	scopeWindow                     // the window, whatever it shows: 循环切换模式
 	scopeGlobal                     // system wide, the app focused or not: 老板键
 )
@@ -43,7 +46,7 @@ func (s keyScope) overlaps(o keyScope) bool {
 	if s == scopeFanqie || o == scopeFanqie {
 		return false
 	}
-	return s == scopePlayer || o == scopePlayer ||
+	return s == scopeSearch || o == scopeSearch || s == scopePlayer || o == scopePlayer ||
 		s == scopeDouyin && o == scopeDouyinOnly || s == scopeDouyinOnly && o == scopeDouyin
 }
 
@@ -53,6 +56,7 @@ const (
 	actPlayPause keyActionID = iota
 	actSeekBack
 	actSeekForward
+	actSeekStart
 	actClear
 	actFullscreen
 	actTheater
@@ -63,6 +67,7 @@ const (
 	actSpeedReset
 	actLike
 	actComments
+	actCommentFind
 	actCollect
 	actAuthor
 	actFollow
@@ -75,6 +80,8 @@ const (
 	actRecommend
 	actRotateVideo
 	actResetRotation
+	actMirrorH
+	actMirrorV
 	actHGNextDrama
 	actHGFavorite
 	actHGEpisodes
@@ -99,6 +106,7 @@ const (
 	actBiliPrev
 	actBiliNext
 	actBiliBack
+	actBiliAutoNext
 	actFQPrevChapter
 	actFQNextChapter
 	actFQPrevPage
@@ -107,7 +115,16 @@ const (
 	actFQBookmark
 	actFQTTSToggle
 	actFQFind
+	actFQComments
+	actFQParaBubbles
 	actStealth
+	actGlobalPlay
+	actFocusSearch
+	actPrev
+	actNext
+	actAppMute
+	actGlobalMute
+	actVideoMute
 	actCount
 	actNone keyActionID = -1
 )
@@ -136,14 +153,23 @@ var keyActions = [actCount]keyAction{
 	actPlayPause:   {"playPause", scopePlayer, "播放/暂停", key1(ui.KeySpace), nil},
 	actSeekBack:    {"seekBack", scopePlayer, "后退 5 秒，按住连续后退", []keyCombo{{0, ui.KeyLeft}, {0, ui.KeyA}}, nil},
 	actSeekForward: {"seekForward", scopePlayer, "前进 5 秒，按住 2 倍速播放", []keyCombo{{0, ui.KeyRight}, {0, ui.KeyD}}, nil},
-	actClear:       {"clear", scopePlayer, "清屏", key1(ui.KeyJ), func(a *app, _ *slot) { a.setClear(!a.clear) }},
-	actFullscreen:  {"fullscreen", scopePlayer, "全屏", key1(ui.KeyH), func(a *app, _ *slot) { a.toggleFullScreen() }},
-	actTheater:     {"theater", scopePlayer, "网页全屏", key1(ui.KeyY), func(a *app, _ *slot) { a.toggleTheater() }},
-	actVolumeUp:    {"volumeUp", scopePlayer, "增大音量", []keyCombo{{ui.Shift, ui.KeyEqual}}, func(a *app, _ *slot) { a.nudgeVolume(0.1) }},
-	actVolumeDown:  {"volumeDown", scopePlayer, "减小音量", []keyCombo{{ui.Shift, ui.KeyMinus}}, func(a *app, _ *slot) { a.nudgeVolume(-0.1) }},
-	actSpeedUp:     {"speedUp", scopePlayer, "加速", key1(ui.KeyBracketRight), func(a *app, _ *slot) { a.nudgeSpeed(1) }},
-	actSpeedDown:   {"speedDown", scopePlayer, "减速", key1(ui.KeyBracketLeft), func(a *app, _ *slot) { a.nudgeSpeed(-1) }},
-	actSpeedReset:  {"speedReset", scopePlayer, "恢复 1 倍速", key1(ui.KeyBackslash), func(a *app, _ *slot) { a.resetSpeed() }},
+	actSeekStart:   {"seekStart", scopePlayer, "回到开头", key1(ui.Key0), nil},
+	// stepKeys takes them: each mode steps its own way (#973).
+	actPrev: {"prev", scopePlayer, "上一个视频 / 上一集", []keyCombo{{0, ui.KeyUp}, {0, ui.KeyW}}, nil},
+	actNext: {"next", scopePlayer, "下一个视频 / 下一集", []keyCombo{{0, ui.KeyDown}, {0, ui.KeyS}}, nil},
+	actClear: {"clear", scopePlayer, "清屏", key1(ui.KeyJ), func(a *app, _ *slot) {
+		a.setClear(!a.clear)
+		if a.clear {
+			a.biliCloseChapters()
+		}
+	}},
+	actFullscreen: {"fullscreen", scopePlayer, "全屏", key1(ui.KeyH), func(a *app, _ *slot) { a.toggleFullScreen() }},
+	actTheater:    {"theater", scopePlayer, "网页全屏", key1(ui.KeyY), func(a *app, _ *slot) { a.toggleTheater() }},
+	actVolumeUp:   {"volumeUp", scopePlayer, "增大音量", []keyCombo{{ui.Shift, ui.KeyEqual}}, func(a *app, _ *slot) { a.nudgeVolume(a.volumeKeyDelta()) }},
+	actVolumeDown: {"volumeDown", scopePlayer, "减小音量", []keyCombo{{ui.Shift, ui.KeyMinus}}, func(a *app, _ *slot) { a.nudgeVolume(-a.volumeKeyDelta()) }},
+	actSpeedUp:    {"speedUp", scopePlayer, "加速", key1(ui.KeyBracketRight), func(a *app, _ *slot) { a.nudgeSpeed(1) }},
+	actSpeedDown:  {"speedDown", scopePlayer, "减速", key1(ui.KeyBracketLeft), func(a *app, _ *slot) { a.nudgeSpeed(-1) }},
+	actSpeedReset: {"speedReset", scopePlayer, "恢复 1 倍速", key1(ui.KeyBackslash), func(a *app, _ *slot) { a.resetSpeed() }},
 
 	actLike: {"like", scopeDouyin, "点赞", key1(ui.KeyZ), func(a *app, s *slot) {
 		if s.v.Live == nil {
@@ -157,7 +183,11 @@ var keyActions = [actCount]keyAction{
 		a.sendVideoFeedback(s, feedbackRecommend)
 	}},
 	actComments: {"comments", scopeDouyin, "打开/关闭评论", key1(ui.KeyX), func(a *app, s *slot) {
-		if a.isTikTok() && s.v.Live == nil && a.sheet != nil {
+		if s.v.Live != nil {
+			a.toggleLiveChat()
+			return
+		}
+		if a.isTikTok() && a.sheet != nil {
 			a.sheet = nil
 			return
 		}
@@ -196,15 +226,26 @@ var keyActions = [actCount]keyAction{
 			a.indicate("图文不支持弹幕", "")
 			return
 		}
-		a.dmOff = !a.dmOff
+		a.toggleStageDanmaku(a.shortMode())
 		if s.v.Live != nil {
 			s.clearDanmaku()
 		}
-		a.toast = onOff(a.dmOff, "已关闭弹幕", "已开启弹幕")
+		a.toast = onOff(a.dmShows(a.shortMode()), "已开启弹幕", "已关闭弹幕")
 	}},
+	// Shift+M as B 站's 静音, whose scope this one's leaves (#980).
+	actVideoMute: {"videoMute", scopeDouyin, "临时单视频静音 / 取消静音", []keyCombo{{ui.Shift, ui.KeyM}}, func(a *app, s *slot) { a.toggleVideoMute(s) }},
 
-	actRotateVideo:   {"rotateVideo", scopePlayer, "顺时针旋转画面 90°", key1(ui.KeyR), func(a *app, _ *slot) { a.videoRotation.rotate(false) }},
-	actResetRotation: {"resetRotation", scopePlayer, "画面回正", []keyCombo{{ui.Shift, ui.KeyR}}, func(a *app, _ *slot) { a.videoRotation.rotate(true) }},
+	actRotateVideo: {"rotateVideo", scopePlayer, "顺时针旋转画面 90°", key1(ui.KeyR), func(a *app, _ *slot) {
+		a.videoRotation.change(func(o *orientation) { o.turn(1) })
+	}},
+	actResetRotation: {"resetRotation", scopePlayer, "画面回正", []keyCombo{{ui.Shift, ui.KeyR}}, func(a *app, _ *slot) { a.videoRotation.change((*orientation).reset) }},
+	// Unbound: R and Shift+R are rotation's, and single letters are taken (#923).
+	actMirrorH: {"mirrorVideoH", scopePlayer, "水平镜像翻转", nil, func(a *app, _ *slot) {
+		a.videoRotation.change(func(o *orientation) { o.mirror(true) })
+	}},
+	actMirrorV: {"mirrorVideoV", scopePlayer, "垂直镜像翻转", nil, func(a *app, _ *slot) {
+		a.videoRotation.change(func(o *orientation) { o.mirror(false) })
+	}},
 
 	actHGComments:  {"hgComments", scopeHG, "打开/关闭评论", key1(ui.KeyX), func(a *app, _ *slot) { a.hgToggleComments(a.hg.player) }},
 	actHGNextDrama: {"hgNextDrama", scopeHG, "换一部（刷剧里的下一部，别处进入刷剧）", key1(ui.KeyN), func(a *app, _ *slot) { a.hgNextDrama() }},
@@ -231,6 +272,10 @@ var keyActions = [actCount]keyAction{
 	actBiliPrev:       {"biliPrev", scopeBili, "上一集 / 播放列表上一条", []keyCombo{{0, ui.KeyP}, {0, ui.KeyPageUp}}, func(a *app, _ *slot) { a.biliStepPart(-1) }},
 	actBiliNext:       {"biliNext", scopeBili, "下一集 / 播放列表下一条", []keyCombo{{0, ui.KeyN}, {0, ui.KeyPageDown}}, func(a *app, _ *slot) { a.biliStepPart(1) }},
 	actBiliBack:       {"biliBack", scopeBili, "返回上一页", biliDefaultBackKeys(), nil},
+	actBiliAutoNext: {"biliAutoNext", scopeBili, "自动连播（B 站）", []keyCombo{{ui.Shift, ui.KeyK}}, func(a *app, _ *slot) {
+		a.biliAutoNext = !a.biliAutoNext
+		a.toast = onOff(a.biliAutoNext, "已开启 B 站连播", "已关闭 B 站连播")
+	}},
 
 	actFQPrevChapter: {"fq_prev_chapter", scopeFanqie, "上一章", key1(ui.KeyBracketLeft), nil},
 	actFQNextChapter: {"fq_next_chapter", scopeFanqie, "下一章", key1(ui.KeyBracketRight), nil},
@@ -240,13 +285,22 @@ var keyActions = [actCount]keyAction{
 	actFQBookmark:    {"fq_bookmark", scopeFanqie, "添加/移除快速书签", key1(ui.KeyB), nil},
 	actFQTTSToggle:   {"fq_tts_toggle", scopeFanqie, "听书播放/暂停", key1(ui.KeyR), nil},
 	actFQFind:        {"fq_find", scopeFanqie, "书内查找", []keyCombo{{ui.Cmd, ui.KeyF}}, nil},
+	actFQComments:    {"fq_comments", scopeFanqie, "打开/收起评论面板", key1(ui.KeyC), nil},
+	actFQParaBubbles: {"fq_para_bubbles", scopeFanqie, "开启/关闭段评气泡", []keyCombo{{ui.Shift, ui.KeyC}}, nil},
 
-	actCycleMode: {"cycleMode", scopeWindow, "循环切换模式", key1(ui.KeyM), nil},
-	actSplit:     {"split", scopeWindow, "分屏：打开；主栏在播长视频时固定到分屏，否则退出分屏", key1(ui.KeyT), nil},
+	actCommentFind: {"commentFind", scopeDouyinOnly, "评论区查找", []keyCombo{{ui.Alt, ui.KeyD}}, nil},
+	actFocusSearch: {"focusSearch", scopeSearch, "聚焦搜索栏", []keyCombo{{ui.Cmd, ui.KeyF}}, nil},
+	actCycleMode:   {"cycleMode", scopeWindow, "循环切换模式", key1(ui.KeyM), nil},
+	actSplit:       {"split", scopeWindow, "分屏：打开；主栏在播长视频时固定到分屏，否则退出分屏", key1(ui.KeyT), nil},
 
 	// None by default: a key taken system wide is taken from every app.
-	actBoss:    {"boss", scopeGlobal, "老板键", nil, nil},
-	actStealth: {"stealth", scopeGlobal, "隐身模式", nil, nil}, // #370
+	actBoss:       {"boss", scopeGlobal, "老板键", nil, nil},
+	actStealth:    {"stealth", scopeGlobal, "隐身模式", nil, nil},           // #370
+	actGlobalPlay: {"globalPlay", scopeGlobal, "全局播放 / 暂停", nil, nil},   // #531
+	actGlobalMute: {"globalMute", scopeGlobal, "全局静音 / 取消静音", nil, nil}, // #981
+	// #981: the window's, wherever it is; none by default, so that it takes
+	// no key from anyone.
+	actAppMute: {"appMute", scopeWindow, "应用静音 / 取消静音", nil, nil},
 }
 
 // fixedKey is a key 快捷键 lists that cannot be bound elsewhere: one view
@@ -277,8 +331,6 @@ func reservedKey(k keyCombo) (string, bool) {
 		return "窗口快捷键", true
 	case slices.Contains(systemKeys, k):
 		return "系统快捷键", true
-	case k.mods == 0 && (k.key == ui.KeyUp || k.key == ui.KeyDown || k.key == ui.KeyW || k.key == ui.KeyS):
-		return "上一个/下一个", true
 	case k.mods == ui.Shift && k.key == ui.KeySlash:
 		return "快捷键列表", true
 	}
@@ -300,25 +352,25 @@ var keyGroups = []struct {
 	acts  []keyActionID
 }{
 	{"播放", []fixedKey{
-		{"↑ / ↓  或  W / S", "上一个/下一个（红果：上一集/下一集，刷剧里换一部或换一集）"},
 		{"?", "快捷键列表"},
-	}, []keyActionID{actPlayPause, actSeekBack, actSeekForward, actClear, actFullscreen, actTheater, actVolumeUp, actVolumeDown, actSpeedUp, actSpeedDown, actSpeedReset, actRotateVideo, actResetRotation}},
+		{onOff(runtime.GOOS == "darwin", "⌘ + 滚轮", "Ctrl + 滚轮"), "缩放画面（抖音与直播），放大后左键拖动画面"},
+	}, []keyActionID{actPrev, actNext, actPlayPause, actSeekBack, actSeekForward, actSeekStart, actClear, actFullscreen, actTheater, actVolumeUp, actVolumeDown, actSpeedUp, actSpeedDown, actSpeedReset, actRotateVideo, actResetRotation, actMirrorH, actMirrorV}},
 	{"窗口", []fixedKey{
 		{onOff(runtime.GOOS == "darwin", "⌘1 / ⌘2 / ⌘3 / ⌘4 / ⌘5 / ⌘6", "Ctrl + 1 / 2 / 3 / 4 / 5 / 6"), "切换短视频 / 红果短剧 / 视频社区 / 影视剧集 / 聚合直播 / 阅读听书（同组再按切换子频道）"},
 		{pinKeyName, "窗口置顶"},
 		{seeThroughKeyName, "置顶窗口和小窗更不透明 / 更透明（会先置顶）"},
 		{zoomKeyName, "放大 / 缩小 / 还原界面"},
-	}, []keyActionID{actCycleMode, actSplit, actBoss, actStealth}},
-	{"抖音 / TikTok", nil, []keyActionID{actLike, actComments, actCollect, actAuthor, actFollow, actLater, actDownload, actAutoNext, actDanmaku, actNotInterested, actRecommend}},
+	}, []keyActionID{actCycleMode, actFocusSearch, actSplit, actAppMute, actBoss, actStealth, actGlobalPlay, actGlobalMute}},
+	{"抖音 / TikTok", nil, []keyActionID{actLike, actComments, actCommentFind, actCollect, actAuthor, actFollow, actLater, actDownload, actAutoNext, actDanmaku, actVideoMute, actNotInterested, actRecommend}},
 	{"本地视频", nil, []keyActionID{actLocalCategory, actLocalTrash}},
 	{"红果短剧", nil, []keyActionID{actHGComments, actHGNextDrama, actHGFavorite, actHGEpisodes, actHGSeason, actHGDownload}},
 	{"哔哩哔哩", []fixedKey{{"F5", "刷新首页、动态等当前列表或搜索结果"}}, []keyActionID{
 		actBiliDrawer, actBiliFullscreen, actBiliTheater,
 		actBiliLike, actBiliTriple, actBiliCoin, actBiliFav,
 		actBiliDanmaku, actBiliMute, actBiliLater, actBiliFollow,
-		actBiliPrev, actBiliNext, actBiliBack,
+		actBiliPrev, actBiliNext, actBiliAutoNext, actBiliBack,
 	}},
-	{"番茄小说阅读", nil, []keyActionID{actFQPrevChapter, actFQNextChapter, actFQPrevPage, actFQNextPage, actFQTOC, actFQBookmark, actFQTTSToggle, actFQFind}},
+	{"番茄小说阅读", nil, []keyActionID{actFQPrevChapter, actFQNextChapter, actFQPrevPage, actFQNextPage, actFQTOC, actFQBookmark, actFQTTSToggle, actFQFind, actFQComments, actFQParaBubbles}},
 	{"聚合直播", []fixedKey{
 		{"1 / 2 / 3 / 4", "独听对应画面（其他画面静音，再按恢复）"},
 		{"M", "当前选中画面静音 / 恢复声音"},
@@ -496,14 +548,15 @@ func resolveKeys(overrides map[string]string) (b keyBindings) {
 	}
 	// Existing custom bindings take precedence over defaults added later.
 	for _, id := range []keyActionID{
-		actNotInterested, actRecommend, actRotateVideo, actResetRotation,
+		actSeekStart, actNotInterested, actRecommend, actRotateVideo, actResetRotation,
 		actHGNextDrama, actHGFavorite, actHGEpisodes, actHGSeason,
-		actCycleMode, actDownload, actLocalCategory, actLocalTrash, actSplit, actHGDownload,
+		actFocusSearch, actCommentFind, actCycleMode, actDownload, actLocalCategory, actLocalTrash, actSplit, actHGDownload,
 		actBiliFullscreen, actBiliTheater, actBiliLike, actBiliTriple,
 		actBiliCoin, actBiliFav, actBiliDanmaku, actBiliMute,
 		actBiliLater, actBiliFollow, actBiliPrev, actBiliNext, actBiliBack,
 		actFQPrevChapter, actFQNextChapter, actFQPrevPage, actFQNextPage,
-		actFQTOC, actFQBookmark, actFQTTSToggle, actFQFind,
+		actFQTOC, actFQBookmark, actFQTTSToggle, actFQFind, actFQComments, actFQParaBubbles,
+		actVideoMute,
 	} {
 		act := keyActions[id]
 		if _, configured := overrides[act.id]; !configured {
@@ -530,7 +583,7 @@ func (a *app) bound(id keyActionID) *boundKeys {
 
 var fqKeyActionIDs = []keyActionID{
 	actFQPrevChapter, actFQNextChapter, actFQPrevPage, actFQNextPage,
-	actFQTOC, actFQBookmark, actFQTTSToggle, actFQFind,
+	actFQTOC, actFQBookmark, actFQTTSToggle, actFQFind, actFQComments, actFQParaBubbles,
 }
 
 func (a *app) fqShortcutBound(k keyCombo) bool {
@@ -636,8 +689,13 @@ func (a *app) recordKey(ev ui.InputEvent) {
 	}
 	if keyActions[r.id].scope == scopeGlobal && !globalKeyOK(k) {
 		r.note = "老板键在别的程序里也生效，要带 " + modNames[0].label + "、" + modNames[1].label + " 或 " + modNames[3].label + "，或者用 F1～F12"
-		if r.id == actStealth {
+		switch r.id {
+		case actStealth:
 			r.note = "隐身模式在别的程序里也生效，要带 " + modNames[0].label + "、" + modNames[1].label + " 或 " + modNames[3].label + "，或者用 F1～F12"
+		case actGlobalPlay:
+			r.note = "全局播放 / 暂停在别的程序里也生效，要带 " + modNames[0].label + "、" + modNames[1].label + " 或 " + modNames[3].label + "，或者用 F1～F12"
+		case actGlobalMute:
+			r.note = "全局静音在别的程序里也生效，要带 " + modNames[0].label + "、" + modNames[1].label + " 或 " + modNames[3].label + "，或者用 F1～F12"
 		}
 		return
 	}
@@ -662,6 +720,169 @@ func (a *app) resetKeys() {
 	a.toast = "已恢复默认快捷键"
 }
 
+// keyPreset is a 「WASD 与方向键方案」 of 快捷键 (#1005): the keys of
+// presetActs, set at once.
+type keyPreset uint8
+
+const (
+	presetMerged keyPreset = iota // the defaults: WASD and the arrows alike step and seek
+	presetSplit                   // WASD step and seek, the arrows turn the volume and the speed
+	presetCustom                  // neither, as after one of their keys changed alone
+)
+
+var keyPresetLabels = [...]string{presetMerged: "默认（合并）", presetSplit: "分离", presetCustom: "自定义"}
+
+// presetActs are the actions a keyPreset binds.
+var presetActs = [...]keyActionID{actPrev, actNext, actSeekBack, actSeekForward, actVolumeUp, actVolumeDown, actSpeedDown, actSpeedUp}
+
+// splitLeads are presetSplit's WASD and arrows, one to an action.
+var splitLeads = map[keyActionID]ui.Key{
+	actPrev: ui.KeyW, actNext: ui.KeyS, actSeekBack: ui.KeyA, actSeekForward: ui.KeyD,
+	actVolumeUp: ui.KeyUp, actVolumeDown: ui.KeyDown, actSpeedDown: ui.KeyLeft, actSpeedUp: ui.KeyRight,
+}
+
+// presetKeys is the keys p binds each of presetActs to. presetSplit keeps
+// the defaults that are neither WASD nor an arrow, as Shift + = and [ ].
+func presetKeys(p keyPreset) map[keyActionID][]keyCombo {
+	lead := func(k keyCombo) bool {
+		for _, l := range splitLeads {
+			if k == (keyCombo{0, l}) {
+				return true
+			}
+		}
+		return false
+	}
+	out := map[keyActionID][]keyCombo{}
+	for _, id := range presetActs {
+		defaults := keyActions[id].keys
+		if p != presetSplit {
+			out[id] = defaults
+			continue
+		}
+		keys := []keyCombo{{0, splitLeads[id]}}
+		for _, k := range defaults {
+			if !lead(k) {
+				keys = append(keys, k)
+			}
+		}
+		out[id] = keys
+	}
+	return out
+}
+
+// keyPreset is the preset presetActs' keys are, presetCustom for neither.
+func (a *app) keyPreset() keyPreset {
+	for _, p := range []keyPreset{presetMerged, presetSplit} {
+		keys := presetKeys(p)
+		if !slices.ContainsFunc(presetActs[:], func(id keyActionID) bool { return !slices.Equal(a.bound(id).combos, keys[id]) }) {
+			return p
+		}
+	}
+	return presetCustom
+}
+
+// applyKeyPreset binds presetActs to p's keys, which every other action
+// they would clash with yields. The keys save as any bound in 快捷键 do,
+// each still free to change.
+func (a *app) applyKeyPreset(p keyPreset) {
+	b := a.snapshotBindings()
+	keys := presetKeys(p)
+	for _, id := range presetActs {
+		b[id] = bind(keys[id])
+	}
+	for _, id := range presetActs {
+		for _, k := range keys[id] {
+			for _, other := range keyOwners(&b, id, actNone, k) {
+				b[other] = bind(slices.DeleteFunc(slices.Clone(b[other].combos), func(c keyCombo) bool { return c == k }))
+			}
+		}
+	}
+	a.setKeyBindings(b)
+	a.keyRec = nil
+	a.toast = onOff(p == presetSplit, "已切换为分离方案：WASD 管播放，方向键管音量与倍速", "已切换为默认方案：WASD 与方向键同为切换与快退 / 快进")
+}
+
+func (a *app) searchKeys(c *ui.Context, textFocused bool) {
+	zoomed := a.split.on && !a.split.detached && a.split.zoomed
+	mode := a.mode
+	if zoomed {
+		mode = a.split.side
+	}
+	if mode == modeNone {
+		return
+	}
+	if mode == modeFanqie {
+		if top := a.fq.top(); top != nil && top.kind == fqPageReader {
+			return // The reader owns actFQFind.
+		}
+	}
+	if !zoomed && a.fqHosted() {
+		return // so does MyFanqie's reader on a reader plugin's page
+	}
+	if !zoomed && mode == modeDouyin {
+		a.commentFindKeys(c, textFocused)
+	}
+	for _, k := range a.bound(actFocusSearch).combos {
+		if textFocused && k.mods&(ui.Ctrl|ui.Alt|ui.Super) == 0 {
+			continue
+		}
+		c.OnShortcut(k.mods, k.key, func() {
+			if c.ShortcutRepeated() {
+				return
+			}
+			if zoomed && mode != modeFanqie {
+				p := &a.split.picker
+				p.open, p.tvTab = true, splitTVVod
+				p.searchBox.SelectAll(c)
+				return
+			}
+			a.focusSearch(c, mode)
+		})
+	}
+}
+
+func (a *app) focusSearch(c *ui.Context, mode appMode) {
+	var box *ui.Handle
+	switch mode {
+	case modeDouyin, modeTikTok:
+		box = &a.searchBox
+	case modeHongguo:
+		box = &a.hg.searchBox
+	case modeBili:
+		box = &a.bili.searchBox
+	case modeYouTube:
+		box = &a.yt.searchBox
+	case modeRenren:
+		box = &a.rr.searchBox
+	case modeTVBox:
+		box = &a.tv.searchBox
+	case modeFanqie:
+		box = &a.fq.searchBox
+	case modeLive:
+		a.ml.sidebarCollapsed = false
+		box = &a.ml.inputBox
+	case modeXimalaya:
+		box = &a.xm.searchBox
+	default:
+		p := a.activePlugin()
+		if p == nil || !p.hasCap(plugin.CapSearch) && !p.hasCap(plugin.CapAISearch) {
+			return
+		}
+		box = &p.searchBox
+	}
+	if a.theater || a.fullScreen() {
+		if mode == modeLive {
+			a.liveExitFullScreen()
+		} else {
+			a.setFullScreen(false)
+		}
+	}
+	if mode == modeBili && a.biliImmersiveStage(nil) {
+		a.bili.revealSearch = true
+	}
+	box.SelectAll(c)
+}
+
 // anyKeyDown reports whether a key of combos is held.
 func anyKeyDown(c *ui.Context, combos []keyCombo) bool {
 	for _, k := range combos {
@@ -672,27 +893,58 @@ func anyKeyDown(c *ui.Context, combos []keyCombo) bool {
 	return false
 }
 
-// wasd are the letters Douyin's web player takes as ↑ and ↓, though its list
-// under ? leaves them out.
-var wasd = map[ui.Key]ui.Key{ui.KeyUp: ui.KeyW, ui.KeyDown: ui.KeyS}
-
-// onArrow runs f on arrow, and on its letter in wasd too when typing cannot
-// take the letter.
-func onArrow(c *ui.Context, arrow ui.Key, letters bool, f func()) {
-	c.OnShortcut(0, arrow, f)
-	if letters {
-		c.OnShortcut(0, wasd[arrow], f)
+// stepKeys runs step(-1) on 上一个's keys and step(1) on 下一个's: ↑ or W
+// and ↓ or S by default, as Douyin's web player has them, though its list
+// under ? leaves the letters out. Callers register it only while no text
+// field, menu or dialog takes the keys (#973).
+func (a *app) stepKeys(c *ui.Context, step func(d int)) {
+	for _, s := range [...]struct {
+		id keyActionID
+		d  int
+	}{{actPrev, -1}, {actNext, 1}} {
+		for _, k := range a.bound(s.id).combos {
+			c.OnShortcut(k.mods, k.key, func() { step(s.d) })
+		}
 	}
 }
 
-// boostRate is what a held → plays at.
-const boostRate = 2
+// defaultBoostRate is what a held → plays at when unconfigured, and boostRates
+// are the selectable choices in 设置 → 播放 (#518).
+const defaultBoostRate = 2
 
-// forward is a key of 前进 (→ or D by default) held: let go of before the
-// keyboard repeats it, the video goes on 5 s; held on, it plays at boostRate
-// until let go of, as Douyin's.
+var boostRates = []float64{1.5, 2, 2.5, 3, 4}
+
+func normalizeBoostRate(r float64) float64 {
+	if slices.Contains(boostRates, r) {
+		return r
+	}
+	return defaultBoostRate
+}
+
+// boostRateValue returns the configured hold-forward playback speed, falling
+// back to defaultBoostRate when unset or outside boostRates.
+func (a *app) boostRateValue() float64 {
+	return normalizeBoostRate(a.settingsSave.boostRate)
+}
+
+func (a *app) setBoostRate(r float64) {
+	a.settingsSave.boostRate = normalizeBoostRate(r)
+	if a.fwd.boosted {
+		a.applyRate()
+	}
+}
+
+// boostHoldDelay is how long → must be held before entering boost playback,
+// independent of the OS keyboard repeat delay (#475).
+const boostHoldDelay = 300 * time.Millisecond
+
+// forward is a key of 前进 (→ or D by default) held: let go of before
+// boostHoldDelay, the video goes on 5 s; held past it, it plays at the
+// configured boost rate until let go of, as Douyin's.
 type forward struct {
 	held, boosted bool
+	fromPip       bool // only the window that received the press knows when it is released
+	downAt        time.Time
 	backAt        time.Time // ← held repeats a step back at most every backEvery
 }
 
@@ -703,11 +955,11 @@ func (a *app) rate() float64 {
 	return a.rateOf(a.mode)
 }
 
-// rateOf is what m's videos play at: its speed, or boostRate while → is held
-// over the mode showing, which the keys go to.
+// rateOf is what m's videos play at: its speed, or the configured boost rate
+// while → is held over the mode showing, which the keys go to.
 func (a *app) rateOf(m appMode) float64 {
 	if a.fwd.boosted && m == a.mode {
-		return boostRate
+		return a.boostRateValue()
 	}
 	return a.speedOf(m)
 }
@@ -724,46 +976,105 @@ func (a *app) shownVideo() *slot {
 	return p.list[p.idx]
 }
 
-// seekBy moves the video showing d on; nil without one that seeks.
-func (a *app) seekBy() func(d time.Duration) {
+// Capture playback state before seeking: a seek can finish a playing video
+// or clear its finished flag. Finished videos still accept ← and Home.
+func (a *app) seekBy() (seek func(time.Duration), canResume, finished bool) {
 	switch a.mode {
 	case modeDouyin, modeTikTok:
 		if s := a.shownVideo(); s != nil && s.v.Live == nil && !s.v.IsAlbum() {
-			return func(d time.Duration) { a.seek(s, s.at()+d) }
+			return func(d time.Duration) { a.seek(s, s.at()+d) }, a.paused && (s.dec != nil || s.live != nil), false
 		}
 	case modeHongguo:
 		if a.hgPlaying() && a.hg.player != nil {
 			hp := a.hg.player
-			return func(d time.Duration) { a.hgSeek(hp, hp.at()+d) }
+			return func(d time.Duration) { a.hgSeek(hp, hp.at()+d) }, hp.paused && hp.pl.vp != nil, hp.finished
 		}
 	case modeBili:
-		if a.biliPlaying() {
-			return a.biliSeekRelative
+		if a.biliPlaying() && a.bili.player != nil {
+			bp := a.bili.player
+			return a.biliSeekRelative, bp.paused && bp.pl.vp != nil, bp.finished
 		}
 	case modeYouTube:
 		if a.ytPlaying() && a.yt.player != nil {
-			return func(d time.Duration) { a.ytSeekRelative(d) }
+			yp := a.yt.player
+			return a.ytSeekRelative, yp.paused && yp.pl.vp != nil && !yp.isLive(), yp.finished
 		}
 	case modeRenren:
 		if a.rrPlaying() && a.rr.player != nil {
-			return func(d time.Duration) { a.rrSeekRelative(d) }
+			rp := a.rr.player
+			return a.rrSeekRelative, rp.paused && rp.pl.vp != nil, rp.finished
 		}
 	case modeTVBox:
 		if a.tvPlaying() && a.tv.player != nil {
-			return func(d time.Duration) { a.tvSeekRelative(d) }
+			tp := a.tv.player
+			return a.tvSeekRelative, tp.paused && tp.pl.vp != nil, tp.finished
 		}
 	case modeXimalaya:
 		if a.xmPlaying() {
-			return a.xmSeekRelative
+			xp := &a.xm.player
+			return a.xmSeekRelative, xp.paused && xp.audio != nil, xp.ended
 		}
 	default:
 		if a.mode.isPlugin() && a.pluginPlaying() {
 			if p := a.activePlugin(); p != nil && p.player != nil {
-				return func(d time.Duration) { a.pluginSeekRelative(d) }
+				pl := p.player
+				return a.pluginSeekRelative, pl.paused && pl.pl.vp != nil && !pl.isLive(), pl.finished
 			}
 		}
 	}
-	return nil
+	return nil, false, false
+}
+
+// seekStart runs only where seekBy enables the seek keys. Hold-to-boost can
+// start before the stream loads, but a jump needs a player ready to seek.
+func (a *app) seekStart(c *ui.Context, pip bool) {
+	switch a.mode {
+	case modeDouyin, modeTikTok:
+		s := a.shownVideo()
+		if s == nil || (s.dec == nil && s.live == nil) {
+			return
+		}
+		a.seek(s, 0)
+	case modeHongguo:
+		if a.hg.player.pl.vp == nil {
+			return
+		}
+		a.hgSeek(a.hg.player, 0)
+	case modeBili:
+		if a.bili.player == nil || a.bili.player.pl.vp == nil {
+			return
+		}
+		a.biliSeek(a.bili.player, 0)
+	case modeYouTube:
+		yp := a.yt.player
+		if yp.pl.vp == nil || yp.isLive() || yp.duration() <= 0 {
+			return
+		}
+		yp.jump(0)
+		a.ytCheckpoint()
+	case modeRenren:
+		if a.rr.player.pl.vp == nil {
+			return
+		}
+		a.rrSeek(a.rr.player, 0)
+	case modeTVBox:
+		if a.tv.player.live || a.tv.player.pl.vp == nil {
+			return
+		}
+		a.tvSeek(a.tv.player, 0)
+	case modeXimalaya:
+		a.xmSeek(0)
+	default:
+		p := a.activePlugin()
+		if p == nil || p.player == nil || p.player.pl.vp == nil || p.player.isLive() {
+			return
+		}
+		a.pluginSeek(p, p.player, 0)
+	}
+	a.indicate("回到开头", "00:00")
+	if pip { // The minimized main stage cannot draw the indicator.
+		a.indicatorElsewhere(c)
+	}
 }
 
 // pipActs are the player's keys 小窗 takes as well as the seek keys (#371):
@@ -771,38 +1082,62 @@ func (a *app) seekBy() func(d time.Duration) {
 // full screen in the main window, minimized behind it.
 var pipActs = map[keyActionID]bool{
 	actVolumeUp: true, actVolumeDown: true, actSpeedUp: true, actSpeedDown: true, actSpeedReset: true,
-	actClear: true, actDanmaku: true, actAutoNext: true, actHGNextDrama: true,
-	actBiliDanmaku: true, actBiliMute: true, actBiliPrev: true, actBiliNext: true,
+	actClear: true, actDanmaku: true, actAutoNext: true, actVideoMute: true, actHGNextDrama: true,
+	actBiliDanmaku: true, actBiliMute: true, actBiliPrev: true, actBiliNext: true, actBiliAutoNext: true,
 }
 
 // liveOwnActs are the player keys MyLive leaves to liveKeys or has no use
 // for: the sound is a cell's, R reloads a stream, a live stream has no speed.
 var liveOwnActs = map[keyActionID]bool{
 	actVolumeUp: true, actVolumeDown: true, actSpeedUp: true, actSpeedDown: true, actSpeedReset: true,
-	actRotateVideo: true, actResetRotation: true,
+	actRotateVideo: true, actResetRotation: true, actMirrorH: true, actMirrorV: true,
 }
 
 var xmVideoOnlyActs = map[keyActionID]bool{
-	actClear: true, actFullscreen: true, actTheater: true, actRotateVideo: true, actResetRotation: true,
+	actClear: true, actFullscreen: true, actTheater: true, actRotateVideo: true, actResetRotation: true, actMirrorH: true, actMirrorV: true,
 }
 
 // playerKeys registers the keys of the player showing unless blocked, as by
 // a dialog or a text field, and ends a held → once it is let go of. In 小窗
 // (pip) it registers pipActs alone.
 func (a *app) playerKeys(c *ui.Context, blocked, pip bool) {
-	seek := a.seekBy()
-	if a.fwd.held && !anyKeyDown(c, a.bound(actSeekForward).combos) {
-		switch {
-		case a.fwd.boosted:
-			a.fwd.boosted = false
-			a.applyRate()
-		case seek != nil:
-			seek(5 * time.Second)
-			a.indicate("快进", "+5秒")
+	seek, canResume, finished := a.seekBy()
+	keysBlocked := blocked || (a.fqBeside() && !a.split.detached && a.split.zoomed)
+	if a.fwd.held && (a.fwd.fromPip == pip || !a.pipOn) {
+		var resume func()
+		if canResume && !finished {
+			resume = a.playPause(false, false)
 		}
-		a.fwd.held = false
+		if !anyKeyDown(c, a.bound(actSeekForward).combos) {
+			switch {
+			case a.fwd.boosted:
+				a.fwd.boosted = false
+				a.applyRate()
+				a.redraw()
+			case seek != nil && !finished:
+				// Seek while paused so a tap near the end won't trigger auto-next.
+				seek(5 * time.Second)
+				if resume != nil {
+					resume()
+				}
+				a.indicate("快进", "+5秒")
+			}
+			a.fwd.held = false
+			a.fwd.downAt = time.Time{}
+		} else if !a.fwd.boosted && !keysBlocked && seek != nil && !finished {
+			if left := a.fwd.downAt.Add(boostHoldDelay).Sub(c.Now()); left <= 0 {
+				a.fwd.boosted = true
+				a.applyRate()
+				if resume != nil {
+					resume()
+				}
+				a.redraw()
+			} else {
+				c.After(left)
+			}
+		}
 	}
-	if blocked || (a.fqBeside() && !a.split.detached && a.split.zoomed) {
+	if keysBlocked {
 		return
 	}
 	if a.mode == modeBili && !pip && a.bili != nil && a.bili.top() != nil {
@@ -836,8 +1171,8 @@ func (a *app) playerKeys(c *ui.Context, blocked, pip bool) {
 	default:
 		return
 	}
-	if !pip {
-		c.OnShortcut(ui.Shift, ui.KeySlash, func() { a.openSettings(settingsKeys) })
+	if !pip && !slices.Contains(a.keyHintTriggers(), questionKey) { // else keyHintKeys takes it (#1004)
+		c.OnShortcut(questionKey.mods, questionKey.key, func() { a.openSettings(settingsKeys) })
 	}
 	if s != nil && len(s.photos()) > 1 { // the seek keys go through a 图文 post's pictures
 		for id, d := range map[keyActionID]int{actSeekBack: -1, actSeekForward: 1} {
@@ -854,7 +1189,7 @@ func (a *app) playerKeys(c *ui.Context, blocked, pip bool) {
 			active = a.canMarkNotInterested(s)
 		case actRecommend:
 			active = a.canRecommend(s)
-		case actRotateVideo, actResetRotation:
+		case actRotateVideo, actResetRotation, actMirrorH, actMirrorV:
 			active = a.videoRotation.player != nil
 		case actLocalCategory, actLocalTrash:
 			active = false // over a local video alone, below
@@ -876,6 +1211,13 @@ func (a *app) playerKeys(c *ui.Context, blocked, pip bool) {
 	if seek == nil {
 		return
 	}
+	for _, k := range a.bound(actSeekStart).combos {
+		c.OnShortcut(k.mods, k.key, func() {
+			if !c.ShortcutRepeated() {
+				a.seekStart(c, pip)
+			}
+		})
+	}
 	back := func() {
 		if now := time.Now(); !c.ShortcutRepeated() || now.Sub(a.fwd.backAt) >= backEvery {
 			a.fwd.backAt = now
@@ -887,12 +1229,11 @@ func (a *app) playerKeys(c *ui.Context, blocked, pip bool) {
 		c.OnShortcut(k.mods, k.key, back)
 	}
 	forward := func() {
-		switch {
-		case !c.ShortcutRepeated():
+		if !c.ShortcutRepeated() && !a.fwd.held {
 			a.fwd.held = true
-		case a.fwd.held && !a.fwd.boosted:
-			a.fwd.boosted = true
-			a.applyRate()
+			a.fwd.fromPip = pip
+			a.fwd.downAt = c.Now()
+			c.After(boostHoldDelay)
 		}
 	}
 	for _, k := range a.bound(actSeekForward).combos {
@@ -934,14 +1275,18 @@ func (a *app) playPause(blocked, shortVideoBlocked bool) func() {
 	return nil
 }
 
-// boostBadge shows over the video while a held → plays it at boostRate.
+// boostBadge shows over the video while a held → plays it at the configured boost rate.
 func (a *app) boostBadge(c *ui.Context) {
 	if !a.fwd.boosted {
 		return
 	}
-	ui.Row(c.Key("boost")).Absolute().Top(18).Left(0).Right(0).Justify(ui.Center).PassThrough().Children(func() {
-		ui.Row(c).Height(30).PaddingX(14).Radius(15).AlignItems(ui.Center).Background(ui.RGBA(0, 0, 0, 0.55)).Children(func() {
-			ui.Text(c, tl(fmt.Sprintf("%g 倍速播放中 ▸▸", float64(boostRate)))).FontSize(13).FontWeight(600).TextColor(white)
+	var top, height, pad, font float32 = 18, 30, 14, 13
+	if w, h := c.Size(); w < 300 || h < 250 {
+		top, height, pad, font = 8, 24, 8, 11
+	}
+	ui.Row(c.Key("boost")).Absolute().Top(top).Left(0).Right(0).Justify(ui.Center).PassThrough().ZIndex(20).Children(func() {
+		ui.Row(c).Height(height).PaddingX(pad).Radius(height / 2).AlignItems(ui.Center).Background(ui.RGBA(0, 0, 0, 0.55)).Children(func() {
+			ui.Text(c, tl(fmt.Sprintf("%g 倍速播放中 ▸▸", a.boostRateValue()))).FontSize(font).FontWeight(600).TextColor(white)
 		})
 	})
 }
@@ -1004,10 +1349,61 @@ func (a *app) resetSpeed() {
 	a.indicate("倍速", "1x")
 }
 
-// nudgeVolume turns the sound up or down by d, unmuted.
+const maxVolumeStep = 25
+
+// volumeStepOf is a saved 音量步进 in percent within 1–25; 0 is the default 10.
+func volumeStepOf(pct int) int {
+	if pct == 0 {
+		return 10
+	}
+	return min(maxVolumeStep, max(1, pct))
+}
+
+// volumeStep is how far the volume keys turn the sound.
+func (a *app) volumeStep() int { return volumeStepOf(a.volumeStepPct) }
+
+// wheelVolumeStep is how far a notch of the wheel turns the sound (#1000),
+// apart from the keys' step.
+func (a *app) wheelVolumeStep() int { return volumeStepOf(a.wheelStepPct) }
+
+func (a *app) volumeKeyDelta() float64 { return float64(a.volumeStep()) / 100 }
+
+// Detached players also use ↑/↓. In the grid and PiP the arrows navigate.
+func (a *app) volumeKeys(c *ui.Context, arrows bool, nudge func(float64)) {
+	up := func() { nudge(a.volumeKeyDelta()) }
+	down := func() { nudge(-a.volumeKeyDelta()) }
+	if arrows {
+		c.OnShortcut(0, ui.KeyUp, up)
+		c.OnShortcut(0, ui.KeyDown, down)
+	}
+	for _, k := range a.bound(actVolumeUp).combos {
+		c.OnShortcut(k.mods, k.key, up)
+	}
+	for _, k := range a.bound(actVolumeDown).combos {
+		c.OnShortcut(k.mods, k.key, down)
+	}
+}
+
+// Remove floating point drift at whole percentages without rounding away
+// the smaller deltas from a trackpad.
+func nudgedVolume(base, delta float64) float64 {
+	v := base + delta
+	if rounded := math.Round(v*100) / 100; math.Abs(v-rounded) < 1e-9 {
+		return rounded
+	}
+	return v
+}
+
+// nudgeVolume turns the sound up or down by d, unmuted. Under 全局静音 the
+// volume changes for after it, and the indicator says the sound stays off.
 func (a *app) nudgeVolume(d float64) {
-	a.setVolume(a.loudness()+d, false)
-	a.indicate("音量", fmt.Sprintf("%d%%", int(math.Round(a.loudness()*100))))
+	a.unmuteShownVideo() // #980: the video muted for itself has its sound back
+	base := a.volume
+	if a.muted {
+		base = 0
+	}
+	a.setVolume(nudgedVolume(base, d), false)
+	a.indicate(onOff(a.globalMute, "音量（已全局静音）", "音量"), fmt.Sprintf("%d%%", int(math.Round(a.volume*100))))
 }
 
 // indicatorFade is how long the stage's indicator takes to fade out.
@@ -1078,7 +1474,11 @@ func (a *app) indicatorElsewhere(c *ui.Context) {
 // (#130); Escape only leaves it.
 func (a *app) toggleTheater() {
 	if a.fullScreen() {
-		a.win.SetFullScreen(false)
+		if a.win != nil {
+			a.win.SetFullScreen(false)
+		} else {
+			a.winFS = false
+		}
 	}
 	a.theater = !a.theater || a.fullScreen()
 	if a.ytPlaying() {

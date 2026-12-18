@@ -10,6 +10,7 @@ import (
 
 	"douyin/internal/bili"
 	"douyin/internal/hg"
+	"douyin/internal/hub"
 	livepkg "douyin/internal/live"
 )
 
@@ -64,9 +65,11 @@ func (s *splitWinTestLiveService) ConnectDanmaku(ctx context.Context, _ livepkg.
 
 func (s *splitWinTestLiveService) CanSendDanmaku(livepkg.Platform) bool { return false }
 
-func (s *splitWinTestLiveService) SendDanmaku(context.Context, livepkg.Platform, string, string) error {
-	return nil
+func (s *splitWinTestLiveService) SendDanmaku(context.Context, livepkg.Platform, string, string) (livepkg.DanmakuMsg, error) {
+	return livepkg.DanmakuMsg{}, nil
 }
+
+func (s *splitWinTestLiveService) AccountFollows(context.Context) []livepkg.AccountFollows { return nil }
 
 func measureMainRoomSize(a *app, mainT *ui.Tester) (gotW, gotH float32) {
 	probe := ui.NewTester(func(c *ui.Context) {
@@ -76,6 +79,48 @@ func measureMainRoomSize(a *app, mainT *ui.Tester) (gotW, gotH float32) {
 	probe.Frame()
 	mainT.Frame()
 	return gotW, gotH
+}
+
+func TestSplitCloseMainKeepsLivePlayer(t *testing.T) {
+	for _, detached := range []bool{false, true} {
+		t.Run(onOff(detached, "detached", "docked"), func(t *testing.T) {
+			env := newMyLiveTestEnv(t)
+			a, tt := env.a, env.tt
+			a.switchMode(modeLive)
+			a.liveOpenRoomInSlot(0, livepkg.PlatformHuya, "660000", "", "", "", "")
+			env.settle()
+			live := env.lastPlayer()
+			a.splitOpen()
+			a.setSideVolume(0.37, true)
+			var main *fakeLiveVideoPlayer
+			if detached {
+				main = &fakeLiveVideoPlayer{playing: true}
+				a.cur().list[0].vp = main
+				a.detachSplitWindow()
+				tt = ui.NewTester(a.splitWindowView, 1024, 640)
+			} else {
+				a.newHGService = func(hg.Config) (hg.Service, error) { return newCLIHongguoService(nil, nil), nil }
+				a.openHGStream = a.openLiveStream
+				a.hgDirect = true
+				a.switchMode(modeHongguo)
+				a.hgOpenPlayer(hg.Series{ID: "s", Title: "短剧"}, []hg.Episode{{ID: "ep", Index: 1}}, 0)
+				env.settle()
+				main = a.hg.player.pl.vp.(*fakeLiveVideoPlayer)
+			}
+			tt.Frame()
+			shot(t, tt, onOff(detached, "detached.png", "docked.png"))
+			if err := tt.Click("关闭主栏"); err != nil {
+				t.Fatal(err)
+			}
+			env.settle()
+			if a.split.on || a.split.detached || a.split.side != modeNone || a.mode != modeLive || !main.isClosed() {
+				t.Fatalf("mode=%v split=%v detached=%v side=%v main closed=%v", a.mode, a.split.on, a.split.detached, a.split.side, main.isClosed())
+			}
+			if a.ml.cells[0].pl.vp != live || !live.Playing() || !a.muted || a.volume != 0.37 || env.backend.resolveCount(livepkg.PlatformHuya, "660000") != 1 {
+				t.Fatal("promoting the side lost playback or changed its audio")
+			}
+		})
+	}
 }
 
 func TestSplitWindowPopOutMyLiveAndBrowseDouyinOrBiliFullWidth(t *testing.T) {
@@ -272,6 +317,12 @@ func TestSplitWindowControlsShortcutsIndependentAudioSwapDockModalIsolationAndCl
 		t.Fatalf("after wheel: sideVolume=%v mainVolume=%v, want (0.6, 0.8)", a.sideVolume(), a.volume)
 	}
 
+	a.volumeStepPct = 3
+	secT.Key(ui.Shift, ui.KeyEqual)
+	if a.sideVolume() != .63 || a.volume != .8 {
+		t.Fatalf("3%% step: side=%g main=%g", a.sideVolume(), a.volume)
+	}
+
 	// Pin (置顶) and Fullscreen (F / H / double-click / Escape) in secondary window.
 	if err := secT.Click("置顶"); err != nil {
 		t.Fatalf("Click(置顶): %v", err)
@@ -423,19 +474,26 @@ func TestSplitWindowBrandMenuDirectOpenAndFanqieNarrowMainWindow(t *testing.T) {
 	secT := ui.NewTester(a.splitWindowView, 1024, 640)
 	mainT.Frame()
 
-	// Open Brand Menu on MyDouyin and open MyLive directly in the secondary window via "在副屏窗口打开 MyLive".
+	// Open Brand Menu on MyDouyin: per-mode popout icons are omitted so only the
+	// dedicated bottom action opens the secondary window.
 	if err := mainT.Click("切换模式"); err != nil {
 		t.Fatalf("Click(切换模式): %v", err)
 	}
 	mainT.Frame()
-	if err := mainT.Click("在副屏窗口打开 MyLive"); err != nil {
-		t.Fatalf("Click(在副屏窗口打开 MyLive): %v", err)
+	shot(t, mainT, "brand-menu-clean.png")
+	for _, gone := range []string{"在副屏窗口打开 MyLive", "在副屏窗口打开 MyHongguo", "在副屏窗口打开 MyBili"} {
+		if _, ok := mainT.Access(gone); ok {
+			t.Fatalf("brand menu should not render per-mode popout button %q", gone)
+		}
+	}
+	if err := mainT.Click("副屏独立窗口"); err != nil {
+		t.Fatalf("Click(副屏独立窗口): %v", err)
 	}
 	mainT.Frame()
 	secT.Frame()
 
-	if a.mode != modeDouyin || !a.split.on || !a.split.detached || a.split.side != modeLive {
-		t.Fatalf("after brand menu popout: main=%v on=%v detached=%v side=%v", a.mode, a.split.on, a.split.detached, a.split.side)
+	if a.mode != modeDouyin || !a.split.on || !a.split.detached || a.split.side == modeNone {
+		t.Fatalf("after brand menu 副屏独立窗口: main=%v on=%v detached=%v side=%v", a.mode, a.split.on, a.split.detached, a.split.side)
 	}
 
 	// Pop out MyBili video from main window into secondary window -> main returns to MyDouyin at 100% width.
@@ -490,5 +548,88 @@ func TestSplitWindowBrandMenuDirectOpenAndFanqieNarrowMainWindow(t *testing.T) {
 	mainT.Frame()
 	if a.split.on || a.split.detached {
 		t.Fatalf("after badge 关闭副窗: on=%v detached=%v, want (false, false)", a.split.on, a.split.detached)
+	}
+}
+
+func TestSplitWindowPickerMatchesMainScreenScaleAndAlignment(t *testing.T) {
+	var feed []hg.Series
+	for i := range 10 {
+		feed = append(feed, hg.Series{
+			ID:       "hg-feed-" + string(rune('a'+i)),
+			Title:    "测试短剧标题 " + string(rune('A'+i)) + "：对齐主屏展示尺寸",
+			Category: "古装 · 逆袭",
+			CoverURL: "poster:" + coverHues[i%len(coverHues)],
+		})
+	}
+	svc := &playerStubHGService{stubHGService: stubHGService{
+		discoverFn: func(context.Context, string, string) (hg.Page[hg.Series], error) {
+			return hg.Page[hg.Series]{Items: feed}, nil
+		},
+	}}
+	a, _, _, _ := newHGPlayerTestEnv(t, svc, time.Minute)
+	a.openHubLog()
+	for i := range 6 {
+		a.recordItem(hub.Item{
+			Source:    hub.Hongguo,
+			ID:        "hg-seen-" + string(rune('a'+i)),
+			Title:     "最近观看短剧 " + string(rune('1'+i)),
+			Cover:     "poster:" + coverHues[(i+3)%len(coverHues)],
+			Episode:   2 + i,
+			Duration:  2 * time.Minute,
+			Progress:  45 * time.Second,
+			WatchedAt: time.Now().Add(time.Duration(i) * time.Minute),
+		})
+	}
+	a.ensureHG().img.fetch = fakeCover
+	a.openSplitWindow(modeHongguo)
+
+	secT := ui.NewTester(a.splitWindowView, 1024, 640)
+	waitUntil(t, a, secT, "detached hongguo picker", func() bool { return secT.HasText(feed[0].Title) })
+	waitUntil(t, a, secT, "detached hongguo covers", func() bool { return coversIn(a.hg.img) })
+	shotThemes(t, a, secT, "split-window-hongguo", nil)
+
+	recent0, ok := secT.Find("最近观看短剧 6")
+	if !ok {
+		t.Fatalf("missing recent shelf item: %v", secT.Texts())
+	}
+	feed0, ok := secT.Find(feed[0].Title)
+	if !ok {
+		t.Fatalf("missing feed grid item: %v", secT.Texts())
+	}
+	if feed0.W < 170 {
+		t.Fatalf("detached portrait tile width = %.1f, want >= 170 (main-screen scale)", feed0.W)
+	}
+	if math.Abs(float64(recent0.W-feed0.W)) > 1 || math.Abs(float64(recent0.X-feed0.X)) > 1 {
+		t.Fatalf("recent shelf tile (X=%.1f W=%.1f) does not align with feed grid tile (X=%.1f W=%.1f)", recent0.X, recent0.W, feed0.X, feed0.W)
+	}
+
+	// Verify 16:9 wide cards (MyBili) in the detached 1024px secondary window also match main-screen scale.
+	var vids []bili.Video
+	for i := range 6 {
+		v := bili.Video{
+			BVID:     "BV100" + string(rune('0'+i)),
+			Title:    "宽屏视频 " + string(rune('A'+i)) + "：副屏对齐主屏展示测试",
+			Cover:    "wide:" + coverHues[i%len(coverHues)],
+			Duration: time.Duration(180+i*45) * time.Second,
+		}
+		v.Owner.Name = "测试UP主"
+		vids = append(vids, v)
+	}
+	a.newBiliService = func(bili.Config) bili.Service {
+		return &stubBiliService{recommendFn: func(context.Context, int) ([]bili.Video, error) { return vids, nil }}
+	}
+	a.splitSetSide(modeBili)
+	a.ensureBili().img.fetch = fakeCover
+	secT.Frame()
+	waitUntil(t, a, secT, "detached bili picker", func() bool { return secT.HasText(vids[0].Title) })
+	waitUntil(t, a, secT, "detached bili covers", func() bool { return coversIn(a.bili.img) })
+	shotThemes(t, a, secT, "split-window-bili", nil)
+
+	bili0, ok := secT.Find(vids[0].Title)
+	if !ok {
+		t.Fatalf("missing bili feed item: %v", secT.Texts())
+	}
+	if bili0.W < 260 {
+		t.Fatalf("detached 16:9 tile width = %.1f, want >= 260 (main-screen scale)", bili0.W)
 	}
 }

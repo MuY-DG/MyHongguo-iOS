@@ -90,9 +90,11 @@ object CoreRuntime {
     }
 
     /** The device line of [previousCrash]: what an issue about a crash on start needs to name. */
-    fun deviceLine(context: Context): String =
-        "Android ${Build.VERSION.RELEASE}（API ${Build.VERSION.SDK_INT}）· ${File(context.applicationInfo.nativeLibraryDir).name}" +
+    fun deviceLine(context: Context): String {
+        val abi = runningAbi(context).orEmpty()
+        return "Android ${Build.VERSION.RELEASE}（API ${Build.VERSION.SDK_INT}）· $abi" +
             " · ${Build.MANUFACTURER} ${Build.MODEL} · ${BuildConfig.VERSION_NAME}"
+    }
 
     fun parse(raw: String): CoreStart {
         val endpoint = runCatching { CoreJson.decodeFromString(CoreEndpoint.serializer(), raw) }

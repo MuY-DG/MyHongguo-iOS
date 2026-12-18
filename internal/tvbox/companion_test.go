@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"debug/elf"
 	"debug/pe"
 	"encoding/binary"
 	"encoding/hex"
@@ -22,6 +23,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -127,6 +129,14 @@ func spiderReplyFor(req map[string]string) string {
 	case "categoryContent":
 		return okData(`{"page":1,"pagecount":3,"list":[{"vod_id":"c1","vod_name":"分类片"}]}`)
 	case "detailContent":
+		if req["id"] == "disk" {
+			return okData(`{"list":[{"vod_id":"disk","vod_name":"火旺",` +
+				`"vod_play_from":"夸克原画#0102$$$夸克原画#0103$$$夸克智#0102$$$夸克智#0103$$$百度原画#0102",` +
+				`"vod_play_url":"[1.13GB] E01.iso$q1#[1.71GB] E02.iso$q2#[1.71GB] E03.iso$q3$$$E01.iso$q4$$$E01.iso$t1$$$E01.iso$t4$$$E01.iso$b1"}]}`)
+		}
+		if req["id"] == "pending" {
+			return okData(`{"list":[{"vod_id":"pending","vod_play_from":"夸克原画#0102$$$百度原画#0103","vod_play_url":""}]}`)
+		}
 		return okData(`{"list":[{"vod_id":"` + req["id"] + `","vod_name":"详情片","vod_play_from":"夸克$$$线路2",` +
 			`"vod_play_url":"第1集$ep1#第2集$ep2$$$正片$ep3"}]}`)
 	case "searchContent":
@@ -252,6 +262,36 @@ func TestCompanionLoadConfigType3(t *testing.T) {
 	}
 }
 
+func TestCompanionNetdiskDetail(t *testing.T) {
+	fake := newFakeCompanion(t)
+	c := newCompanionClient(t, Config{})
+	c.ConfigureCompanion("", "", fake.srv.URL)
+	ctx := context.Background()
+	d, err := c.Detail(ctx, spiderSite, "disk")
+	if err != nil || len(d.Routes) != 5 || len(d.Routes[0].Episodes) != 3 || d.Routes[0].Episodes[1].Name != "[1.71GB] E02.iso" {
+		t.Fatalf("detail = %+v, %v", d, err)
+	}
+	if req := fake.lastCall("detailContent"); req["timeoutMs"] != "45000" {
+		t.Fatalf("detail timeout too short for QR login: %v", req["timeoutMs"])
+	}
+	for i, flag := range []string{"夸克原画#0102", "夸克原画#0103", "夸克智#0102", "夸克智#0103", "百度原画#0102"} {
+		r := d.Routes[i]
+		if r.Flag != flag || len(r.Episodes) == 0 {
+			t.Fatalf("route %d = %+v", i, r)
+		}
+	}
+	if _, err := c.Play(ctx, spiderSite, d.Routes[0].Flag, d.Routes[0].Episodes[1].URL); err != nil {
+		t.Fatal(err)
+	}
+	if req := fake.lastCall("playerContent"); req["flag"] != "夸克原画#0102" || req["id"] != "q2" {
+		t.Fatalf("wrong player request: %v", req)
+	}
+	d, err = c.Detail(ctx, spiderSite, "pending")
+	if err != nil || len(d.Routes) != 2 || d.Routes[1].Flag != "百度原画#0103" || len(d.Routes[0].Episodes) != 0 {
+		t.Fatalf("missing pending routes: %+v, %v", d, err)
+	}
+}
+
 func TestCompanionSpiderRPC(t *testing.T) {
 	fake := newFakeCompanion(t)
 	c := newCompanionClient(t, Config{})
@@ -268,7 +308,7 @@ func TestCompanionSpiderRPC(t *testing.T) {
 	}
 	call := fake.lastCall("homeContent")
 	if call["siteKey"] != "wogg" || call["api"] != "csp_Wogg" || call["ext"] != `{"a":1}` || call["jar"] != spiderSite.Jar ||
-		call["filter"] != "true" || call["rpcId"] == "" || call["timeoutMs"] != "25000" {
+		call["filter"] != "true" || call["rpcId"] == "" || call["timeoutMs"] != "90000" {
 		t.Fatalf("homeContent request = %v", call)
 	}
 	if fake.lastCall("homeVideoContent") == nil {
@@ -279,7 +319,7 @@ func TestCompanionSpiderRPC(t *testing.T) {
 	if err != nil || len(page.Items) != 1 || !page.HasMore || page.PageCount != 3 {
 		t.Fatalf("category = %+v, %v", page, err)
 	}
-	if call := fake.lastCall("categoryContent"); call["tid"] != "1" || call["pg"] != "2" || call["filter"] != "true" || call["extend"] != `{"year":"2024"}` {
+	if call := fake.lastCall("categoryContent"); call["tid"] != "1" || call["pg"] != "2" || call["filter"] != "true" || call["extend"] != `{"year":"2024"}` || call["timeoutMs"] != "25000" {
 		t.Fatalf("categoryContent request = %v", call)
 	}
 
@@ -306,7 +346,7 @@ func TestCompanionSpiderRPC(t *testing.T) {
 		len(play.Subs) != 1 || play.Subs[0].Name != "中字" {
 		t.Fatalf("play = %+v", play)
 	}
-	if call := fake.lastCall("playerContent"); call["flag"] != "夸克" || call["id"] != "ep1" {
+	if call := fake.lastCall("playerContent"); call["flag"] != "夸克" || call["id"] != "ep1" || call["timeoutMs"] != "45000" {
 		t.Fatalf("playerContent request = %v", call)
 	}
 
@@ -533,6 +573,107 @@ func TestParseEnginePackage(t *testing.T) {
 			t.Fatalf("missing both err = %v", err)
 		}
 	})
+
+	const jvmURL = "https://engine.example/tvbox-engine-1.3.3-jvm.zip"
+	const linuxAMD64URL = "https://engine.example/tvbox-engine-1.3.3-linux-amd64.zip"
+	for _, plat := range []string{"linux-amd64", "linux-arm64"} {
+		t.Run(plat+" falls back to jvm", func(t *testing.T) {
+			manifest := fmt.Sprintf(`{"packages":{"darwin-arm64":{"url":%q,"sha256":%q},"jvm":{"url":%q,"sha256":%q}}}`, goodURL, goodSum, jvmURL, goodSum)
+			p, err := parseEnginePackage([]byte(manifest), plat)
+			if err != nil || p.URL != jvmURL || p.SHA256 != goodSum {
+				t.Fatalf("%s jvm fallback = %+v, %v", plat, p, err)
+			}
+		})
+	}
+
+	t.Run("linux prefers native package over jvm", func(t *testing.T) {
+		manifest := fmt.Sprintf(`{"packages":{"linux-amd64":{"url":%q,"sha256":%q},"jvm":{"url":%q,"sha256":%q}}}`, linuxAMD64URL, goodSum, jvmURL, goodSum)
+		p, err := parseEnginePackage([]byte(manifest), "linux-amd64")
+		if err != nil || p.URL != linuxAMD64URL || p.SHA256 != goodSum {
+			t.Fatalf("native linux-amd64 package = %+v, %v", p, err)
+		}
+	})
+
+	t.Run("linux missing native and jvm", func(t *testing.T) {
+		manifest := fmt.Sprintf(`{"packages":{"darwin-arm64":{"url":%q,"sha256":%q}}}`, goodURL, goodSum)
+		if _, err := parseEnginePackage([]byte(manifest), "linux-amd64"); err == nil || !strings.Contains(err.Error(), "暂时没有") {
+			t.Fatalf("linux missing both err = %v", err)
+		}
+	})
+}
+
+func TestEngineJavaMatchesLinuxELF(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	amd64ELF := writeMinimalELF(t, filepath.Join(dir, "amd64", "java"), elf.EM_X86_64)
+	arm64ELF := writeMinimalELF(t, filepath.Join(dir, "arm64", "java"), elf.EM_AARCH64)
+	riscvELF := writeMinimalELF(t, filepath.Join(dir, "riscv", "java"), elf.EM_RISCV)
+	badELF := writeExec(t, filepath.Join(dir, "bad", "java"), "not-an-elf")
+
+	for _, tc := range []struct {
+		name, bin, exe, goarch string
+		want                   bool
+	}{
+		{"amd64 accepts x86_64 ELF", amd64ELF, "java", "amd64", true},
+		{"amd64 rejects aarch64 ELF", arm64ELF, "java", "amd64", false},
+		{"amd64 rejects riscv ELF", riscvELF, "java", "amd64", false},
+		{"amd64 rejects non-ELF", badELF, "java", "amd64", false},
+		{"amd64 rejects windows java.exe", amd64ELF, "java.exe", "amd64", false},
+		{"arm64 accepts aarch64 ELF", arm64ELF, "java", "arm64", true},
+		{"arm64 rejects x86_64 ELF", amd64ELF, "java", "arm64", false},
+		{"arm64 rejects riscv ELF", riscvELF, "java", "arm64", false},
+		{"arm64 rejects non-ELF", badELF, "java", "arm64", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := engineJavaMatches(tc.bin, tc.exe, "linux", tc.goarch); got != tc.want {
+				t.Fatalf("engineJavaMatches(%s, %s, linux, %s) = %v, want %v", tc.bin, tc.exe, tc.goarch, got, tc.want)
+			}
+		})
+	}
+}
+
+func writeMinimalELF(t *testing.T, path string, machine elf.Machine) string {
+	t.Helper()
+	// Minimal 64-byte ELF64 little-endian header accepted by debug/elf.Open.
+	buf := make([]byte, 64)
+	copy(buf[0:4], []byte{0x7f, 'E', 'L', 'F'})
+	buf[elf.EI_CLASS] = byte(elf.ELFCLASS64)
+	buf[elf.EI_DATA] = byte(elf.ELFDATA2LSB)
+	buf[elf.EI_VERSION] = byte(elf.EV_CURRENT)
+	binary.LittleEndian.PutUint16(buf[16:18], uint16(elf.ET_EXEC))
+	binary.LittleEndian.PutUint16(buf[18:20], uint16(machine))
+	binary.LittleEndian.PutUint32(buf[20:24], uint32(elf.EV_CURRENT))
+	return writeExec(t, path, string(buf))
+}
+
+type mirrorRewriteRT struct {
+	rewriteHost string
+	status      int
+}
+
+func (m mirrorRewriteRT) RoundTrip(req *http.Request) (*http.Response, error) {
+	mirrored := req.Clone(req.Context())
+	u := *req.URL
+	u.Host = m.rewriteHost
+	mirrored.URL = &u
+	return &http.Response{
+		StatusCode: m.status,
+		Body:       io.NopCloser(strings.NewReader("not found")),
+		Request:    mirrored,
+	}, nil
+}
+
+func TestStatusErrorReportsMirroredHost(t *testing.T) {
+	t.Parallel()
+	api := &http.Client{Transport: mirrorRewriteRT{rewriteHost: "github.com", status: http.StatusNotFound}}
+	_, _, err := roundTrip(context.Background(), api, http.MethodGet, "https://dl.imclawd.tech/mydouyin/tvbox-engine.json", nil, "", nil, DefaultUserAgent, 1<<20)
+	var se *statusError
+	if !errors.As(err, &se) {
+		t.Fatalf("expected *statusError, got %v", err)
+	}
+	if se.Code != http.StatusNotFound || se.Host != "github.com" {
+		t.Fatalf("statusError = %+v, want Code=404 Host=github.com", se)
+	}
 }
 
 func TestEngineJavaMatchesWindowsPE(t *testing.T) {
@@ -657,6 +798,54 @@ func waitFor(t *testing.T, what string, cond func() bool) {
 	}
 }
 
+// #938: a slow NAS gets a minute to start the engine, or what
+// MYDOUYIN_TVBOX_READY_TIMEOUT says.
+func TestCompanionReadyWait(t *testing.T) {
+	for _, tc := range []struct {
+		env  string
+		want time.Duration
+	}{
+		{"", 60 * time.Second},
+		{"90", 90 * time.Second},
+		{" 2m ", 2 * time.Minute},
+		{"0", 60 * time.Second},
+		{"-5s", 60 * time.Second},
+		{"soon", 60 * time.Second},
+	} {
+		t.Setenv(companionEnvReady, tc.env)
+		if got := companionReadyWait(); got != tc.want {
+			t.Errorf("%s=%q: %v, want %v", companionEnvReady, tc.env, got, tc.want)
+		}
+	}
+}
+
+// #938: the engine's SecureRandom reads /dev/urandom, never the /dev/random
+// that blocks on an idle NAS's 4.4 kernel; the file is written whole.
+func TestJavaSecurityOverrides(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	path, err := writeJavaSecurity(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := writeJavaSecurity(dir); err != nil { // another launch rewrites it
+		t.Fatal(err)
+	}
+	b, err := os.ReadFile(path)
+	if err != nil || string(b) != javaSecuritySources {
+		t.Fatalf("%s: %q, %v", path, b, err)
+	}
+	if strings.Contains(string(b), "/dev/random") || strings.Contains(string(b), "NativePRNGBlocking") {
+		t.Fatalf("still names a blocking source: %q", b)
+	}
+	if entries, _ := os.ReadDir(dir); len(entries) != 1 {
+		t.Fatalf("left %d files", len(entries))
+	}
+	if got := javaSecurityOverrides(); (got != "") != (runtime.GOOS == "linux") {
+		t.Fatalf("on %s: %q", runtime.GOOS, got)
+	}
+}
+
 func TestCompanionLocalProcessLifecycle(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("fake java is a shell script")
@@ -665,6 +854,7 @@ func TestCompanionLocalProcessLifecycle(t *testing.T) {
 	engine := t.TempDir()
 	writeFile(t, filepath.Join(engine, companionJar), "jar")
 	java, logPath := fakeJava(t, fake.port, "")
+	t.Setenv("HOME", t.TempDir()) // a usable HOME adds no -Duser.home
 	c := newCompanionClient(t, Config{ProxyURL: "http://127.0.0.1:1"})
 	c.ConfigureCompanion(engine, java, "")
 	ctx := context.Background()
@@ -690,8 +880,12 @@ func TestCompanionLocalProcessLifecycle(t *testing.T) {
 		t.Fatalf("concurrent starts launched %d processes", len(got))
 	}
 	args := got[0]
-	wantArgs := fmt.Sprintf("-Djava.awt.headless=true -Djava.net.useSystemProxies=false -Xverify:all -Xms24m -Xmx768m -XX:MaxMetaspaceSize=128m -XX:+UseSerialGC -XX:MaxHeapFreeRatio=30 -XX:MinHeapFreeRatio=10 -Djava.security.manager=allow -jar %s --port=0 --stdin-watch=on --parent-pid=%d --fallback-proxy=http://127.0.0.1:1",
-		filepath.Join(engine, companionJar), os.Getpid())
+	security := ""
+	if runtime.GOOS == "linux" {
+		security = " -Djava.security.properties=" + javaSecurityOverrides()
+	}
+	wantArgs := fmt.Sprintf("-Djava.awt.headless=true -Djava.net.useSystemProxies=false -Xverify:all -Xms24m -Xmx768m -XX:MaxMetaspaceSize=128m -XX:+UseSerialGC -XX:MaxHeapFreeRatio=30 -XX:MinHeapFreeRatio=10 -Djava.security.manager=allow%s -jar %s --port=0 --stdin-watch=on --parent-pid=%d --fallback-proxy=http://127.0.0.1:1",
+		security, filepath.Join(engine, companionJar), os.Getpid())
 	if args != wantArgs {
 		t.Fatalf("args = %q\nwant %q", args, wantArgs)
 	}
@@ -729,6 +923,63 @@ func TestCompanionLocalProcessLifecycle(t *testing.T) {
 	}
 	if c.CompanionStatus().Running || fake.count(func(f *fakeCompanion) int { return f.shutdowns }) != 1 {
 		t.Fatal("Close should POST /shutdown and clear running state")
+	}
+}
+
+// #954: the Docker image run as a UID without a passwd entry inherits HOME=/,
+// and the engine then fails writing /.xiugou_tv_companion/jars. A launch with
+// an unusable HOME points the JVM's HOME and user.home at the engine dir.
+func TestCompanionEngineHome(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("fake java is a shell script")
+	}
+	readOnly := t.TempDir()
+	if err := os.Chmod(readOnly, 0o555); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.Chmod(readOnly, 0o755) })
+	writable := t.TempDir()
+	for _, tc := range []struct {
+		name, home string
+		keep       bool
+	}{
+		{"root", "/", false},
+		{"empty", "", false},
+		{"read-only", readOnly, dirWritable(readOnly)}, // root can write anywhere
+		{"writable", writable, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fake := newFakeCompanion(t)
+			engine := t.TempDir()
+			writeFile(t, filepath.Join(engine, companionJar), "jar")
+			homeLog := filepath.Join(t.TempDir(), "home")
+			java, logPath := fakeJava(t, fake.port, fmt.Sprintf("echo \"$HOME\" > '%s'\necho '[COMPANION_READY] PORT=%d'\ncat >/dev/null\n", homeLog, fake.port))
+			t.Setenv("HOME", tc.home)
+			c := newCompanionClient(t, Config{})
+			c.ConfigureCompanion(engine, java, "")
+			if _, err := c.StartCompanion(context.Background()); err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { c.Close() })
+
+			wantHome, wantFlag := engine, " -Duser.home="+engine+" -jar "
+			if tc.keep {
+				wantHome, wantFlag = tc.home, ""
+			}
+			if b, _ := os.ReadFile(homeLog); strings.TrimSpace(string(b)) != wantHome {
+				t.Errorf("engine HOME = %q, want %q", strings.TrimSpace(string(b)), wantHome)
+			}
+			args := launches(t, logPath)
+			if len(args) != 1 {
+				t.Fatalf("launches = %q", args)
+			}
+			if wantFlag == "" && strings.Contains(args[0], "-Duser.home=") || wantFlag != "" && !strings.Contains(args[0], wantFlag) {
+				t.Errorf("args = %q, want user.home flag %q", args[0], wantFlag)
+			}
+			if entries, _ := os.ReadDir(tc.home); tc.keep && len(entries) != 0 {
+				t.Errorf("writability probe left %d files in HOME", len(entries))
+			}
+		})
 	}
 }
 
@@ -834,6 +1085,154 @@ func TestCompanionLaunchFailures(t *testing.T) {
 	}
 	if time.Since(start) > 5*time.Second {
 		t.Fatalf("hung process was not stopped promptly: %v", time.Since(start))
+	}
+}
+
+func TestCompanionPendingInitRetry(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		c := newCompanionClient(t, Config{})
+		c.ConfigureCompanion("", "", "http://companion.test")
+		site := Site{Key: "Douban", Name: "🍪┃片单┃精选", Type: SiteSpider, API: "csp_PianDan"}
+		var calls []map[string]string
+		ready := time.Now().Add(9 * time.Second)
+		failure := `{"code":-1,"stage":"init","error":"站点暂不可用","detail":"站点组件尚未就绪，请稍后重试"}`
+		c.companionHTTP().Transport = roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			status, data := http.StatusOK, `{"status":"ok"}`
+			if r.URL.Path == "/spider/call" {
+				var body map[string]string
+				if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+					return nil, err
+				}
+				calls = append(calls, body)
+				if time.Now().Before(ready) {
+					status, data = http.StatusInternalServerError, failure
+				} else {
+					data = okData(`{"class":[{"type_id":"db_trend","type_name":"综合热榜"}],"list":[{"vod_id":"1","vod_name":"测试片"}]}`)
+				}
+			}
+			return &http.Response{StatusCode: status, Body: io.NopCloser(strings.NewReader(data))}, nil
+		})
+
+		// The JVM is healthy but the catalog still returns __host_pending__ after 4s.
+		ctx := context.Background()
+		home, err := c.Home(ctx, site)
+		if err != nil || len(home.Categories) != 1 || home.Categories[0].ID != "db_trend" {
+			t.Fatalf("cold catalog: %+v, %v", home, err)
+		}
+		if len(calls) < 2 || calls[0]["rpcId"] == calls[1]["rpcId"] || calls[0]["timeoutMs"] == calls[1]["timeoutMs"] {
+			t.Fatalf("expected fresh RPCs sharing one timeout: %v", calls)
+		}
+
+		// Even without a caller deadline, a permanently unavailable catalog is bounded.
+		ready = time.Now().Add(time.Hour)
+		for _, limit := range []time.Duration{companionCallTimeout, 500 * time.Millisecond} {
+			calls = nil
+			start := time.Now()
+			callCtx := ctx
+			if limit < companionCallTimeout {
+				var cancel context.CancelFunc
+				callCtx, cancel = context.WithTimeout(ctx, limit)
+				defer cancel()
+			}
+			_, err := c.Home(callCtx, site)
+			if err == nil || !strings.Contains(err.Error(), "尚未就绪") || time.Since(start) >= limit {
+				t.Fatalf("pending after %s (limit %s): %v", time.Since(start), limit, err)
+			}
+		}
+
+		calls = nil
+		cancelCtx, cancel := context.WithCancel(ctx)
+		time.AfterFunc(time.Second, cancel)
+		if _, err := c.Home(cancelCtx, site); !errors.Is(err, context.Canceled) || len(calls) != 1 {
+			t.Fatalf("cancelled pending: %v (%d calls)", err, len(calls))
+		}
+
+		// Don't repeat playback or permanent spider errors.
+		calls = nil
+		if _, err := c.Play(ctx, site, "f", "1"); err == nil || !strings.Contains(err.Error(), "尚未就绪") {
+			t.Fatalf("play pending: %v", err)
+		}
+		failure = `{"code":-1,"stage":"call","error":"站点暂不可用","detail":"V2 error 4612"}`
+		if _, err := c.Home(ctx, site); err == nil || !strings.Contains(err.Error(), "V2 error 4612") || len(calls) != 2 {
+			t.Fatalf("permanent error: %v (%d calls)", err, len(calls))
+		}
+		calls = nil
+		failure = `{"code":-1,"stage":"runtime_unsupported","error":"站点暂不可用","detail":"Fish 原生库版本尚未验证，无法解密配置"}`
+		if _, err := c.Home(ctx, site); err == nil || !strings.Contains(err.Error(), "原生库版本尚未验证") || len(calls) != 1 {
+			t.Fatalf("unsupported engine: %v (%d calls)", err, len(calls))
+		}
+	})
+}
+
+func TestCompanionPackageVersionAndOutdatedHint(t *testing.T) {
+	profile := t.TempDir()
+	engine := filepath.Join(profile, "engine")
+	writeFile(t, filepath.Join(engine, companionJar), "jar")
+	writeFile(t, filepath.Join(engine, "SOURCE.txt"),
+		"MyTV Android source engine, built from margbug01/xiugou-tv v1.3.1 (GPL-3.0).\n")
+	java := writeExec(t, filepath.Join(t.TempDir(), "java"), "#!/bin/sh\n")
+
+	c := newCompanionClient(t, Config{ProfileDir: profile})
+	st := c.ConfigureCompanion("", java, "")
+	if st.PackageVersion != "1.3.1" {
+		t.Fatalf("PackageVersion = %q, want 1.3.1", st.PackageVersion)
+	}
+
+	if CompareEngineVersion("1.3.3", "1.3.1") <= 0 ||
+		CompareEngineVersion("v1.3.3", "1.3.3") != 0 ||
+		CompareEngineVersion("1.3.1", "1.3.10") >= 0 {
+		t.Fatal("CompareEngineVersion ordering failed")
+	}
+
+	// Manifest version is exposed via CompanionLatestVersion.
+	pkg := buildZip(t, map[string]string{companionJar: engineTestJar(t, "v133")})
+	sum := sha256.Sum256(pkg)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprintf(w, `{"version":"1.3.3","packages":{%q:{"url":"http://%s/engine.zip","sha256":%q}}}`,
+			runtime.GOOS+"-"+runtime.GOARCH, r.Host, hex.EncodeToString(sum[:]))
+	}))
+	defer srv.Close()
+	oldManifest := engineManifestURL
+	engineManifestURL = srv.URL
+	defer func() { engineManifestURL = oldManifest }()
+
+	latest, err := c.CompanionLatestVersion(context.Background())
+	if err != nil || latest != "1.3.3" {
+		t.Fatalf("CompanionLatestVersion = %q, %v", latest, err)
+	}
+
+	// Stale-engine bytecode/bridge errors guide local-engine users to 更新引擎.
+	site := Site{Key: "天堂", Name: "天堂 • APP", Type: SiteSpider, API: "csp_AppDrama"}
+	cfe := spiderReply{
+		Code:   flexInt{v: -1, set: true},
+		Stage:  "instantiate",
+		Error:  "站点暂不可用",
+		Detail: "com.github.catvod.spider.AppDrama: java.lang.ClassFormatError: Method getDefaultInstanceForType in class com/google/protobuf/MessageOrBuilder has illegal modifiers: 0x1041",
+	}
+	err = spiderError(site, "homeContent", cfe, true, "1.3.1")
+	if !strings.Contains(err.Error(), "v1.3.1") || !strings.Contains(err.Error(), "更新引擎") {
+		t.Fatalf("ClassFormatError local hint = %v", err)
+	}
+	if extErr := spiderError(site, "homeContent", cfe, false, ""); strings.Contains(extErr.Error(), "更新引擎") {
+		t.Fatalf("external engine should not suggest local 更新引擎: %v", extErr)
+	}
+	missingAndroid := spiderReply{
+		Code:   flexInt{v: -1, set: true},
+		Stage:  "call",
+		Error:  "站点暂不可用",
+		Detail: "java.lang.NoClassDefFoundError: android/view/ViewTreeObserver$OnDrawListener",
+	}
+	if err := spiderError(site, "playerContent", missingAndroid, true, ""); !strings.Contains(err.Error(), "更新引擎") {
+		t.Fatalf("missing android class hint = %v", err)
+	}
+	netErr := spiderReply{
+		Code:   flexInt{v: -1, set: true},
+		Stage:  "call",
+		Error:  "站点暂不可用",
+		Detail: "java.net.ConnectException: Connection refused",
+	}
+	if err := spiderError(site, "homeContent", netErr, true, "1.3.1"); strings.Contains(err.Error(), "更新引擎") {
+		t.Fatalf("network error should not suggest 更新引擎: %v", err)
 	}
 }
 

@@ -24,6 +24,7 @@ import (
 	"time"
 
 	"douyin/internal/dy"
+	"douyin/internal/tiktok"
 	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/ui"
 )
@@ -42,6 +43,62 @@ const localIDPrefix = "local:"
 func isLocalVideo(v dy.Video) bool { return strings.HasPrefix(v.ID, localIDPrefix) }
 
 func localVideoPath(v dy.Video) string { return strings.TrimPrefix(v.ID, localIDPrefix) }
+
+// localSidecars is what a local video's file has beside it, as a download
+// saves them: its bullet comments in time order (<name>.xml, else
+// <name>.ass), and a subtitle track for each <name>[.lang].srt, its cues at
+// the same index.
+type localSidecars struct {
+	danmaku []dy.Danmaku
+	tracks  []dy.SubtitleTrack
+	cues    [][]tiktok.SubtitleCue
+}
+
+// localSidecars is s's sidecars once read, nil meanwhile: the first ask
+// reads them in the background, once for the slot.
+func (a *app) localSidecars(s *slot) *localSidecars {
+	if s.sidecars != nil || s.sidecarsLoading || !isLocalVideo(s.v) {
+		return s.sidecars
+	}
+	s.sidecarsLoading = true
+	path := localVideoPath(s.v)
+	go func() {
+		sc := readLocalSidecars(path)
+		a.post(func() { s.sidecars, s.sidecarsLoading = sc, false })
+	}()
+	return nil
+}
+
+func readLocalSidecars(path string) *localSidecars {
+	sc := &localSidecars{}
+	for _, e := range loadLocalDanmakuSidecar(path) {
+		sc.danmaku = append(sc.danmaku, dy.Danmaku{At: e.At, Text: e.Text})
+	}
+	slices.SortStableFunc(sc.danmaku, func(x, y dy.Danmaku) int { return cmp.Compare(x.At, y.At) })
+	for _, f := range loadLocalSubtitleSidecars(path) {
+		cues := make([]tiktok.SubtitleCue, len(f.Cues))
+		for i, c := range f.Cues {
+			cues[i] = tiktok.SubtitleCue{Start: c.From, End: c.To, Text: c.Text}
+		}
+		sc.tracks = append(sc.tracks, dy.SubtitleTrack{Lang: f.Lang, Label: f.Label, URL: localSubtitleScheme + f.Path})
+		sc.cues = append(sc.cues, cues)
+	}
+	return sc
+}
+
+// localSubtitleScheme marks a local video's subtitle track as one of its
+// sidecars, read with it rather than fetched.
+const localSubtitleScheme = "local://"
+
+// cuesOf is the cues of the track at url.
+func (sc *localSidecars) cuesOf(url string) []tiktok.SubtitleCue {
+	for i, tr := range sc.tracks {
+		if tr.URL == url {
+			return sc.cues[i]
+		}
+	}
+	return nil
+}
 
 // localVideoExts are the files 本地 lists. A file still downloading, as
 // .part or .crdownload, has its own extension and is left out.
@@ -300,16 +357,18 @@ func (a *app) toggleLocal(s *slot, save bool) {
 	if save {
 		st.Saved = !st.Saved
 		s.v.Saved = st.Saved
+		a.sayTurned(true, st.Saved)
 	} else {
 		st.Liked = !st.Liked
 		s.v.Liked = st.Liked
+		a.sayTurned(false, st.Liked)
 	}
 	a.lv.put(path, st)
 }
 
 // localKeys are the 抖音 keys that work over a local video: the rest ask
 // Douyin about it.
-var localKeys = map[keyActionID]bool{actLike: true, actCollect: true, actAutoNext: true, actLocalCategory: true, actLocalTrash: true}
+var localKeys = map[keyActionID]bool{actLike: true, actCollect: true, actAutoNext: true, actLocalCategory: true, actLocalTrash: true, actVideoMute: true}
 
 // cleanCategory is name as a category is named, or "" where it cannot
 // be one: empty, or another's name.
@@ -358,7 +417,7 @@ func (a *app) renameLocalCategory(old, name string) bool {
 // deleteLocalCategory takes category name away, and every video out of it.
 func (a *app) deleteLocalCategory(name string) {
 	l := &a.lv
-	l.store.Categories = slices.DeleteFunc(l.store.Categories, func(c string) bool { return c == name })
+	l.store.Categories = slices.DeleteFunc(slices.Clone(l.store.Categories), func(c string) bool { return c == name })
 	for path, st := range l.store.Videos {
 		if slices.Contains(st.Categories, name) {
 			st.Categories = slices.DeleteFunc(slices.Clone(st.Categories), func(c string) bool { return c == name })
@@ -500,7 +559,7 @@ func (a *app) addLocalFolders(paths []string) {
 
 func (a *app) removeLocalFolder(dir string) {
 	l := &a.lv
-	l.store.Folders = slices.DeleteFunc(l.store.Folders, func(f string) bool { return f == dir })
+	l.store.Folders = slices.DeleteFunc(slices.Clone(l.store.Folders), func(f string) bool { return f == dir })
 	l.save()
 	a.reloadLocal()
 }
@@ -605,10 +664,11 @@ func (a *app) localGrid(c *ui.Context, p *page) {
 		return
 	}
 	w, _ := a.roomSize(c)
-	inner := w - contentLeft - 24 - barGutter - 16
+	inner := w - a.pageLeft() - 24 - barGutter - 16
 	cols := max(2, int((inner+16)/(180+16)))
 	rows := (len(p.list) + cols - 1) / cols
 	p.gridList.KeepOffset = true
+	a.registerBackToTopList(&p.gridList)
 	ui.List(c.Key("local-grid"), &p.gridList, rows+1, func(row int) {
 		if row == rows {
 			ui.Row(c.Key("local-foot")).Padding(24, 0, 32, 0).Justify(ui.Center).Children(func() {
@@ -874,15 +934,16 @@ func (a *app) localDialogs(c *ui.Context) {
 		field := func(key string, text *string, placeholder string) ui.Element {
 			return ui.TextInput(c.Key(key), text).Grow(1).Height(32).Placeholder(tl(placeholder)).Label(tl(placeholder))
 		}
+		cats, drafts := l.store.Categories, l.drafts
 		ui.Scroll(c.Key("local-manage-list")).Shrink(1).MinHeight(0).Gap(8).Children(func() {
-			for i, name := range l.store.Categories {
+			for i, name := range cats {
 				ui.Row(c.Key(fmt.Sprint("cat", i))).Gap(8).AlignItems(ui.Center).Children(func() {
-					in := field("local-rename", &l.drafts[i], "分类名称")
+					in := field("local-rename", &drafts[i], "分类名称")
 					ui.Text(c, tl(fmt.Sprintf("%d 个视频", counts[name]))).FontSize(12).TextColor(pal.faint).Width(64)
-					rename := ui.Button(c.Key("local-rename-ok"), tl("改名")).Disabled(l.drafts[i] == name).Clicked()
-					if (rename || in.Submitted()) && l.drafts[i] != name && !a.renameLocalCategory(name, l.drafts[i]) {
+					rename := ui.Button(c.Key("local-rename-ok"), tl("改名")).Disabled(drafts[i] == name).Clicked()
+					if (rename || in.Submitted()) && drafts[i] != name && !a.renameLocalCategory(name, drafts[i]) {
 						a.toast = "分类名不能为空，也不能和已有的重复"
-						l.drafts[i] = name
+						drafts[i] = name
 					}
 					if ui.Button(c.Key("local-delete"), tl("删除")).Label(tl("删除分类「" + name + "」")).Clicked() {
 						a.deleteLocalCategory(name)

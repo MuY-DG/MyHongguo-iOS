@@ -1,10 +1,15 @@
 package dev.margbug.mydouyin.tv.ui
 
 import android.content.SharedPreferences
+import dev.margbug.mydouyin.tv.core.Detail
+import dev.margbug.mydouyin.tv.core.Episode
+import dev.margbug.mydouyin.tv.core.Route
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
-/** Verifies #433 device-aware reader font bounds, column-width presets, and touch footer hint. */
+/** Verifies reader font bounds, column-width, mode, line-height, anti-mistouch, anchor persistence, and detail initial group (#433, #481). */
 class ReaderPreferencesTest {
     @Test
     fun touchFontDefaultsAndStepsPastTvFloor() {
@@ -77,9 +82,110 @@ class ReaderPreferencesTest {
     }
 
     @Test
-    fun footerHintAdaptsToTouchAndTv() {
-        assertEquals("点击左右翻页 · 点中间：排版 · 目录", readerFooterHint(isTv = false))
-        assertEquals("← → 翻页 · 长按 OK 或菜单键：字号 · 目录", readerFooterHint(isTv = true))
+    fun readerModeLineHeightTransitionAntiMistouchAndAutoScrollPersist() {
+        val prefs = InMemorySharedPreferences()
+
+        // Defaults.
+        assertEquals(ReaderMode.PAGED, loadReaderMode(prefs))
+        assertEquals(ReaderLineHeight.STANDARD, loadReaderLineHeight(prefs))
+        assertEquals(1.8f, loadReaderLineHeight(prefs).multiplier, 0.001f)
+        assertEquals(ReaderPageTransition.SLIDE, loadReaderPageTransition(prefs))
+        assertTrue(loadReaderAntiMistouch(prefs))
+        assertEquals(ReaderAutoScrollSpeed.OFF, loadReaderAutoScrollSpeed(prefs))
+
+        // Persist and reload.
+        assertEquals(ReaderMode.SCROLL, saveReaderMode(prefs, ReaderMode.SCROLL))
+        assertEquals(ReaderMode.SCROLL, loadReaderMode(prefs))
+
+        assertEquals(ReaderLineHeight.COMPACT, saveReaderLineHeight(prefs, ReaderLineHeight.COMPACT))
+        assertEquals(1.4f, loadReaderLineHeight(prefs).multiplier, 0.001f)
+        assertEquals(ReaderLineHeight.LOOSE, saveReaderLineHeight(prefs, ReaderLineHeight.LOOSE))
+        assertEquals(2.0f, loadReaderLineHeight(prefs).multiplier, 0.001f)
+
+        assertEquals(ReaderPageTransition.NONE, saveReaderPageTransition(prefs, ReaderPageTransition.NONE))
+        assertEquals(ReaderPageTransition.NONE, loadReaderPageTransition(prefs))
+
+        assertFalse(saveReaderAntiMistouch(prefs, false))
+        assertFalse(loadReaderAntiMistouch(prefs))
+
+        assertEquals(ReaderAutoScrollSpeed.MEDIUM, saveReaderAutoScrollSpeed(prefs, ReaderAutoScrollSpeed.MEDIUM))
+        assertEquals(ReaderAutoScrollSpeed.MEDIUM, loadReaderAutoScrollSpeed(prefs))
+
+        // Unknown stored values fall back cleanly to defaults.
+        prefs.edit()
+            .putString(READER_PREF_MODE, "invalid")
+            .putString(READER_PREF_LINE_HEIGHT, "9.9")
+            .putString(READER_PREF_PAGE_TRANSITION, "curl3d")
+            .putString(READER_PREF_AUTO_SCROLL, "turbo")
+            .apply()
+        assertEquals(ReaderMode.PAGED, loadReaderMode(prefs))
+        assertEquals(ReaderLineHeight.STANDARD, loadReaderLineHeight(prefs))
+        assertEquals(ReaderPageTransition.SLIDE, loadReaderPageTransition(prefs))
+        assertEquals(ReaderAutoScrollSpeed.OFF, loadReaderAutoScrollSpeed(prefs))
+    }
+
+    @Test
+    fun readerAnchorRestoresCharOffsetOnlyForMatchingChapterAndParagraph() {
+        val prefs = InMemorySharedPreferences()
+
+        saveReaderAnchor(prefs, bookId = "book1", itemId = "ch5", anchor = ReaderAnchor(paragraphIndex = 12, charOffset = 48))
+
+        assertEquals(48, loadReaderCharOffset(prefs, "book1", "ch5", 12))
+        // Different paragraph (e.g. cloud sync moved position) resets charOffset to 0.
+        assertEquals(0, loadReaderCharOffset(prefs, "book1", "ch5", 13))
+        // Different chapter resets charOffset to 0.
+        assertEquals(0, loadReaderCharOffset(prefs, "book1", "ch6", 12))
+        // Different book resets charOffset to 0.
+        assertEquals(0, loadReaderCharOffset(prefs, "book2", "ch5", 12))
+    }
+
+    @Test
+    fun initialDetailGroupOpensDirectlyOnResumedChapterGroup() {
+        val episodes = List(125) { idx -> Episode(index = idx, id = "ch$idx", title = "第${idx + 1}章") }
+        val route = Route(id = "default", name = "正文", episodes = episodes)
+
+        assertEquals(0, initialDetailGroup(Detail(routes = listOf(route), resumeRouteId = "default", resumeEpisodeIndex = 0)))
+        assertEquals(0, initialDetailGroup(Detail(routes = listOf(route), resumeRouteId = "default", resumeEpisodeIndex = 29)))
+        assertEquals(1, initialDetailGroup(Detail(routes = listOf(route), resumeRouteId = "default", resumeEpisodeIndex = 30)))
+        assertEquals(3, initialDetailGroup(Detail(routes = listOf(route), resumeRouteId = "default", resumeEpisodeIndex = 105)))
+        assertEquals(4, initialDetailGroup(Detail(routes = listOf(route), resumeRouteId = "default", resumeEpisodeIndex = 124)))
+        // Out-of-range resume indices clamp cleanly.
+        assertEquals(0, initialDetailGroup(Detail(routes = listOf(route), resumeRouteId = "default", resumeEpisodeIndex = -5)))
+        assertEquals(4, initialDetailGroup(Detail(routes = listOf(route), resumeRouteId = "default", resumeEpisodeIndex = 999)))
+    }
+
+    @Test
+    fun tvKeepsTheRemoteHintAndPhoneShowsLiveReadingMetadata() {
+        assertEquals("← → 翻页 · 长按 OK 或菜单键：字号 · 目录", TV_READER_HINT)
+        assertEquals("3/12章 · 2/4页   08:09 · ⚡71%", phoneReaderMeta(3, 12, "2/4页", "08:09", 71, true))
+        assertEquals("3/12章   08:10 · 70%", phoneReaderMeta(3, 12, "", "08:10", 70, false))
+        assertEquals("3/12章   08:11", phoneReaderMeta(3, 12, "", "08:11", -1, false))
+    }
+
+    @Test
+    fun readerAudioToneSpeedAndStreamTtsPersistWithSafeDefaults() {
+        val prefs = InMemorySharedPreferences()
+
+        assertEquals(80L, loadReaderAudioToneId(prefs))
+        assertEquals(1.0f, loadReaderAudioSpeed(prefs), 0.001f)
+        assertFalse(loadReaderAudioStreamTts(prefs))
+
+        assertEquals(51L, saveReaderAudioToneId(prefs, 51L))
+        assertEquals(51L, loadReaderAudioToneId(prefs))
+
+        assertEquals(1.5f, saveReaderAudioSpeed(prefs, 1.5f), 0.001f)
+        assertEquals(1.5f, loadReaderAudioSpeed(prefs), 0.001f)
+
+        assertTrue(saveReaderAudioStreamTts(prefs, true))
+        assertTrue(loadReaderAudioStreamTts(prefs))
+
+        // Invalid persisted values fall back cleanly to defaults.
+        prefs.edit()
+            .putLong(READER_PREF_AUDIO_TONE_ID, -5L)
+            .putFloat(READER_PREF_AUDIO_SPEED, 9.9f)
+            .apply()
+        assertEquals(80L, loadReaderAudioToneId(prefs))
+        assertEquals(1.0f, loadReaderAudioSpeed(prefs), 0.001f)
     }
 }
 

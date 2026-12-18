@@ -32,12 +32,14 @@ android {
         minSdk = if (api22) 22 else 23
         if (api22) applicationIdSuffix = ".legacy"
         targetSdk = 35
-        // The desktop app's version (mygo.json), so a release names both alike:
-        // 0.2.73 is versionCode 273 (major*10000 + minor*100 + patch).
-        val desktop = Regex("\"version\"\\s*:\\s*\"(\\d+)\\.(\\d+)\\.(\\d+)\"")
-            .find(rootProject.file("../../mygo.json").readText())
-            ?: error("no version in mygo.json")
-        val (major, minor, patch) = desktop.destructured
+        // The mobile track's version (mobile-version.txt, or -PmobileVersion from release scripts),
+        // independent of desktop mygo.json: 0.4.0 is versionCode 400 (major*10000 + minor*100 + patch).
+        val mobileVersionText = providers.gradleProperty("mobileVersion").orNull?.trim()
+            ?: rootProject.file("../../mobile-version.txt").readText().trim()
+        val mobile = Regex("^(\\d+)\\.(\\d+)\\.(\\d+)$")
+            .matchEntire(mobileVersionText)
+            ?: error("invalid version in mobile-version.txt: $mobileVersionText")
+        val (major, minor, patch) = mobile.destructured
         versionCode = major.toInt() * 10000 + minor.toInt() * 100 + patch.toInt()
         versionName = "$major.$minor.$patch-tv" + if (api22) "-api22" else ""
     }
@@ -89,11 +91,14 @@ android {
     }
 
     packaging {
-        // Before API 23 the package installer extracts the 16 KB-aligned Go core.
-        jniLibs.useLegacyPackaging = api22
+        // Sideloaded TV APKs ship directly without Play App Bundles: Deflate-compressing the
+        // 16 KB-aligned Go core cuts single-ABI APKs from ~27 MiB to ~11.5 MiB and universal
+        // APKs from ~51 MiB to ~20.5 MiB while extracting cleanly on Android 5.1 through 15+.
+        jniLibs.useLegacyPackaging = true
     }
 
     testOptions {
+        unitTests.isIncludeAndroidResources = true
         unitTests.isReturnDefaultValues = true
     }
 }
@@ -105,11 +110,12 @@ dependencies {
     val lifecycle = if (api22) "2.9.4" else "2.10.0"
     val media3 = if (api22) "1.8.0" else "1.11.1"
     val coil = if (api22) "3.4.0" else "3.6.3"
+    // CameraX 1.5+ needs API 23 (1.7 needs 24); 1.4.2 is the last line for API 21/22.
+    val camerax = if (api22) "1.4.2" else "1.6.2"
 
     implementation(platform("androidx.compose:compose-bom:$composeBom"))
     implementation("androidx.compose.ui:ui")
     implementation("androidx.compose.foundation:foundation")
-    implementation("androidx.compose.material:material-icons-extended")
     implementation("androidx.tv:tv-material:$tvMaterial")
     implementation("androidx.activity:activity-compose:$activity")
     implementation("androidx.lifecycle:lifecycle-viewmodel-compose:$lifecycle")
@@ -120,15 +126,26 @@ dependencies {
     implementation("androidx.media3:media3-exoplayer-dash:$media3")
     implementation("androidx.media3:media3-ui:$media3")
     implementation("androidx.media3:media3-datasource-okhttp:$media3")
+    implementation("androidx.media3:media3-session:$media3")
+
+    implementation("androidx.camera:camera-core:$camerax")
+    implementation("androidx.camera:camera-camera2:$camerax")
+    implementation("androidx.camera:camera-lifecycle:$camerax")
+    implementation("androidx.camera:camera-view:$camerax")
 
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
     implementation("org.jetbrains.kotlinx:kotlinx-serialization-json:1.13.0")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.10.2")
     implementation("io.coil-kt.coil3:coil-compose:$coil")
     implementation("io.coil-kt.coil3:coil-network-okhttp:$coil")
+    implementation("io.coil-kt.coil3:coil-gif:$coil")
     implementation("com.google.zxing:core:3.5.4")
 
     testImplementation("junit:junit:4.13.2")
     testImplementation("com.squareup.okhttp3:mockwebserver:4.12.0")
     testImplementation("org.jetbrains.kotlinx:kotlinx-coroutines-test:1.10.2")
+    testImplementation(platform("androidx.compose:compose-bom:$composeBom"))
+    testImplementation("androidx.compose.ui:ui-test-junit4")
+    debugImplementation("androidx.compose.ui:ui-test-manifest")
+    testImplementation("org.robolectric:robolectric:4.14.1")
 }

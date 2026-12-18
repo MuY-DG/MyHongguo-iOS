@@ -1,4 +1,4 @@
-//go:build !ios
+//go:build darwin && !ios
 
 package media
 
@@ -19,10 +19,12 @@ type Layer struct {
 	layer, view, mask, surface objc.ID
 	window                     uintptr
 	frame                      [8]float64
-	cover, hidden, masked      bool
+	fit                        ui.Fit
+	hidden, masked             bool
 	radius                     float32
 	turns                      int
-	gravities                  [2]objc.ID
+	mirrored                   bool
+	gravities                  [3]objc.ID
 }
 
 type layerRect struct {
@@ -51,10 +53,10 @@ func (l *Live) NewLayer() (*Layer, error) {
 		return nil, err
 	}
 	defer purego.Dlclose(handle)
-	var gravities [2]objc.ID
+	var gravities [3]objc.ID
 	var copyPointer func(*objc.ID, uintptr, uintptr) uintptr
 	purego.RegisterLibFunc(&copyPointer, purego.RTLD_DEFAULT, "memcpy")
-	for i, name := range []string{"AVLayerVideoGravityResizeAspect", "AVLayerVideoGravityResizeAspectFill"} {
+	for i, name := range []string{"AVLayerVideoGravityResizeAspect", "AVLayerVideoGravityResizeAspectFill", "AVLayerVideoGravityResize"} {
 		address, err := purego.Dlsym(handle, name)
 		if err != nil {
 			return nil, err
@@ -103,6 +105,17 @@ func (v *Layer) Place(window uintptr, x, y, w, h float64, cover bool) error {
 
 // PlaceIn clips a full picture to its scroll viewport without changing its aspect ratio.
 func (v *Layer) PlaceIn(window uintptr, picture, clip ui.Rect, cover bool, radius float32, turns int) error {
+	fit := ui.Contain
+	if cover {
+		fit = ui.Cover
+	}
+	return v.PlaceInFit(window, picture, clip, fit, radius, turns, false)
+}
+
+// PlaceInFit places and clips the layer using the requested video fit mode
+// (Contain, Cover, or FillBox for stretch), the picture mirrored side to
+// side if mirrored, then turned turns quarters clockwise.
+func (v *Layer) PlaceInFit(window uintptr, picture, clip ui.Rect, fit ui.Fit, radius float32, turns int, mirrored bool) error {
 	defer autorelease()()
 	x, y, w, h := float64(picture.X), float64(picture.Y), float64(picture.W), float64(picture.H)
 	mx, my, mw, mh := float64(clip.X-picture.X), float64(clip.Y-picture.Y), float64(clip.W), float64(clip.H)
@@ -117,17 +130,22 @@ func (v *Layer) PlaceIn(window uintptr, picture, clip ui.Rect, cover bool, radiu
 		bw, bh = h, w
 		mx, my, mw, mh = h-my-mh, mx, mh, mw
 	}
+	if mirrored { // the mask is in the layer's own space, before the mirror
+		mx = bw - mx - mw
+	}
 	my = bh - my - mh
 	if v.layer == 0 {
 		return errors.New("media: video layer closed")
 	}
 	moved := v.window != window
+	wasHidden := v.hidden
+	var host, surface, parent, oldView, oldSurface objc.ID
 	if moved {
-		surface := findSurface(objc.ID(window).Send(sel("contentView")))
+		surface = findSurface(objc.ID(window).Send(sel("contentView")))
 		if surface == 0 {
 			return errors.New("media: MyGo native surface not found")
 		}
-		parent := surface.Send(sel("superview"))
+		parent = surface.Send(sel("superview"))
 		if parent == 0 {
 			return errors.New("media: MyGo surface has no native parent")
 		}
@@ -138,77 +156,105 @@ func (v *Layer) PlaceIn(window uintptr, picture, clip ui.Rect, cover bool, radiu
 			return err
 		}
 		bounds := objc.Send[layerRect](surface, sel("frame"))
-		host := objc.ID(cls).Send(sel("alloc")).Send(sel("initWithFrame:"), bounds)
+		host = objc.ID(cls).Send(sel("alloc")).Send(sel("initWithFrame:"), bounds)
 		if host == 0 {
 			return errors.New("media: cannot create native video host")
 		}
 		host.Send(sel("setWantsLayer:"), true)
 		host.Send(sel("setAutoresizingMask:"), uint(18)) // width and height sizeable
-		v.layer.Send(sel("removeFromSuperlayer"))
-		v.view.Send(sel("removeFromSuperview"))
-		v.view.Send(sel("release"))
-		v.surface.Send(sel("release"))
-		unregisterLayerView(v.view)
-		registerLayerView(host)
-		v.surface = surface.Send(sel("retain"))
-		v.view = host
-		parent.Send(sel("addSubview:positioned:relativeTo:"), host, int(-1), surface)
-		host.Send(sel("layer")).Send(sel("addSublayer:"), v.layer)
-		v.window = window
-	}
-	if err := v.orderAbovePages(); err != nil {
-		return err
+		oldView, oldSurface = v.view, v.surface
+	} else {
+		if err := v.orderAbovePages(); err != nil {
+			return err
+		}
 	}
 	view := v.view
-	parent := view.Send(sel("layer"))
-	flipped := objc.Send[bool](parent, sel("isGeometryFlipped"))
+	if moved {
+		view = host
+	}
+	viewLayer := view.Send(sel("layer"))
+	flipped := objc.Send[bool](viewLayer, sel("isGeometryFlipped"))
 	if !flipped {
 		bounds := objc.Send[layerRect](view, sel("bounds"))
 		y = bounds.H - y - h
 	}
-	if v.hidden {
-		transaction := objc.ID(objc.GetClass("CATransaction"))
-		transaction.Send(sel("begin"))
-		transaction.Send(sel("setDisableActions:"), true)
-		v.layer.Send(sel("setHidden:"), false)
-		transaction.Send(sel("commit"))
-		v.hidden = false
-	}
 	frame := [8]float64{x, y, w, h, mx, my, mw, mh}
-	if !moved && v.frame == frame && v.cover == cover && v.radius == radius && v.turns == turns {
+	geometryChanged := moved || v.frame != frame || v.fit != fit || v.radius != radius || v.turns != turns || v.mirrored != mirrored
+	if !geometryChanged && !wasHidden {
 		return nil
 	}
+	// Apply mount, geometry, and visibility in one disabled-action transaction so
+	// Core Animation never flashes an unpositioned, old-bounds, or fading layer.
 	transaction := objc.ID(objc.GetClass("CATransaction"))
 	transaction.Send(sel("begin"))
-	defer transaction.Send(sel("commit"))
 	transaction.Send(sel("setDisableActions:"), true)
-	v.layer.Send(sel("setBounds:"), layerRect{W: bw, H: bh})
-	v.layer.Send(sel("setPosition:"), layerPoint{X: x + w/2, Y: y + h/2})
-	if moved || v.turns != turns {
-		cos := [4]float64{1, 0, -1, 0}[turns]
-		sin := [4]float64{0, -1, 0, 1}[turns]
-		if flipped {
-			sin = -sin
+	if moved {
+		unregisterLayerView(oldView)
+		registerLayerView(host)
+		v.layer.Send(sel("removeFromSuperlayer"))
+		if oldView != 0 {
+			oldView.Send(sel("removeFromSuperview"))
 		}
-		v.layer.Send(sel("setAffineTransform:"), layerAffine{A: cos, B: sin, C: -sin, D: cos})
+		v.surface = surface.Send(sel("retain"))
+		v.view = host
+		parent.Send(sel("addSubview:positioned:relativeTo:"), host, int(-1), surface)
+		viewLayer.Send(sel("addSublayer:"), v.layer)
+		v.window = window
 	}
-	if cropped := clip != picture; cropped {
-		v.mask.Send(sel("setFrame:"), layerRect{X: mx, Y: my, W: mw, H: mh})
-		if !v.masked {
-			v.layer.Send(sel("setMask:"), v.mask)
+	if geometryChanged {
+		v.layer.Send(sel("setBounds:"), layerRect{W: bw, H: bh})
+		v.layer.Send(sel("setPosition:"), layerPoint{X: x + w/2, Y: y + h/2})
+		if moved || v.turns != turns || v.mirrored != mirrored {
+			cos := [4]float64{1, 0, -1, 0}[turns]
+			sin := [4]float64{0, -1, 0, 1}[turns]
+			if flipped {
+				sin = -sin
+			}
+			m := layerAffine{A: cos, B: sin, C: -sin, D: cos}
+			if mirrored { // x mirrored first: the rotation's first row negated
+				m.A, m.B = -m.A, -m.B
+			}
+			v.layer.Send(sel("setAffineTransform:"), m)
 		}
-		v.masked = true
-	} else if v.masked {
-		v.layer.Send(sel("setMask:"), objc.ID(0))
-		v.masked = false
+		if cropped := clip != picture; cropped {
+			v.mask.Send(sel("setFrame:"), layerRect{X: mx, Y: my, W: mw, H: mh})
+			if !v.masked {
+				v.layer.Send(sel("setMask:"), v.mask)
+			}
+			v.masked = true
+		} else if v.masked {
+			v.layer.Send(sel("setMask:"), objc.ID(0))
+			v.masked = false
+		}
+		v.layer.Send(sel("setCornerRadius:"), float64(radius))
+		gravity := v.gravities[0]
+		switch fit {
+		case ui.Cover:
+			gravity = v.gravities[1]
+		case ui.FillBox:
+			gravity = v.gravities[2]
+		}
+		v.layer.Send(sel("setVideoGravity:"), gravity)
+		v.frame, v.fit, v.radius, v.turns, v.mirrored = frame, fit, radius, turns, mirrored
 	}
-	v.layer.Send(sel("setCornerRadius:"), float64(radius))
-	gravity := v.gravities[0]
-	if cover {
-		gravity = v.gravities[1]
+	if v.hidden {
+		v.layer.Send(sel("setHidden:"), false)
+		v.hidden = false
 	}
-	v.layer.Send(sel("setVideoGravity:"), gravity)
-	v.frame, v.cover, v.radius, v.turns = frame, cover, radius, turns
+	transaction.Send(sel("commit"))
+	if moved {
+		if oldView != 0 {
+			oldView.Send(sel("release"))
+		}
+		if oldSurface != 0 {
+			oldSurface.Send(sel("release"))
+		}
+	}
+	if moved || wasHidden {
+		// Commit newly mounted/unhidden layers to WindowServer before the next
+		// frame uncovers the transparent hole over them (#558).
+		transaction.Send(sel("flush"))
+	}
 	return nil
 }
 
@@ -375,13 +421,20 @@ func (v *Layer) Close() {
 		return
 	}
 	unregisterLayerView(v.view)
+	transaction := objc.ID(objc.GetClass("CATransaction"))
+	transaction.Send(sel("begin"))
+	transaction.Send(sel("setDisableActions:"), true)
+	v.layer.Send(sel("setHidden:"), true)
 	v.layer.Send(sel("setPlayer:"), objc.ID(0))
 	v.layer.Send(sel("removeFromSuperlayer"))
 	v.layer.Send(sel("setMask:"), objc.ID(0))
+	if v.view != 0 {
+		v.view.Send(sel("removeFromSuperview"))
+	}
+	transaction.Send(sel("commit"))
 	v.mask.Send(sel("release"))
 	v.layer.Send(sel("release"))
-	v.view.Send(sel("removeFromSuperview"))
 	v.view.Send(sel("release"))
 	v.surface.Send(sel("release"))
-	v.layer, v.view, v.mask, v.surface, v.window = 0, 0, 0, 0, 0
+	v.layer, v.view, v.mask, v.surface, v.window, v.hidden = 0, 0, 0, 0, 0, false
 }

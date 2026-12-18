@@ -11,9 +11,84 @@ import (
 	"time"
 )
 
+func TestYTPlayableMixCards(t *testing.T) {
+	var doc any
+	if err := json.Unmarshal([]byte(`[
+		{"videoRenderer":{"videoId":"M7lc1UVf-VE","title":"Song"}},
+		{"lockupViewModel":{
+			"contentType":"LOCKUP_CONTENT_TYPE_PLAYLIST","contentId":"RDmix",
+			"rendererContext":{"commandContext":{"onTap":{"innertubeCommand":{"watchEndpoint":{"videoId":"M7lc1UVf-VE","playlistId":"RDmix"}}}}},
+			"metadata":{"lockupMetadataViewModel":{"title":{"content":"My Mix"}}},
+			"contentImage":{"collectionThumbnailViewModel":{"primaryThumbnail":{"thumbnailViewModel":{
+				"image":{"sources":[{"url":"https://example.org/mix.jpg"}]},
+				"overlays":[{"thumbnailBottomOverlayViewModel":{"badges":[{"thumbnailBadgeViewModel":{"text":"50+ 首曲目"}}]}}]
+			}}}}
+		}},
+		{"radioRenderer":{"title":"Radio","playlistId":"RD1","navigationEndpoint":{"watchEndpoint":{"videoId":"M7lc1UVf-VE"}}}},
+		{"compactRadioRenderer":{"title":"Compact","navigationEndpoint":{"watchEndpoint":{"videoId":"M7lc1UVf-VE","playlistId":"RD2"}}}},
+		{"tileRenderer":{"contentType":"TILE_CONTENT_TYPE_PLAYLIST","metadata":{"tileMetadataRenderer":{"title":"TV Mix"}},"onSelectCommand":{"watchEndpoint":{"videoId":"M7lc1UVf-VE","playlistId":"RD3"}}}},
+		{"playlistRenderer":{"title":"List","navigationEndpoint":{"watchEndpoint":{"videoId":"M7lc1UVf-VE","playlistId":"PL1"}}}},
+		{"compactPlaylistRenderer":{"title":"Another track","navigationEndpoint":{"watchEndpoint":{"videoId":"LXb3EKWsInQ","playlistId":"PL1"}}}},
+		{"compactPlaylistRenderer":{"title":"Invalid","navigationEndpoint":{"watchEndpoint":{"videoId":"bad","playlistId":"PL2"}}}},
+		{"lockupViewModel":{"contentType":"LOCKUP_CONTENT_TYPE_PLAYLIST","contentId":"PL123456789","metadata":{"lockupMetadataViewModel":{"title":"Browse only"}},"rendererContext":{"commandContext":{"onTap":{"innertubeCommand":{"browseEndpoint":{"browseId":"VLPL123456789"}}}}}}}
+	]`), &doc); err != nil {
+		t.Fatal(err)
+	}
+	items, _ := collectVideosAndContinuation(doc)
+	want := []string{"", "RDmix", "RD1", "RD2", "RD3", "PL1"}
+	if len(items) != len(want)+1 || items[len(want)].ID != "LXb3EKWsInQ" || items[len(want)].PlaylistID != "PL1" {
+		t.Fatalf("playable cards = %+v", items)
+	}
+	for i, list := range want {
+		v := items[i]
+		if v.ID != "M7lc1UVf-VE" || v.PlaylistID != list || v.IsMix != strings.HasPrefix(list, "RD") {
+			t.Fatalf("card %d = %+v", i, v)
+		}
+	}
+	if v := items[1]; v.Title != "My Mix" || v.Cover != "https://example.org/mix.jpg" || v.PlaylistBadge != "50+ 首曲目" || v.DurationText != "" {
+		t.Fatalf("mix metadata = %+v", v)
+	}
+}
+
+func TestYTWatchDetailInPlaylist(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil || r.URL.Path != "/youtubei/v1/next" || body["videoId"] != "M7lc1UVf-VE" || body["playlistId"] != "RDmix" {
+			t.Errorf("unexpected next request path=%s video=%v list=%v err=%v", r.URL.Path, body["videoId"], body["playlistId"], err)
+		}
+		if r.Header.Get("Authorization") != "" {
+			_, _ = w.Write([]byte(`{"contents":{"singleColumnWatchNextResults":{"playlist":{"playlist":{"title":"Personal Mix"}},"pivot":[
+				{"tileRenderer":{"metadata":{"tileMetadataRenderer":{"title":"First"}},"onSelectCommand":{"watchEndpoint":{"videoId":"M7lc1UVf-VE","playlistId":"RDmix"}}}},
+				{"tileRenderer":{"metadata":{"tileMetadataRenderer":{"title":"Personal next"}},"onSelectCommand":{"watchEndpoint":{"videoId":"abcdefghijk","playlistId":"RDmix"}}}},
+				{"tileRenderer":{"metadata":{"tileMetadataRenderer":{"title":"Recommendation"}},"onSelectCommand":{"watchEndpoint":{"videoId":"LXb3EKWsInQ","playlistId":"RDother"}}}}
+			]}}}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"contents":{"twoColumnWatchNextResults":{"playlist":{"playlist":{"title":"Daily Mix","contents":[
+			{"playlistPanelVideoRenderer":{"videoId":"M7lc1UVf-VE","title":{"simpleText":"First"},"selected":true}},
+			{"playlistPanelVideoRenderer":{"videoId":"abcdefghijk","title":"Deleted","isPlayable":false}},
+			{"playlistPanelVideoRenderer":{"videoId":"LXb3EKWsInQ","title":{"runs":[{"text":"Next"}]},"shortBylineText":{"runs":[{"text":"Artist"}]},"thumbnail":{"thumbnails":[{"url":"//example.org/song.jpg"}]},"lengthText":{"simpleText":"3:04"}}}
+		]}}}}}`))
+	}))
+	defer srv.Close()
+	c := New(Config{ProfileDir: t.TempDir(), HTTPClient: srv.Client(), BaseURL: srv.URL})
+	d, err := c.WatchDetailInPlaylist(context.Background(), "M7lc1UVf-VE", "", "RDmix")
+	if err != nil || d.Playlist.Title != "Daily Mix" || len(d.Playlist.Items) != 2 || len(d.Related) != 0 {
+		t.Fatalf("playlist = %+v, err = %v", d, err)
+	}
+	if v := d.Playlist.Items[1]; v.ID != "LXb3EKWsInQ" || v.PlaylistID != "RDmix" || v.Title != "Next" || v.Author != "Artist" || v.Cover != "https://example.org/song.jpg" || v.DurationSec != 184 {
+		t.Fatalf("second track = %+v", v)
+	}
+	c.session.OAuth = &oauthToken{AccessToken: "test", ExpiresAt: time.Now().Add(time.Hour)}
+	d, err = c.WatchDetailInPlaylist(context.Background(), "M7lc1UVf-VE", "", "RDmix")
+	if err != nil || d.Playlist.Title != "Personal Mix" || len(d.Playlist.Items) != 2 || d.Playlist.Items[1].ID != "abcdefghijk" {
+		t.Fatalf("signed-in playlist = %+v, err = %v", d.Playlist, err)
+	}
+}
+
 func TestExtractVideoID(t *testing.T) {
 	cases := map[string]string{
-		"M7lc1UVf-VE":                                 "M7lc1UVf-VE",
+		"M7lc1UVf-VE": "M7lc1UVf-VE",
 		"https://www.youtube.com/watch?v=LXb3EKWsInQ": "LXb3EKWsInQ",
 		"https://youtu.be/dQw4w9WgXcQ?t=42":           "dQw4w9WgXcQ",
 		"https://www.youtube.com/shorts/abcdefghijk":  "abcdefghijk",
@@ -357,5 +432,117 @@ func TestWatchFastPlayerFallsBackOnStaleSTS(t *testing.T) {
 	}
 	if playerHits != 1 || watchHits != 2 {
 		t.Fatalf("expected stale sts cleared: playerHits=%d watchHits=%d", playerHits, watchHits)
+	}
+}
+
+func TestMultiLanguageAudioTrackParsingAndSelection(t *testing.T) {
+	raw := map[string]any{
+		"adaptiveFormats": []any{
+			map[string]any{
+				"itag": 137, "mimeType": `video/mp4; codecs="avc1.640028"`, "width": 1920, "height": 1080, "fps": 30, "bitrate": 4_000_000,
+			},
+			// IP-default auto-dubbed Chinese track with higher bitrate.
+			map[string]any{
+				"itag": 140, "mimeType": `audio/mp4; codecs="mp4a.40.2"`, "bitrate": 140_000, "audioChannels": 2,
+				"audioTrack": map[string]any{
+					"id": "zh-Hans.6", "displayName": "中文（简体）", "audioIsDefault": true, "isAutoDubbed": true,
+				},
+			},
+			// Creator-dubbed Spanish track (not auto-dubbed, not original).
+			map[string]any{
+				"itag": 140, "mimeType": `audio/mp4; codecs="mp4a.40.2"`, "bitrate": 132_000, "audioChannels": 2,
+				"audioTrackType": "AUDIO_TRACK_TYPE_DUBBED",
+				"audioTrack": map[string]any{
+					"id": "es.2", "displayName": "Español", "audioIsDefault": false,
+				},
+			},
+			// Original English track (non-DRC + DRC + incompatible webm).
+			map[string]any{
+				"itag": 140, "mimeType": `audio/mp4; codecs="mp4a.40.2"`, "bitrate": 128_000, "audioChannels": 2,
+				"audioTrackType": "AUDIO_TRACK_TYPE_ORIGINAL",
+				"audioTrack": map[string]any{
+					"id": "en.4", "displayName": "English original", "audioIsDefault": false, "isAutoDubbed": false,
+				},
+			},
+			map[string]any{
+				"itag": 140, "mimeType": `audio/mp4; codecs="mp4a.40.2"`, "bitrate": 129_000, "audioChannels": 2, "isDrc": true,
+				"audioTrack": map[string]any{
+					"id": "en.4", "displayName": "English original",
+				},
+			},
+			map[string]any{
+				"itag": 251, "mimeType": `audio/webm; codecs="opus"`, "bitrate": 160_000,
+				"audioTrack": map[string]any{
+					"id": "fr.8", "displayName": "Français",
+				},
+			},
+		},
+	}
+
+	fmts := parseFormats(raw)
+	tracks := AvailableAudioTracks(fmts)
+	if len(tracks) != 3 {
+		t.Fatalf("AvailableAudioTracks count = %d, want 3: %+v", len(tracks), tracks)
+	}
+	if tracks[0].ID != "en.4" || !tracks[0].IsOriginal || tracks[0].IsAutoDubbed {
+		t.Fatalf("expected original track en.4 first, got %+v", tracks[0])
+	}
+	if tracks[1].ID != "es.2" || tracks[1].IsOriginal || tracks[1].IsAutoDubbed {
+		t.Fatalf("expected non-auto-dubbed track es.2 second, got %+v", tracks[1])
+	}
+	if tracks[2].ID != "zh-Hans.6" || !tracks[2].IsAutoDubbed || !tracks[2].IsDefault {
+		t.Fatalf("expected auto-dubbed track zh-Hans.6 last, got %+v", tracks[2])
+	}
+
+	// Default PickFormats must pick original non-DRC English instead of IP-default auto-dubbed Chinese.
+	_, defAud := PickFormats(fmts, 1080, true, false)
+	if defAud == nil || defAud.AudioTrackID != "en.4" || defAud.IsDRC {
+		t.Fatalf("PickFormats picked %+v, want non-DRC en.4", defAud)
+	}
+
+	// Explicit selection picks requested track.
+	_, zhAud := PickFormatsWithAudio(fmts, 1080, "zh-Hans.6", true, false)
+	if zhAud == nil || zhAud.AudioTrackID != "zh-Hans.6" {
+		t.Fatalf("PickFormatsWithAudio(zh-Hans.6) = %+v", zhAud)
+	}
+
+	// Unknown track falls back to default priority (original).
+	_, fbAud := PickFormatsWithAudio(fmts, 1080, "missing.9", true, false)
+	if fbAud == nil || fbAud.AudioTrackID != "en.4" {
+		t.Fatalf("PickFormatsWithAudio(missing) = %+v, want en.4", fbAud)
+	}
+}
+
+func TestAudioTrackHeuristicsAndFallbackNames(t *testing.T) {
+	raw := map[string]any{
+		"adaptiveFormats": []any{
+			map[string]any{
+				"itag": 140, "mimeType": `audio/mp4; codecs="mp4a.40.2"`, "bitrate": 128_000,
+				"isAutoDubbed": true,
+				"audioTrack":   map[string]any{"id": "zh-CN.6", "displayName": "中文", "audioIsDefault": true},
+			},
+			map[string]any{
+				"itag": 140, "mimeType": `audio/mp4; codecs="mp4a.40.2"`, "bitrate": 128_000,
+				"audioTrack": map[string]any{"id": "ja.4"},
+			},
+			map[string]any{
+				"itag": 140, "mimeType": `audio/mp4; codecs="mp4a.40.2"`, "bitrate": 128_000,
+				"audioTrack": map[string]any{"id": "ko.2", "displayName": "韩语（原声）"},
+			},
+		},
+	}
+	fmts := parseFormats(raw)
+	tracks := AvailableAudioTracks(fmts)
+	if len(tracks) != 3 {
+		t.Fatalf("tracks = %+v", tracks)
+	}
+	if tracks[0].ID != "ko.2" || !tracks[0].IsOriginal {
+		t.Fatalf("expected 原声 track ko.2 first, got %+v", tracks[0])
+	}
+	if tracks[1].ID != "ja.4" || tracks[1].Name != "ja" {
+		t.Fatalf("expected fallback name 'ja' for ja.4, got %+v", tracks[1])
+	}
+	if tracks[2].ID != "zh-CN.6" || !tracks[2].IsAutoDubbed {
+		t.Fatalf("expected top-level isAutoDubbed zh-CN.6 last, got %+v", tracks[2])
 	}
 }

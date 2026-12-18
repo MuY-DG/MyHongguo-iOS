@@ -16,13 +16,18 @@ import (
 )
 
 const (
+	// Windows restores the stream's own sound after this much silence (#259).
+	splitMute            = 8 * time.Second
 	mp4SplitVideo        = "video-only.mp4"
 	mp4SplitAudio        = "audio-source.mp4"
 	mp4SplitBlock        = 2 << 20
 	mp4SplitKeep         = 8 // blocks held, 16 MiB, so a file of any size splits (#78)
-	mp4SplitMaxHead      = 2 << 20
 	mp4SplitRangeRetries = 2
 	mp4SplitRetryDelay   = 250 * time.Millisecond
+	// Douyin's moov takes about 48 KB per minute. 2 MiB stopped at about
+	// 43 minutes, so longer videos played unsplit and froze at each rate
+	// change (#943). A 7-hour video needs 21.7 MB.
+	mp4SplitMaxHead = 32 << 20
 )
 
 // mp4SplitRangeTimeout is the inactivity timeout while filling an MP4 split
@@ -118,7 +123,7 @@ func newMP4Split(r *proxyRoute, head []byte, total int64, openRange func(ctx con
 // Only fast-start, non-fragmented files with one video and one AAC track
 // are split. The original head and the offsets of all MP4 samples stay valid.
 func mp4AudioTrackPatch(head []byte, total uint64) (bytePatch, bool) {
-	moov, _ := mp4ProgressiveMoov(head, total, nil)
+	moov, _ := mp4ProgressiveMoov(head, total, nil, 0)
 	children, err := parseBoxes(moov.payload(head, 0), moov.payloadOffset())
 	if err != nil {
 		return bytePatch{}, false
@@ -165,13 +170,14 @@ func mp4AudioTrackPatch(head []byte, total uint64) (bytePatch, bool) {
 }
 
 // mp4ProgressiveMoov finds a moov before mdat. During preflight rest starts
-// just after head, allowing a larger index to be read on the same response.
-func mp4ProgressiveMoov(head []byte, total uint64, rest io.Reader) (mp4Box, []byte) {
+// just after head, allowing a larger index to be read on the same response,
+// up to reach bytes into the file: a moov past it is not read at all.
+func mp4ProgressiveMoov(head []byte, total uint64, rest io.Reader, reach uint64) (mp4Box, []byte) {
 	ensure := func(end uint64) bool {
 		if end <= uint64(len(head)) {
 			return true
 		}
-		if rest == nil || end > min(total, mp4SplitMaxHead) {
+		if rest == nil || end > min(total, mp4SplitMaxHead, reach) {
 			return false
 		}
 		start := len(head)
@@ -452,19 +458,14 @@ func (s *mp4Split) fetchBlock(block *mp4Block, from, end int64) {
 }
 
 func (r *proxyRoute) openMP4Range(ctx context.Context, from, end int64) (io.ReadCloser, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, r.source, nil)
-	if err != nil {
-		return nil, err
+	extra := http.Header{
+		"Accept-Encoding": {"identity"},
+		"Range":           {fmt.Sprintf("bytes=%d-%d", from, end)},
 	}
-	for k, v := range r.headers {
-		req.Header.Set(k, v)
-	}
-	req.Header.Set("Accept-Encoding", "identity")
-	req.Header.Set("Range", fmt.Sprintf("bytes=%d-%d", from, end))
 	if r.headETag != "" && !strings.HasPrefix(r.headETag, "W/") {
-		req.Header.Set("If-Range", r.headETag)
+		extra.Set("If-Range", r.headETag)
 	}
-	resp, err := fetch(r.client, req)
+	resp, err := r.fetchRoot(ctx, http.MethodGet, extra)
 	if err != nil {
 		return nil, err
 	}

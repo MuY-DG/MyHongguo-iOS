@@ -1,4 +1,4 @@
-//go:build !ios
+//go:build darwin && !ios
 
 package media
 
@@ -12,6 +12,8 @@ import (
 	"path/filepath"
 	"testing"
 	"time"
+
+	"github.com/ebitengine/purego/objc"
 )
 
 // writeToneWAV writes secs of a 440 Hz stereo tone, 16-bit 44.1 kHz.
@@ -215,5 +217,83 @@ func TestOpenAudioEndsWithoutLoopAndResumesAfterSeek(t *testing.T) {
 	m.Play()
 	if !waitEnded() {
 		t.Fatalf("OpenAudio did not reach Ended() after Seek+Play; pos=%v dur=%v err=%v", m.Position(), m.Duration(), m.Err())
+	}
+}
+
+// OpenAudio hands back music that sounds once played, as it does on Linux and
+// Windows: callers such as Fanqie's chapter reader only set the volume.
+func TestOpenAudioComesBackUnmuted(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	writeToneWAV(t, filepath.Join(dir, "clip.wav"), 0.6)
+	srv := musicServer(t, dir)
+
+	m, err := OpenAudio(t.Context(), srv.URL+"/clip.wav", musicOpts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer m.Close()
+	if objc.Send[bool](m.l.player, sel("isMuted")) {
+		t.Fatal("OpenAudio returned a muted player; Play would advance silently")
+	}
+}
+
+func TestOpenLiveAudioSkipsVODPreflightAndInfersExtension(t *testing.T) {
+	t.Parallel()
+	var sawRange bool
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Range") != "" {
+			sawRange = true
+		}
+		switch r.URL.Path {
+		case "/live/mp3":
+			w.Header().Set("Content-Type", "audio/mpeg")
+			_, _ = w.Write([]byte{0xff, 0xfb, 0x90, 0x00, 0x00, 0x00, 0x00, 0x00})
+		case "/live/aac":
+			w.Header().Set("Content-Type", "audio/aacp")
+			_, _ = w.Write([]byte{0xff, 0xf1, 0x50, 0x80, 0x02, 0x1f, 0xfc})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	uMP3, relMP3, err := localProxy.registerOptions(t.Context(), srv.URL+"/live/mp3", StreamOptions{Client: srv.Client()}, false)
+	if err != nil {
+		t.Fatalf("registerOptions live mp3: %v", err)
+	}
+	relMP3()
+	if got := urlExt(uMP3, ""); got != ".mp3" {
+		t.Fatalf("live extensionless audio/mpeg proxy URL = %q (ext %q), want .mp3", uMP3, got)
+	}
+
+	uAAC, relAAC, err := localProxy.registerOptions(t.Context(), srv.URL+"/live/aac", StreamOptions{Client: srv.Client()}, false)
+	if err != nil {
+		t.Fatalf("registerOptions live aac: %v", err)
+	}
+	relAAC()
+	if got := urlExt(uAAC, ""); got != ".aac" {
+		t.Fatalf("live extensionless audio/aacp proxy URL = %q (ext %q), want .aac", uAAC, got)
+	}
+	if sawRange {
+		t.Fatal("live audio preflight unexpectedly sent Range header")
+	}
+
+	dir := t.TempDir()
+	writeToneWAV(t, filepath.Join(dir, "live.wav"), 1.5)
+	wavSrv := musicServer(t, dir)
+	opts := StreamOptions{Headers: musicOpts.Headers, Client: wavSrv.Client()}
+	m, err := OpenLiveAudio(t.Context(), wavSrv.URL+"/live.wav", opts)
+	if err != nil {
+		t.Fatalf("OpenLiveAudio: %v", err)
+	}
+	defer m.Close()
+	if m.Playing() {
+		t.Fatal("OpenLiveAudio should return paused until Play()")
+	}
+	m.SetMuted(true)
+	m.Play()
+	if !m.Playing() {
+		t.Fatal("OpenLiveAudio not playing after Play()")
 	}
 }

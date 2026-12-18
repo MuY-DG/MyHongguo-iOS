@@ -1,4 +1,4 @@
-//go:build !ios
+//go:build darwin && !ios
 
 package media
 
@@ -32,22 +32,35 @@ const musicReadyWait = 15 * time.Second
 // it, as long as ctx lets it wait. It loops over [start, end), end 0 or
 // before start meaning to its end. Play starts it.
 func OpenMusic(ctx context.Context, url string, opts StreamOptions, start, end time.Duration) (*Music, error) {
-	return openMusic(ctx, url, opts, start, end, true)
+	return openMusic(ctx, url, opts, start, end, true, true)
 }
 
 func OpenAudio(ctx context.Context, url string, opts StreamOptions) (*Music, error) {
-	return openMusic(ctx, url, opts, 0, 0, false)
+	return openMusic(ctx, url, opts, 0, 0, false, true)
 }
 
-func openMusic(ctx context.Context, url string, opts StreamOptions, start, end time.Duration, loop bool) (*Music, error) {
-	l, err := openStreamOptions(ctx, url, opts, true, false)
+// OpenLiveAudio opens a live audio stream (internet radio MP3/AAC or live HLS)
+// paused once ready, using vod=false so the proxy skips VOD head preflight and
+// AVPlayer treats playlists as live broadcasts.
+func OpenLiveAudio(ctx context.Context, url string, opts StreamOptions) (*Music, error) {
+	return openMusic(ctx, url, opts, 0, 0, false, false)
+}
+
+func openMusic(ctx context.Context, url string, opts StreamOptions, start, end time.Duration, loop, vod bool) (*Music, error) {
+	l, err := openStreamOptions(ctx, url, opts, vod, false)
 	if err != nil {
 		return nil, err
 	}
 	l.mu.Lock()
 	l.audioOnly = true
+	if !vod && l.player != 0 && l.item != 0 {
+		l.player.Send(sel("setAutomaticallyWaitsToMinimizeStalling:"), false)
+		l.item.Send(sel("setPreferredForwardBufferDuration:"), float64(1.0))
+	}
 	l.mu.Unlock()
-	l.Pause()
+	if vod {
+		l.Pause()
+	}
 	if !loop {
 		start, end = 0, 0
 	} else if end <= start {
@@ -60,6 +73,13 @@ func openMusic(ctx context.Context, url string, opts StreamOptions, start, end t
 		l.Close()
 		return nil, err
 	}
+	if !vod {
+		// Pause after AVPlayerItem reaches ReadyToPlay (it stayed muted during load).
+		l.Pause()
+	}
+	// openAsset muted the load; paused now, the music sounds once played, as
+	// on Linux and Windows.
+	l.SetMuted(false)
 	if loop {
 		if dur := l.Duration(); dur > 0 {
 			if m.start >= dur {
@@ -199,8 +219,12 @@ func (m *Music) Err() error {
 	return m.err
 }
 
-// Close stops the music and lets AVPlayer go.
+// Close stops the music and lets AVPlayer go. A nil Music has nothing to
+// close.
 func (m *Music) Close() {
+	if m == nil {
+		return
+	}
 	m.closeOnce.Do(func() {
 		close(m.stop)
 		<-m.done

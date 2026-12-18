@@ -6,6 +6,7 @@ package app
 import (
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/egoist/mygo/ui"
 
@@ -45,6 +46,25 @@ func fqHubDecodeID(id string) (sourceID, bookID string) {
 }
 
 func (a *app) fqRecordHubProgress(entry fq.ShelfItem) {
+	if fq.IsExternalSource(entry.SourceID) {
+		// A reader plugin's book: its history is the plugin's, and opening
+		// it goes back through the plugin (pluginHubOpen).
+		if p := a.pluginOfSource(entry.SourceID); p != nil {
+			at := fqFirstNonZeroTime(entry.LastReadAt, entry.UpdatedAt)
+			a.recordItem(hub.Item{
+				Source:    p.hubSource(),
+				ID:        strings.TrimSpace(entry.BookID),
+				Episode:   max(0, entry.LastOrder),
+				Title:     strings.TrimSpace(entry.Title),
+				Author:    strings.TrimSpace(entry.Author),
+				Cover:     strings.TrimSpace(entry.CoverURL),
+				WatchedAt: at,
+			})
+			// The plugin's own record: its home's 继续阅读 (pluginReadingSection).
+			p.hist.Put(pluginReadingEntry(entry))
+		}
+		return
+	}
 	if !a.fqRecordHistoryEnabled() {
 		return
 	}
@@ -58,10 +78,7 @@ func (a *app) fqRecordHubProgress(entry fq.ShelfItem) {
 			ref = parsed
 		}
 	}
-	at := entry.LastReadAt
-	if at.IsZero() {
-		at = entry.UpdatedAt
-	}
+	at := fqFirstNonZeroTime(entry.LastReadAt, entry.UpdatedAt)
 	// Never pack scroll/paragraph offsets into Duration or Progress; exact reading
 	// position lives in fanqie-shelf.json so hub never renders video clocks.
 	a.recordItem(hub.Item{
@@ -74,6 +91,13 @@ func (a *app) fqRecordHubProgress(entry fq.ShelfItem) {
 		Cover:     strings.TrimSpace(entry.CoverURL),
 		WatchedAt: at,
 	})
+}
+
+func fqFirstNonZeroTime(a, b time.Time) time.Time {
+	if a.IsZero() {
+		return b
+	}
+	return a
 }
 
 func (a *app) fqRecordHubSearch(query string) {
@@ -123,13 +147,46 @@ func (a *app) fqDetailAdaptationActions(c *ui.Context, d fq.BookDetail) {
 		return
 	}
 	if fqActionPill(c, "fq-detail-hg-short", iconDrama, "搜改编短剧", false).Clicked() {
-		a.switchMode(modeHongguo)
+		a.switchMainMode(modeHongguo)
 		a.hgSearchFiltered(title, hg.SearchShortPlay)
 	}
 	if fqActionPill(c, "fq-detail-hg-comic", iconSpark, "搜改编漫剧", false).Clicked() {
-		a.switchMode(modeHongguo)
+		a.switchMainMode(modeHongguo)
 		a.hgSearchFiltered(title, hg.SearchComic)
 	}
+}
+
+// fqOpenVideoInHongguo jumps from a synced Fanqie motion-comic/drama favorite
+// into MyHongguo's detail page (or directly into playback when play is true).
+func (a *app) fqOpenVideoInHongguo(vf fq.CloudVideoFavorite, play bool) {
+	id := strings.TrimSpace(vf.SeriesID)
+	if id == "" {
+		return
+	}
+	series := hg.Series{
+		ID:           id,
+		Title:        vf.Title,
+		CoverURL:     vf.CoverURL,
+		Abstract:     vf.Abstract,
+		EpisodeCount: vf.EpisodeCount,
+		ContentType:  vf.ContentType,
+	}
+	a.switchMainMode(modeHongguo)
+	if play {
+		a.hgOpenPlayer(series, nil, 0)
+		return
+	}
+	a.hgOpenDetail(series)
+}
+
+// fqOpenHongguoComics switches to MyHongguo and opens the 漫剧 discover channel.
+func (a *app) fqOpenHongguoComics() {
+	a.switchMainMode(modeHongguo)
+	h := a.ensureHG()
+	a.hgCheckAuth()
+	h.discardStack()
+	h.root = hgRootDiscover
+	a.hgSelectDiscoverChannel("漫剧")
 }
 
 // fqSweepImages is a no-op now that hubImages(hub.Fanqie) returns a.fq.img and

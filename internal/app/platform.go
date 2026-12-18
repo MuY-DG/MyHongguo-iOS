@@ -69,11 +69,13 @@ func regionDefaultLang(region string) string {
 	}
 }
 
-// applyProxySetting sets the shared overseas proxy for TikTok and YouTube;
-// "" auto-detects the system proxy (internal/netproxy).
+// applyProxySetting sets the shared overseas proxy for TikTok, YouTube and
+// MyLive's overseas platforms; "" auto-detects the system proxy
+// (internal/netproxy).
 func (a *app) applyProxySetting(raw string) error {
 	trimmed := strings.TrimSpace(raw)
-	if _, err := tiktok.ParseProxy(trimmed); err != nil {
+	upstream, err := tiktok.ParseProxy(trimmed)
+	if err != nil {
 		return err
 	}
 	if a.tt != nil {
@@ -83,6 +85,11 @@ func (a *app) applyProxySetting(raw string) error {
 	}
 	if a.yt != nil && a.yt.svc != nil {
 		if err := a.yt.svc.SetProxy(trimmed); err != nil {
+			return err
+		}
+	}
+	if a.ml != nil {
+		if err := a.ml.overseasProxy.Set(trimmed); err != nil {
 			return err
 		}
 	}
@@ -103,6 +110,9 @@ func (a *app) applyProxySetting(raw string) error {
 			p.proxyURL = trimmed
 			p.initImages(a)
 		}
+	}
+	if a.proxyURL != trimmed {
+		a.changeWebProxy(upstream)
 	}
 	a.proxyURL = trimmed
 	a.proxyDraft = trimmed
@@ -535,8 +545,8 @@ func (a *app) swapVideoState(toTikTok bool) {
 			a.signedIn = a.dySnap.signedIn
 			a.mine = a.dySnap.mine
 			a.mineTab = a.dySnap.mineTab
-		} else if a.home != nil {
-			a.pages = []*page{a.home}
+		} else if r := a.launchRoot(); r != nil {
+			a.pages = []*page{r}
 			a.stacks = map[*page][]*page{}
 		}
 	}

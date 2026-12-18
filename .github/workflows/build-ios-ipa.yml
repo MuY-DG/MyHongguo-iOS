@@ -172,21 +172,76 @@ jobs:
         if: steps.meta.outputs.should_release == 'true'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
           RELEASE_TAG: ${{ steps.meta.outputs.release_tag }}
           IPA_NAME: ${{ steps.meta.outputs.ipa_name }}
           APP_VERSION: ${{ steps.meta.outputs.app_version }}
           BUILD_NUMBER: ${{ steps.meta.outputs.build_number }}
           RELEASE_NOTES: ${{ steps.meta.outputs.notes }}
+          CN_MIRROR_PREFIX: ${{ inputs.cn_mirror_prefix || vars.CN_MIRROR_PREFIX || 'https://gh-proxy.com/' }}
         run: |
           set -euo pipefail
           TITLE="MyHongguo iOS v${APP_VERSION} (build ${BUILD_NUMBER})"
+          NOTES_FILE="$RUNNER_TEMP/release-notes.md"
+          python3 - "$NOTES_FILE" <<'PY'
+          import os
+          import pathlib
+          import sys
+
+          out = pathlib.Path(sys.argv[1])
+          repo = os.environ["REPO"]
+          tag = os.environ["RELEASE_TAG"]
+          ipa_name = os.environ["IPA_NAME"]
+          notes = os.environ["RELEASE_NOTES"].strip()
+          cn_prefix = os.environ.get("CN_MIRROR_PREFIX", "https://gh-proxy.com/").strip()
+          if cn_prefix and not cn_prefix.endswith("/"):
+              cn_prefix += "/"
+
+          raw_source = f"https://raw.githubusercontent.com/{repo}/sidestore-source/apps.json"
+          cn_source = f"{cn_prefix}https://raw.githubusercontent.com/{repo}/sidestore-source/apps-cn.json"
+          raw_ipa = f"https://github.com/{repo}/releases/download/{tag}/{ipa_name}"
+          cn_ipa = f"{cn_prefix}{raw_ipa}"
+
+          section = [
+              "<!-- sidestore-sources:start -->",
+              "### SideStore 订阅源（推荐，自动检测更新）",
+              "",
+              "在 iPhone 打开 **SideStore → Sources → 右上角 `+`**，复制添加以下任一链接：",
+              "",
+          ]
+          if cn_prefix:
+              section += [
+                  "- **国内镜像加速源（推荐，兼容 SideStore 本地 VPN 免代理直连）**：",
+                  "  ```text",
+                  f"  {cn_source}",
+                  "  ```",
+              ]
+          section += [
+              "- **GitHub 官方直连源（海外 / 代理环境）**：",
+              "  ```text",
+              f"  {raw_source}",
+              "  ```",
+              "",
+              "### 手动下载 `.ipa`",
+              "",
+          ]
+          if cn_prefix:
+              section.append(f"- **国内镜像直链**：{cn_ipa}")
+          section += [
+              f"- **GitHub 官方直链**：{raw_ipa}",
+              "<!-- sidestore-sources:end -->",
+          ]
+
+          out.write_text(notes + "\n\n" + "\n".join(section) + "\n", encoding="utf-8")
+          PY
+
           if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
             gh release upload "$RELEASE_TAG" "dist/$IPA_NAME" "dist/MyHongguo.ipa" --clobber
-            gh release edit "$RELEASE_TAG" --title "$TITLE" --notes "$RELEASE_NOTES"
+            gh release edit "$RELEASE_TAG" --title "$TITLE" --notes-file "$NOTES_FILE"
           else
             gh release create "$RELEASE_TAG" "dist/$IPA_NAME" "dist/MyHongguo.ipa" \
               --title "$TITLE" \
-              --notes "$RELEASE_NOTES" \
+              --notes-file "$NOTES_FILE" \
               --target "$GITHUB_SHA"
           fi
 

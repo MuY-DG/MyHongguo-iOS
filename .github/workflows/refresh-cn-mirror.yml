@@ -74,3 +74,78 @@ jobs:
           else
             echo "apps-cn.json already up to date."
           fi
+
+      - name: Update latest GitHub Release notes with new mirror URLs
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          CN_MIRROR_PREFIX: ${{ inputs.cn_mirror_prefix || vars.CN_MIRROR_PREFIX || 'https://gh-proxy.com/' }}
+        run: |
+          set -euo pipefail
+          LATEST_JSON="$(gh release view --repo "$REPO" --json tagName,body,assets 2>/dev/null || true)"
+          if [[ -z "$LATEST_JSON" ]]; then
+            echo "No published release found; skipping release notes update."
+            exit 0
+          fi
+          NOTES_FILE="$RUNNER_TEMP/release-notes.md"
+          TAG_NAME="$(printf '%s' "$LATEST_JSON" | python3 - "$NOTES_FILE" <<'PY'
+          import json
+          import os
+          import pathlib
+          import re
+          import sys
+
+          out = pathlib.Path(sys.argv[1])
+          data = json.load(sys.stdin)
+          repo = os.environ["REPO"]
+          tag = data["tagName"]
+          body = (data.get("body") or "").strip()
+          cn_prefix = os.environ["CN_MIRROR_PREFIX"].strip()
+          if not cn_prefix.endswith("/"):
+              cn_prefix += "/"
+
+          assets = [a["name"] for a in data.get("assets", [])]
+          ipa_name = next((n for n in assets if n.endswith(".ipa") and n != "MyHongguo.ipa"), None)
+          if not ipa_name:
+              ipa_name = next((n for n in assets if n.endswith(".ipa")), "MyHongguo.ipa")
+
+          raw_source = f"https://raw.githubusercontent.com/{repo}/sidestore-source/apps.json"
+          cn_source = f"{cn_prefix}https://raw.githubusercontent.com/{repo}/sidestore-source/apps-cn.json"
+          raw_ipa = f"https://github.com/{repo}/releases/download/{tag}/{ipa_name}"
+          cn_ipa = f"{cn_prefix}{raw_ipa}"
+
+          section = "\n".join([
+              "<!-- sidestore-sources:start -->",
+              "### SideStore 订阅源（推荐，自动检测更新）",
+              "",
+              "在 iPhone 打开 **SideStore → Sources → 右上角 `+`**，复制添加以下任一链接：",
+              "",
+              "- **国内镜像加速源（推荐，兼容 SideStore 本地 VPN 免代理直连）**：",
+              "  ```text",
+              f"  {cn_source}",
+              "  ```",
+              "- **GitHub 官方直连源（海外 / 代理环境）**：",
+              "  ```text",
+              f"  {raw_source}",
+              "  ```",
+              "",
+              "### 手动下载 `.ipa`",
+              "",
+              f"- **国内镜像直链**：{cn_ipa}",
+              f"- **GitHub 官方直链**：{raw_ipa}",
+              "<!-- sidestore-sources:end -->",
+          ])
+
+          pattern = re.compile(r"<!-- sidestore-sources:start -->.*?<!-- sidestore-sources:end -->", re.S)
+          if pattern.search(body):
+              new_body = pattern.sub(section, body)
+          elif body:
+              new_body = body + "\n\n" + section
+          else:
+              new_body = section
+
+          out.write_text(new_body + "\n", encoding="utf-8")
+          print(tag)
+          PY
+          )"
+          gh release edit "$TAG_NAME" --repo "$REPO" --notes-file "$NOTES_FILE"

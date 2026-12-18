@@ -14,7 +14,9 @@ import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.onRoot
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.printToString
 import androidx.compose.ui.unit.dp
 import dev.margbug.myhongguo.bridge.HongguoApi
 import dev.margbug.myhongguo.data.AppSettings
@@ -267,8 +269,18 @@ class PlayerAndCachingUiTest {
         // Switching to 收藏 (empty) shows the iOS empty-state CTA button.
         composeRule.onNodeWithText("收藏").performClick()
         composeRule.waitForIdle()
-        composeRule.onNodeWithText("暂无收藏剧集").assertIsDisplayed()
-        composeRule.onNodeWithText("找短剧").assertIsDisplayed()
+        try {
+            composeRule.onNodeWithText("暂无收藏剧集").assertIsDisplayed()
+            composeRule.onNodeWithText("找短剧").assertIsDisplayed()
+        } catch (err: AssertionError) {
+            val tree = composeRule.onRoot().printToString()
+            throw AssertionError(
+                "${err.message}\n" +
+                    "signedIn=${library.signedIn}, recent=${library.recent.size}, favorites=${library.favorites.size}\n" +
+                    "SEMANTICS TREE:\n$tree",
+                err,
+            )
+        }
 
         // Switch back to 剧场 -> must reuse cached items with ZERO extra discover calls!
         composeRule.onNodeWithText("剧场").performClick()

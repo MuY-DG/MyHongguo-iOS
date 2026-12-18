@@ -1,26 +1,26 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# MyHongguo 上游（margbug01/MyDouyin）版本对比与红果差异筛选脚本
+# MyHongguo 移动端（iOS / Android）上游（margbug01/MyDouyin）版本对比与红果差异筛选脚本
 # 规则：
-#   1. 先对比本地 main、上游 upstream/main、最新 Tag 与 ios/myhongguo 已同步基线；
-#   2. 若远端有新提交且未传 --check-only，则仅更新本地 main（绝不切换分支、绝不修改 ios/myhongguo）；
+#   1. 先对比本地 main、上游 upstream/main、最新 Tag 与 mobile/myhongguo 已同步基线；
+#   2. 若远端有新提交且未传 --check-only，则仅更新本地 main（绝不切换分支、绝不修改 mobile/myhongguo）；
 #   3. 仅筛选与红果短剧（MyHongguo）相关的差异并分类输出，等待确认后再决定是否移植。
 
 REMOTE="upstream"
 UPSTREAM_BRANCH="main"
-IOS_BRANCH="ios/myhongguo"
+MOBILE_BRANCH="mobile/myhongguo"
 CHECK_ONLY=0
 SHOW_PATCH=0
 CUSTOM_SINCE=""
 
 usage() {
   cat <<'EOF'
-用法: ios/MyHongguo/check-upstream.sh [选项]
+用法: mobile/check-upstream.sh [选项]
 
 选项:
   --check-only     仅对比版本与差异，不执行 git fetch / 不更新本地 main
-  --since <ref>    指定差异对比起点（默认自动取 git merge-base main ios/myhongguo）
+  --since <ref>    指定差异对比起点（默认自动取 git merge-base main mobile/myhongguo）
   --patch          额外输出 internal/hg 与 go.mod 的代码 diff
   -h, --help       显示帮助
 EOF
@@ -49,12 +49,12 @@ if [[ -z "$LOCAL_MAIN_SHA" ]]; then
 fi
 LOCAL_MAIN_DESC="$(git describe --tags --always "$UPSTREAM_BRANCH")"
 
-IOS_REF="$IOS_BRANCH"
-if ! git rev-parse --verify "$IOS_REF" >/dev/null 2>&1; then
-  IOS_REF="HEAD"
+MOBILE_REF="$MOBILE_BRANCH"
+if ! git rev-parse --verify "$MOBILE_REF" >/dev/null 2>&1; then
+  MOBILE_REF="HEAD"
 fi
-IOS_SHA="$(git rev-parse --short "$IOS_REF")"
-BASE_BEFORE="$(git merge-base "$UPSTREAM_BRANCH" "$IOS_REF")"
+MOBILE_SHA="$(git rev-parse --short "$MOBILE_REF")"
+BASE_BEFORE="$(git merge-base "$UPSTREAM_BRANCH" "$MOBILE_REF")"
 BASE_BEFORE_SHORT="$(git rev-parse --short "$BASE_BEFORE")"
 BASE_BEFORE_DESC="$(git describe --tags --always "$BASE_BEFORE")"
 
@@ -69,21 +69,21 @@ REMOTE_LATEST_TAG="$(
 )"
 
 echo "============================================================"
-echo "  MyHongguo 上游更新检查"
+echo "  MyHongguo 移动端上游更新检查"
 echo "============================================================"
-echo "仓库路径         : $REPO_ROOT"
-echo "当前所在分支     : $CURRENT_BRANCH"
-echo "iOS 分支 ($IOS_REF): $IOS_SHA"
-echo "iOS 已同步基线   : $BASE_BEFORE_SHORT ($BASE_BEFORE_DESC)"
-echo "本地 $UPSTREAM_BRANCH        : ${LOCAL_MAIN_SHA:0:7} ($LOCAL_MAIN_DESC)"
+echo "仓库路径             : $REPO_ROOT"
+echo "当前所在分支         : $CURRENT_BRANCH"
+echo "开发分支 ($MOBILE_REF): $MOBILE_SHA"
+echo "移动端已同步基线     : $BASE_BEFORE_SHORT ($BASE_BEFORE_DESC)"
+echo "本地 $UPSTREAM_BRANCH            : ${LOCAL_MAIN_SHA:0:7} ($LOCAL_MAIN_DESC)"
 if [[ -n "$REMOTE_MAIN_SHA" ]]; then
-  echo "远端 $REMOTE/$UPSTREAM_BRANCH : ${REMOTE_MAIN_SHA:0:7} (最新 Tag: ${REMOTE_LATEST_TAG:-未知})"
+  echo "远端 $REMOTE/$UPSTREAM_BRANCH   : ${REMOTE_MAIN_SHA:0:7} (最新 Tag: ${REMOTE_LATEST_TAG:-未知})"
 else
-  echo "远端 $REMOTE/$UPSTREAM_BRANCH : 查询失败（请检查网络）"
+  echo "远端 $REMOTE/$UPSTREAM_BRANCH   : 查询失败（请检查网络）"
 fi
 echo "------------------------------------------------------------"
 
-# 2. 若本地 main 与远端不一致，拉取上游新代码并快进本地 main（不触碰 ios/myhongguo）
+# 2. 若本地 main 与远端不一致，拉取上游新代码并快进本地 main（不触碰 mobile/myhongguo）
 PULLED_FROM=""
 if [[ -n "$REMOTE_MAIN_SHA" && "$LOCAL_MAIN_SHA" != "$REMOTE_MAIN_SHA" ]]; then
   if [[ "$CHECK_ONLY" -eq 1 ]]; then
@@ -128,7 +128,7 @@ if [[ "$TOTAL_COMMITS" -eq 0 ]]; then
     echo "（远端仍有未拉取的新提交 ${REMOTE_MAIN_SHA:0:7}，运行不带 --check-only 的脚本即可拉取并分析差异。）"
     exit 0
   fi
-  echo "✅ 当前 iOS 分支已同步至上游最新状态，无未处理差异。"
+  echo "✅ 当前移动端分支已同步至上游最新状态，无未处理差异。"
   exit 0
 fi
 
@@ -166,7 +166,7 @@ else
 fi
 
 echo ""
-echo "### 4. 其他提及红果/短剧/漫剧的提交（桌面/UI 参考）"
+echo "### 4. 其他提及红果/短剧/漫剧的提交（桌面/移动端参考）"
 HG_MENTIONS="$(
   git log --oneline --extended-regexp --regexp-ignore-case \
     --grep='红果|短剧|漫剧|hongguo|openhongguo|myhongguo' \
@@ -190,4 +190,4 @@ fi
 
 echo ""
 echo "------------------------------------------------------------"
-echo "未对分支 $IOS_BRANCH 做任何修改。确认需要同步的条目后再执行移植更新。"
+echo "未对分支 $MOBILE_BRANCH 做任何修改。确认需要同步的条目后再执行移植更新。"

@@ -30,17 +30,17 @@ MyHongguo 是独立的 iPhone 应用，最低支持 iOS 17。它用 SwiftUI 保�
 
 ### 1. 本地开发与验证（仅需 Go 1.27.3+）
 
-保留完整仓库目录结构（远端构建 Go Bridge 时从仓库根目录读取依赖）。修改完 Go Bridge 或 Swift 代码后，在本地运行 Go 单元测试并推送到 `origin/ios/myhongguo`：
+保留完整仓库目录结构（远端构建 Go Bridge 时从仓库根目录读取依赖）。修改完 Go Bridge 或 Swift 代码后，在本地运行 Go 单元测试并推送到 `origin/mobile/myhongguo`：
 
 ```sh
 go test -count=1 ./ios/MyHongguo/Bridge/... ./internal/hg/...
 go test -count=1 -run 'TestProxy|TestLoopback' ./internal/media
-git push origin ios/myhongguo
+git push origin mobile/myhongguo
 ```
 
 ### 2. 远端编译与发布（`.github/workflows/build-ios-ipa.yml`）
 
-远端 macOS runner 自动完成 Go Bridge 测试、编译未签名 `iphoneos` Release `.ipa`、发布 GitHub Release（页面自动展示国内镜像源与官方直连源）并更新独立分支 `sidestore-source` 上的 `apps.json` 与 `apps-cn.json`（不污染 `ios/myhongguo` 分支）：
+远端 macOS runner 自动完成 Go Bridge 测试、编译未签名 `iphoneos` Release `.ipa`、发布 GitHub Release（页面自动展示国内镜像源与官方直连源）并更新独立分支 `sidestore-source` 上的 `apps.json` 与 `apps-cn.json`（不污染 `mobile/myhongguo` 分支）：
 
 - **仅验证编译，不发版（适合纯基线对齐或试编）**：
   ```sh
@@ -67,7 +67,7 @@ git push origin ios/myhongguo
    ```
 2. 工作流会在约 10 秒内同步刷新 `sidestore-source` 分支的 `apps-cn.json` 与最新 GitHub Release 页面上的加速链接；最后在手机 SideStore 中更新订阅源前缀即可。
 
-> 上游差异对比与同步规范见 [UPSTREAM_SYNC.md](UPSTREAM_SYNC.md)。
+> 移动端双端总览见 [mobile/README.md](../../mobile/README.md)，上游差异对比与同步发版规范见 [mobile/UPSTREAM_SYNC.md](../../mobile/UPSTREAM_SYNC.md)。
 
 ## 播放与交互说明
 

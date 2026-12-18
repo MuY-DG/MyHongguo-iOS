@@ -75,18 +75,33 @@ jobs:
             echo "apps-cn.json already up to date."
           fi
 
-      - name: Update latest GitHub Release notes with new mirror URLs
+      - name: Update latest iOS GitHub Release notes with new mirror URLs
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           REPO: ${{ github.repository }}
           CN_MIRROR_PREFIX: ${{ inputs.cn_mirror_prefix || vars.CN_MIRROR_PREFIX || 'https://gh-proxy.com/' }}
         run: |
           set -euo pipefail
-          LATEST_FILE="$RUNNER_TEMP/latest-release.json"
-          if ! gh release view --repo "$REPO" --json tagName,body,assets > "$LATEST_FILE" 2>/dev/null; then
-            echo "No published release found; skipping release notes update."
+          RELEASES_FILE="$RUNNER_TEMP/releases-list.json"
+          gh release list --repo "$REPO" --limit 30 --json tagName,isDraft,isPrerelease > "$RELEASES_FILE"
+          IOS_TAG="$(python3 - "$RELEASES_FILE" <<'PY'
+          import json
+          import pathlib
+          import sys
+
+          releases = json.loads(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8"))
+          for r in releases:
+              if not r.get("isDraft") and not r.get("isPrerelease") and str(r.get("tagName", "")).startswith("ios-v"):
+                  print(r["tagName"])
+                  break
+          PY
+          )"
+          if [[ -z "$IOS_TAG" ]]; then
+            echo "No published ios-v* release found; skipping release notes update."
             exit 0
           fi
+          LATEST_FILE="$RUNNER_TEMP/latest-release.json"
+          gh release view "$IOS_TAG" --repo "$REPO" --json tagName,body,assets > "$LATEST_FILE"
           NOTES_FILE="$RUNNER_TEMP/release-notes.md"
           TAG_NAME="$(python3 - "$LATEST_FILE" "$NOTES_FILE" <<'PY'
           import json

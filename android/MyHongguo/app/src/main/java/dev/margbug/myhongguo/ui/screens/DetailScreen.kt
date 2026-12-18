@@ -132,30 +132,31 @@ fun DetailScreen(
                 }.getOrDefault(emptyList())
             }
 
-            val resolvedSeries = sDef.await()?.takeIf { it.id.isNotEmpty() } ?: detail
             val resolvedEps = eDef.await()
+            episodes = resolvedEps
+            sDef.await()?.takeIf { it.id.isNotEmpty() }?.let { detail = it }
+            loading = false
+            if (resolvedEps.isEmpty() && !detail.isUpcoming) {
+                error = if (library.hasWatched(detail.id)) "MuYbaby 暂未获取到这部剧的剧集列表" else "暂无可播放的剧集"
+            }
+
             val resolvedSeasons = seaDef.await()
             val resolvedRelated = relDef.await()
             val resolvedReviews = revDef.await()
 
-            detail = resolvedSeries
-            episodes = resolvedEps
             seasons = resolvedSeasons
             related = resolvedRelated
             reviews = resolvedReviews
 
             detailStore.putBundle(
                 SeriesDetailBundle(
-                    series = resolvedSeries,
+                    series = detail,
                     episodes = resolvedEps,
                     seasons = resolvedSeasons,
                     related = resolvedRelated,
                     reviews = resolvedReviews,
                 )
             )
-            if (resolvedEps.isEmpty() && !resolvedSeries.isUpcoming) {
-                error = if (library.hasWatched(resolvedSeries.id)) "MuYbaby 暂未获取到这部剧的剧集列表" else "暂无可播放的剧集"
-            }
         } catch (e: Throwable) {
             error = e.message ?: "加载剧集详情失败"
         } finally {

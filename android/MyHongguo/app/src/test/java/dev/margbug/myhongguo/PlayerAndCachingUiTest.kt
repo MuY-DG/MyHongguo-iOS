@@ -263,10 +263,13 @@ class PlayerAndCachingUiTest {
         composeRule.waitForIdle()
         assertEquals(rankCountAfterFirstVisit, recordedCalls.count { it.action == "rank" })
 
-        // Tap title to open Detail -> tap 开始播放 -> mounts standalone PlayerScreen without crashing!
+        // Tap title to open Detail -> wait for episodes to populate -> tap 开始播放 -> mounts standalone PlayerScreen without crashing!
         composeRule.onNodeWithText("测试榜单热剧").performClick()
         composeRule.waitUntil(timeoutMillis = 5_000) {
-            recordedCalls.any { it.action == "series" && it.seriesID == "s-rank-1" }
+            runCatching {
+                composeRule.onNodeWithText("选集（共 2 集）").assertIsDisplayed()
+                true
+            }.getOrDefault(false)
         }
         composeRule.onNodeWithText("开始播放").assertIsDisplayed().performClick()
         composeRule.waitUntil(timeoutMillis = 5_000) {

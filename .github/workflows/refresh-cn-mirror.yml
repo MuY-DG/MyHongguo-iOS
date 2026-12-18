@@ -82,21 +82,22 @@ jobs:
           CN_MIRROR_PREFIX: ${{ inputs.cn_mirror_prefix || vars.CN_MIRROR_PREFIX || 'https://gh-proxy.com/' }}
         run: |
           set -euo pipefail
-          LATEST_JSON="$(gh release view --repo "$REPO" --json tagName,body,assets 2>/dev/null || true)"
-          if [[ -z "$LATEST_JSON" ]]; then
+          LATEST_FILE="$RUNNER_TEMP/latest-release.json"
+          if ! gh release view --repo "$REPO" --json tagName,body,assets > "$LATEST_FILE" 2>/dev/null; then
             echo "No published release found; skipping release notes update."
             exit 0
           fi
           NOTES_FILE="$RUNNER_TEMP/release-notes.md"
-          TAG_NAME="$(printf '%s' "$LATEST_JSON" | python3 - "$NOTES_FILE" <<'PY'
+          TAG_NAME="$(python3 - "$LATEST_FILE" "$NOTES_FILE" <<'PY'
           import json
           import os
           import pathlib
           import re
           import sys
 
-          out = pathlib.Path(sys.argv[1])
-          data = json.load(sys.stdin)
+          src = pathlib.Path(sys.argv[1])
+          out = pathlib.Path(sys.argv[2])
+          data = json.loads(src.read_text(encoding="utf-8"))
           repo = os.environ["REPO"]
           tag = data["tagName"]
           body = (data.get("body") or "").strip()

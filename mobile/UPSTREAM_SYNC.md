@@ -16,9 +16,9 @@
 | 上游镜像分支 | `main` | **保持与 `upstream/main` 完全一致，严禁直接提交移动端代码** |
 | 移动端开发分支 | `mobile/myhongguo` | 统一存放 iOS 与 Android 独立红果端移植、Bridge 适配、UI 优化与远端工作流 |
 | SideStore 源分支 | `sidestore-source` | 由 Actions 自动维护 `apps.json`、`apps-cn.json` 与 `icon.png`，与开发分支完全隔离 |
-| 移动端共享目录 | `mobile/` | 双端总览、同步规范与上游差异对比脚本（`mobile/check-upstream.sh`） |
-| iOS 工程目录 | `ios/MyHongguo/` | Xcode 工程（供远端 macOS runner 编译）、Swift 源码与 Go Bridge |
-| Android 工程目录 | `android/MyHongguo/`（规划中） | 独立红果安卓手机端工程（供远端 Ubuntu runner 编译）与 JNI Bridge |
+| 移动端共享目录 | `mobile/` | 双端总览、共享 Go Bridge（`mobile/hgbridge/`）、同步规范与上游差异对比脚本（`mobile/check-upstream.sh`） |
+| iOS 工程目录 | `ios/MyHongguo/` | Xcode 工程（供远端 macOS runner 编译）、Swift 源码与 C Bridge 薄壳（展示名 `MuYbaby`） |
+| Android 工程目录 | `android/MyHongguo/` | 独立安卓手机端工程（供远端 Ubuntu runner 编译）、Kotlin Compose + Media3 与 JNI Bridge 薄壳（展示名 `MuYbaby`） |
 
 ---
 
@@ -66,7 +66,7 @@
 2. 如有新能力，同步补齐 Go Bridge 与各平台前端实现（iOS Swift / 后续 Android Kotlin）；
 3. 本地运行 Go 单元测试（不依赖 Xcode 或 Android SDK）：
    ```sh
-   go test -count=1 ./ios/MyHongguo/Bridge/... ./internal/hg/...
+   go test -count=1 ./mobile/hgbridge/... ./ios/MyHongguo/Bridge/... ./internal/hg/...
    go test -count=1 -run 'TestProxy|TestLoopback' ./internal/media
    ```
 4. 确认测试通过后，在 `mobile/myhongguo` 分支提交并推送到 `origin`：
@@ -83,8 +83,15 @@
        ```sh
        gh workflow run build-ios-ipa.yml -f publish_release=true
        ```
-   - **Android 独立手机端（规划，待 `android/MyHongguo/` 落地后启用 `build-android-apk.yml`）**：
-     - 同样遵循「本地零 SDK/NDK 编译，远端 `ubuntu-latest` 编译验证（`publish_release=false`）或使用 Secrets Keystore 出正式签名 Release APK（`publish_release=true` / `android-v*` Tag）」，Release 页面同样附带国内镜像下载直链。
+   - **Android 独立手机端（`build-android-apk.yml`，`ubuntu-latest` 编 16 KB 对齐 JNI `.so` + Gradle 单测打包）**：
+     - 仅做远端编译验证（不发 Release）：
+       ```sh
+       gh workflow run build-android-apk.yml --ref mobile/myhongguo -f publish_release=false
+       ```
+     - 远端编译并发布 `android-v*` Release（有 Secrets Keystore 出正式签名 Release APK，附国内镜像与官方直链）：
+       ```sh
+       gh workflow run build-android-apk.yml --ref mobile/myhongguo -f publish_release=true
+       ```
 6. 可用 `gh run watch` 跟踪远端构建结果，确认编译 0 错误并完成发版。
 
 ---
@@ -95,7 +102,7 @@
 | :--- | :--- | :--- |
 | iOS 云端编包工作流 | `.github/workflows/build-ios-ipa.yml` | 跑 Go Bridge 单测、编译未签名 `iphoneos` Release `.ipa`、发布 `ios-v*` Release（页面自动展示双源与双直链）并更新 `sidestore-source` 分支 |
 | SideStore 快速换源工作流 | `.github/workflows/refresh-cn-mirror.yml` | 基于 `apps.json` 重新生成 `apps-cn.json`，并仅同步刷新最新 `ios-v*` Release 页面上的国内镜像链接（Ubuntu runner，约 10 秒，与后续 `android-v*` Release 互不干扰） |
-| Android 云端编包工作流 | `.github/workflows/build-android-apk.yml`（规划） | 待 `android/MyHongguo/` 建立后接入：Ubuntu runner 编 Go JNI `.so` + Gradle 签名打包，发 `android-v*` Release（附国内镜像与官方直链） |
+| Android 云端编包工作流 | `.github/workflows/build-android-apk.yml` | Ubuntu runner 跑 `mobile/hgbridge` 测试、编 16 KB 对齐 Go JNI `.so` + Gradle 打包，发 `android-v*` Release（附国内镜像与官方直链） |
 | 镜像前缀变量 | 仓库 Variable `CN_MIRROR_PREFIX` | 默认 `https://gh-proxy.com/`，换镜像时仅需改该变量并运行 `refresh-cn-mirror.yml` |
 | SideStore 国内源 | `https://gh-proxy.com/https://raw.githubusercontent.com/MuY-DG/MyHongguo-iOS/sidestore-source/apps-cn.json` | 含镜像化 `sourceURL`、`iconURL` 及全部 `downloadURL`，兼容 SideStore 本地 VPN 免代理直连 |
 | SideStore 官方源 | `https://raw.githubusercontent.com/MuY-DG/MyHongguo-iOS/sidestore-source/apps.json` | GitHub 官方直连源 |
@@ -111,19 +118,22 @@
 ./mobile/check-upstream.sh --patch
 
 # 2. 本地 Go 单元测试（改动后必跑）
-go test -count=1 ./ios/MyHongguo/Bridge/... ./internal/hg/...
+go test -count=1 ./mobile/hgbridge/... ./ios/MyHongguo/Bridge/... ./internal/hg/...
 go test -count=1 -run 'TestProxy|TestLoopback' ./internal/media
 
-# 3. 推送移动端分支并触发远端 iOS 仅编译验证（不发 Release / 不推 SideStore）
+# 3. 推送移动端分支并触发远端 iOS / Android 仅编译验证（不发 Release / 不推 SideStore）
 git push origin mobile/myhongguo
-gh workflow run build-ios-ipa.yml -f publish_release=false
+gh workflow run build-ios-ipa.yml --ref mobile/myhongguo -f publish_release=false
+gh workflow run build-android-apk.yml --ref mobile/myhongguo -f publish_release=false
 
-# 4. 推送并触发远端 iOS 正式发版（产出 IPA + Release 双源展示 + SideStore 自动更新）
+# 4. 推送并触发远端正式发版（iOS 产出 IPA + SideStore 自动更新；Android 产出 APK + 国内镜像直链）
 git push origin mobile/myhongguo
-gh workflow run build-ios-ipa.yml -f publish_release=true
+gh workflow run build-ios-ipa.yml --ref mobile/myhongguo -f publish_release=true
+gh workflow run build-android-apk.yml --ref mobile/myhongguo -f publish_release=true
 
-# 5. 通过打 Tag 自动发版（iOS 用 ios-v*；后续 Android 用 android-v*）
+# 5. 通过打 Tag 自动发版（iOS 用 ios-v*；Android 用 android-v*）
 git tag ios-v0.3.23 && git push origin ios-v0.3.23
+git tag android-v0.3.23 && git push origin android-v0.3.23
 
 # 6. 公共镜像失效时 10 秒切换国内镜像前缀（同步更新 apps-cn.json 与最新 iOS Release 页面）
 gh variable set CN_MIRROR_PREFIX --body "https://新镜像域名/"

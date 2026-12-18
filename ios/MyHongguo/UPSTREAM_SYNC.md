@@ -1,6 +1,8 @@
-# MyHongguo 上游同步与差异排查规范
+# MyHongguo 开发、上游同步与远端发版规范
 
-本文件定义了日常跟踪上游仓库 `https://github.com/margbug01/MyDouyin` 并选择性向 iOS 端（MyHongguo）移植红果短剧变更的标准流程。
+本文件定义了跟踪上游仓库 `https://github.com/margbug01/MyDouyin`、在 `ios/myhongguo` 分支开发移植红果短剧变更，以及通过 GitHub Actions 远端编译打包并发布至 SideStore 的标准流程。
+
+> **核心原则**：本地仅负责代码开发、上游对比与 Go 单元测试，**不再在本地安装 Xcode、不再本地编译或通过 USB 真机安装**；所有 iOS 编译验证、未签名 `.ipa` 打包、GitHub Release 发布与 SideStore 订阅源更新统一在远端 GitHub Actions 完成，手机端通过 SideStore 直接拉取更新。
 
 ---
 
@@ -8,17 +10,18 @@
 
 | 项目 | 位置 / 名称 | 职责 |
 | :--- | :--- | :--- |
-| 本地仓库根目录 | `<仓库根目录>` | 上游与 iOS 共用同一仓库 |
-| 远端上游 | `upstream`（`https://github.com/margbug01/MyDouyin.git`） | 上游官方仓库（只拉不推） |
-| 个人 Fork 远端 | `origin`（`https://github.com/MuY-DG/MyHongguo-iOS.git`） | 托管 iOS 分支、GitHub Actions 云端编 IPA 与 SideStore 订阅源 |
+| 本地仓库根目录 | `<仓库根目录>` | 上游与 iOS 共用同一仓库，本地仅需 Go 1.27.3+ 与 `gh` CLI |
+| 远端上游 | `upstream`（`https://github.com/margbug01/MyDouyin.git`） | 上游官方仓库（只拉不推，`pushurl = DISABLED`） |
+| 个人 Fork 远端 | `origin`（`https://github.com/MuY-DG/MyHongguo-iOS.git`） | 默认分支 `ios/myhongguo`，负责远端编译 `.ipa`、发布 Release 与托管 SideStore 源 |
 | 上游镜像分支 | `main` | **保持与 `upstream/main` 完全一致，严禁直接提交 iOS 代码** |
-| iOS 开发分支 | `ios/myhongguo` | 存放所有 iOS 端移植、Bridge 适配与 UI/体验优化 |
-| iOS 工程目录 | `ios/MyHongguo/` | Xcode 工程、Swift 源码、Go Bridge 与本同步工具 |
-| 差异检查脚本 | `ios/MyHongguo/check-upstream.sh` | 一键对比版本、拉取最新 `main` 并筛选红果相关差异 |
+| iOS 开发分支 | `ios/myhongguo` | 存放所有 iOS 端移植、Bridge 适配、UI/体验优化与远端工作流 |
+| SideStore 源分支 | `sidestore-source` | 由 Actions 自动维护 `apps.json`、`apps-cn.json` 与 `icon.png`，与开发分支完全隔离 |
+| iOS 工程目录 | `ios/MyHongguo/` | Xcode 工程（供远端编译）、Swift 源码、Go Bridge 与同步脚本 |
+| 差异检查脚本 | `ios/MyHongguo/check-upstream.sh` | 一键对比版本、拉取最新 `upstream/main` 并筛选红果相关差异 |
 
 ---
 
-## 2. 「查看更新差异」标准执行流程（SOP）
+## 2. 「查看更新差异」与同步标准流程（SOP）
 
 当用户提出 **「查看更新差异」**（或类似“看看上游有没有更新 / 对比一下红果差异”）时，严格按以下 4 步执行：
 
@@ -55,77 +58,69 @@
 4. **无需同步**：
    - 非红果平台（抖音、B 站、YouTube 等）、桌面端快捷键/托盘/窗口管理、TV 端及非 iOS 平台构建改动（仅做一句话汇总，不展开噪音）。
 
-### 第 4 步：等待用户确认后再执行移植更新
-在收到用户明确回复（例如“同步必须和建议项”或“全部同步”）后，再执行更新流程：
+### 第 4 步：等待用户确认后再执行移植、远端验证与发布
+在收到用户明确回复（例如“同步必须和建议项”或“全部同步”）后，按以下顺序执行：
+
 1. 在 `ios/myhongguo` 分支合并上游或按需同步目标改动（注意保护 iOS 端已定制的 UI 与体验逻辑，不要被桌面改动误覆盖）；
 2. 如有新能力，同步补齐 `ios/MyHongguo/Bridge` 与 Swift 端实现；
-3. 运行 Go 单元测试：
+3. 本地运行 Go 单元测试（不依赖 Xcode）：
    ```sh
    go test -count=1 ./ios/MyHongguo/Bridge/... ./internal/hg/...
    go test -count=1 -run 'TestProxy|TestLoopback' ./internal/media
    ```
-4. iOS 编译验证与按需真机安装（保持 `project.pbxproj` 中不写死签名 Team，通过命令行传参）：
-   - **纯对齐基线、无红果功能/播放/UI 行为变化时**：仅执行编译检查，**不安装到真机**；
-   - **包含红果功能、播放修复或 iOS 代码改动时**：编译通过后再执行安装命令推送至已连接的 iPhone。
+4. 确认测试通过后，在 `ios/myhongguo` 分支提交并推送到 `origin`：
    ```sh
-   # 编译验证（所有同步场景必跑）
-   DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer xcodebuild \
-     -project ios/MyHongguo/MyHongguo.xcodeproj -scheme MyHongguo \
-     -configuration Debug -sdk iphoneos -destination 'id=<YOUR_DEVICE_UDID>' \
-     -derivedDataPath "${TMPDIR:-/tmp}/MyHongguo-device-derived" \
-     DEVELOPMENT_TEAM=<YOUR_TEAM_ID> -allowProvisioningUpdates build
-
-   # 真机安装（仅当存在红果功能/播放/iOS 代码变化时执行）
-   DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer xcrun devicectl device install app \
-     --device <YOUR_DEVICE_UDID> \
-     "${TMPDIR:-/tmp}/MyHongguo-device-derived/Build/Products/Debug-iphoneos/MyHongguo.app"
+   git push origin ios/myhongguo
    ```
-5. 确认 0 编译警告、测试通过后，在 `ios/myhongguo` 分支提交。
+5. 触发远端 GitHub Actions（`build-ios-ipa.yml`）进行 iOS 编译验证或正式发版（保持 `project.pbxproj` 不写死签名 Team，远端统一编未签名 `.ipa` 交由手机 SideStore 签名安装）：
+   - **纯对齐基线、无红果功能/播放/UI 行为变化时**：仅做远端编译验证，**不发布 Release、不推送 SideStore 更新**：
+     ```sh
+     gh workflow run build-ios-ipa.yml -f publish_release=false
+     ```
+   - **包含红果功能、播放修复或 iOS 代码改动时**：远端编译并发布新版（自动更新 GitHub Release 页面与双 SideStore 源，手机在 SideStore 内一键更新）：
+     ```sh
+     gh workflow run build-ios-ipa.yml -f publish_release=true
+     ```
+6. 可用 `gh run watch` 跟踪远端构建结果，确认编译 0 错误并完成发版。
 
 ---
 
-## 3. 脚本常用命令速查
-
-```sh
-# 1. 标准检查：对比版本 -> 有更新则自动拉取更新本地 main -> 输出红果差异清单
-./ios/MyHongguo/check-upstream.sh
-
-# 2. 只读检查：只看版本是否一致，不拉取代码
-./ios/MyHongguo/check-upstream.sh --check-only
-
-# 3. 输出红果核心代码完整 diff（internal/hg + go.mod）
-./ios/MyHongguo/check-upstream.sh --patch
-
-# 4. 指定起点对比（例如对比某个历史 Tag 到最新 main）
-./ios/MyHongguo/check-upstream.sh --since v0.2.79
-```
-
----
-
-## 4. 云端出包与 SideStore 源维护
-
-当本机未安装 Xcode，或在完成上游同步并推送 `ios/myhongguo` 后需要发版给手机 SideStore 更新时，直接走 GitHub Actions：
+## 3. 远端工作流与 SideStore 源维护
 
 | 项目 | 位置 / 地址 | 说明 |
 | :--- | :--- | :--- |
-| 云端编包工作流 | `.github/workflows/build-ios-ipa.yml` | 跑 Go Bridge 单测、编译未签名 `iphoneos` Release `.ipa`、发布 GitHub Release 并更新 `sidestore-source` 分支 |
-| 快速换源工作流 | `.github/workflows/refresh-cn-mirror.yml` | 仅基于 `apps.json` 重新生成国内镜像版 `apps-cn.json`（Ubuntu runner，约 10 秒，无需重编 Xcode） |
-| 订阅源独立分支 | `sidestore-source` | 存放 `apps.json`、`apps-cn.json`、`icon.png`，与 `ios/myhongguo` 隔离避免自动提交冲突 |
-| 镜像前缀变量 | 仓库 Variable `CN_MIRROR_PREFIX` | 默认 `https://gh-proxy.com/`，换镜像时只需修改该变量并运行 `refresh-cn-mirror.yml` |
-| SideStore 国内源 | `https://gh-proxy.com/https://raw.githubusercontent.com/MuY-DG/MyHongguo-iOS/sidestore-source/apps-cn.json` | 含镜像化 `sourceURL`、`iconURL` 及所有 `downloadURL`，兼容 SideStore 本地 VPN 免代理直连 |
-| SideStore 原版源 | `https://raw.githubusercontent.com/MuY-DG/MyHongguo-iOS/sidestore-source/apps.json` | GitHub 官方直连源 |
+| 云端编包工作流 | `.github/workflows/build-ios-ipa.yml` | 跑 Go Bridge 单测、编译未签名 `iphoneos` Release `.ipa`、发布 Release（页面自动展示双源与双直链）并更新 `sidestore-source` 分支 |
+| 快速换源工作流 | `.github/workflows/refresh-cn-mirror.yml` | 基于 `apps.json` 重新生成 `apps-cn.json` 并同步刷新最新 Release 页面上的国内镜像链接（Ubuntu runner，约 10 秒，无需重编 `.ipa`） |
+| 镜像前缀变量 | 仓库 Variable `CN_MIRROR_PREFIX` | 默认 `https://gh-proxy.com/`，换镜像时仅需改该变量并运行 `refresh-cn-mirror.yml` |
+| SideStore 国内源 | `https://gh-proxy.com/https://raw.githubusercontent.com/MuY-DG/MyHongguo-iOS/sidestore-source/apps-cn.json` | 含镜像化 `sourceURL`、`iconURL` 及全部 `downloadURL`，兼容 SideStore 本地 VPN 免代理直连 |
+| SideStore 官方源 | `https://raw.githubusercontent.com/MuY-DG/MyHongguo-iOS/sidestore-source/apps.json` | GitHub 官方直连源 |
 
-常用发布与换源命令：
+---
+
+## 4. 常用命令速查
 
 ```sh
-# 1. 推送 iOS 分支并触发云端编译发版（同时更新两个 SideStore 源）
+# 1. 上游差异检查（拉取更新本地 main -> 输出红果差异清单；只读加 --check-only）
+./ios/MyHongguo/check-upstream.sh
+./ios/MyHongguo/check-upstream.sh --check-only
+./ios/MyHongguo/check-upstream.sh --patch
+
+# 2. 本地 Go 单元测试（改动后必跑）
+go test -count=1 ./ios/MyHongguo/Bridge/... ./internal/hg/...
+go test -count=1 -run 'TestProxy|TestLoopback' ./internal/media
+
+# 3. 推送并触发远端仅编译验证（不发 Release / 不推 SideStore）
+git push origin ios/myhongguo
+gh workflow run build-ios-ipa.yml -f publish_release=false
+
+# 4. 推送并触发远端正式发版（产出 IPA + Release 双源展示 + SideStore 自动更新）
 git push origin ios/myhongguo
 gh workflow run build-ios-ipa.yml -f publish_release=true
 
-# 2. 或通过打 Tag 自动发版
+# 5. 通过打 Tag 自动发版
 git tag ios-v0.3.1 && git push origin ios-v0.3.1
 
-# 3. 公共镜像失效时快速切换国内镜像前缀（无需重编 IPA）
+# 6. 公共镜像失效时 10 秒切换国内镜像前缀（同步更新 apps-cn.json 与最新 Release 页面）
 gh variable set CN_MIRROR_PREFIX --body "https://新镜像域名/"
 gh workflow run refresh-cn-mirror.yml
 ```

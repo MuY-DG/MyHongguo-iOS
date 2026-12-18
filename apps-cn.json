@@ -1,0 +1,40 @@
+{
+  "name": "MyHongguo (CN)",
+  "subtitle": "红果短剧 iPhone 原生客户端",
+  "description": "MyHongguo 独立 iPhone 客户端自构建源（基于 MyDouyin 红果核心）。",
+  "iconURL": "https://gh-proxy.com/https://raw.githubusercontent.com/MuY-DG/MyHongguo-iOS/sidestore-source/icon.png",
+  "website": "https://github.com/MuY-DG/MyHongguo-iOS",
+  "sourceURL": "https://gh-proxy.com/https://raw.githubusercontent.com/MuY-DG/MyHongguo-iOS/sidestore-source/apps-cn.json",
+  "tintColor": "#E53935",
+  "featuredApps": [
+    "dev.margbug.myhongguo"
+  ],
+  "apps": [
+    {
+      "name": "MyHongguo",
+      "bundleIdentifier": "dev.margbug.myhongguo",
+      "developerName": "MuY-DG",
+      "subtitle": "红果短剧与漫剧 iPhone 客户端",
+      "localizedDescription": "独立的红果短剧 iPhone 应用（最低支持 iOS 17），采用 SwiftUI 与 AVPlayer，复用 MyDouyin Go 红果客户端核心与本机回环媒体代理。",
+      "iconURL": "https://gh-proxy.com/https://raw.githubusercontent.com/MuY-DG/MyHongguo-iOS/sidestore-source/icon.png",
+      "tintColor": "#E53935",
+      "category": "entertainment",
+      "versions": [
+        {
+          "version": "0.3.0",
+          "buildVersion": "101",
+          "date": "2026-12-18T04:19:58Z",
+          "localizedDescription": "MyHongguo iOS 0.3.0 (build 101, 1e9863d): ci(ios): add unsigned IPA GitHub Actions build, SideStore source, and upstream remote setup",
+          "downloadURL": "https://gh-proxy.com/https://github.com/MuY-DG/MyHongguo-iOS/releases/download/ios-v0.3.0-b101/MyHongguo-0.3.0-b101.ipa",
+          "size": 6782086,
+          "minOSVersion": "17.0"
+        }
+      ],
+      "appPermissions": {
+        "entitlements": [],
+        "privacy": {}
+      }
+    }
+  ],
+  "news": []
+}

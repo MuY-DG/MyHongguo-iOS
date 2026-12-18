@@ -99,3 +99,33 @@
 # 4. 指定起点对比（例如对比某个历史 Tag 到最新 main）
 ./ios/MyHongguo/check-upstream.sh --since v0.2.79
 ```
+
+---
+
+## 4. 云端出包与 SideStore 源维护
+
+当本机未安装 Xcode，或在完成上游同步并推送 `ios/myhongguo` 后需要发版给手机 SideStore 更新时，直接走 GitHub Actions：
+
+| 项目 | 位置 / 地址 | 说明 |
+| :--- | :--- | :--- |
+| 云端编包工作流 | `.github/workflows/build-ios-ipa.yml` | 跑 Go Bridge 单测、编译未签名 `iphoneos` Release `.ipa`、发布 GitHub Release 并更新 `sidestore-source` 分支 |
+| 快速换源工作流 | `.github/workflows/refresh-cn-mirror.yml` | 仅基于 `apps.json` 重新生成国内镜像版 `apps-cn.json`（Ubuntu runner，约 10 秒，无需重编 Xcode） |
+| 订阅源独立分支 | `sidestore-source` | 存放 `apps.json`、`apps-cn.json`、`icon.png`，与 `ios/myhongguo` 隔离避免自动提交冲突 |
+| 镜像前缀变量 | 仓库 Variable `CN_MIRROR_PREFIX` | 默认 `https://gh-proxy.com/`，换镜像时只需修改该变量并运行 `refresh-cn-mirror.yml` |
+| SideStore 国内源 | `https://gh-proxy.com/https://raw.githubusercontent.com/MuY-DG/MyHongguo-iOS/sidestore-source/apps-cn.json` | 含镜像化 `sourceURL`、`iconURL` 及所有 `downloadURL`，兼容 SideStore 本地 VPN 免代理直连 |
+| SideStore 原版源 | `https://raw.githubusercontent.com/MuY-DG/MyHongguo-iOS/sidestore-source/apps.json` | GitHub 官方直连源 |
+
+常用发布与换源命令：
+
+```sh
+# 1. 推送 iOS 分支并触发云端编译发版（同时更新两个 SideStore 源）
+git push origin ios/myhongguo
+gh workflow run build-ios-ipa.yml -f publish_release=true
+
+# 2. 或通过打 Tag 自动发版
+git tag ios-v0.3.1 && git push origin ios-v0.3.1
+
+# 3. 公共镜像失效时快速切换国内镜像前缀（无需重编 IPA）
+gh variable set CN_MIRROR_PREFIX --body "https://新镜像域名/"
+gh workflow run refresh-cn-mirror.yml
+```

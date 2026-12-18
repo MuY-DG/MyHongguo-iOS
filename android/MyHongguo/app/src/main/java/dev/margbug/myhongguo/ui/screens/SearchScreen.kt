@@ -11,22 +11,30 @@ import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.asPaddingValues
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBars
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.grid.GridCells
+import androidx.compose.foundation.lazy.grid.GridItemSpan
+import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
+import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.rounded.ArrowBack
-import androidx.compose.material.icons.rounded.Clear
+import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowLeft
+import androidx.compose.material.icons.rounded.Cancel
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -39,8 +47,12 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import dev.margbug.myhongguo.bridge.HongguoApi
@@ -48,16 +60,23 @@ import dev.margbug.myhongguo.data.SearchStore
 import dev.margbug.myhongguo.model.BridgeRequest
 import dev.margbug.myhongguo.model.CursorPageDTO
 import dev.margbug.myhongguo.model.Series
-import dev.margbug.myhongguo.ui.components.ChoicePillRow
+import dev.margbug.myhongguo.ui.components.CompactChip
 import dev.margbug.myhongguo.ui.components.EmptyBox
 import dev.margbug.myhongguo.ui.components.FailureBox
 import dev.margbug.myhongguo.ui.components.LoadMoreButton
-import dev.margbug.myhongguo.ui.components.SeriesRowCard
+import dev.margbug.myhongguo.ui.components.TheaterSeriesCard
+import dev.margbug.myhongguo.ui.theme.LocalIsDarkTheme
 import dev.margbug.myhongguo.ui.theme.MuYbabyColors
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
-private val SEARCH_FILTERS = listOf("全部", "真人剧", "漫剧", "AI剧", "影视剧")
+private val SEARCH_FILTERS = listOf(
+    "" to "全部",
+    "content_type_short_play" to "真人剧",
+    "content_type_dynamic_comic" to "漫剧",
+    "content_type_ai_dynamic_comic" to "AI剧",
+    "content_type_long_video" to "影视剧",
+)
 
 @Composable
 fun SearchScreen(
@@ -68,9 +87,12 @@ fun SearchScreen(
     onOpenDetail: (Series) -> Unit,
 ) {
     val scope = rememberCoroutineScope()
-    var query by remember { mutableStateOf(initialQuery) }
+    val dark = LocalIsDarkTheme.current
+    val keyboard = LocalSoftwareKeyboardController.current
+
+    var input by remember { mutableStateOf(initialQuery) }
     var submittedQuery by remember { mutableStateOf(initialQuery) }
-    var filter by remember { mutableStateOf("全部") }
+    var filter by remember { mutableStateOf("") }
 
     val hotSearch = searchStore.hotSearch
     var suggestions by remember { mutableStateOf<List<String>>(emptyList()) }
@@ -81,12 +103,21 @@ fun SearchScreen(
     var loading by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }
 
+    fun submit(raw: String) {
+        val trimmed = raw.trim()
+        if (trimmed.isEmpty()) return
+        input = trimmed
+        submittedQuery = trimmed
+        suggestions = emptyList()
+        keyboard?.hide()
+    }
+
     LaunchedEffect(Unit) {
         searchStore.ensureHotLoaded()
     }
 
-    LaunchedEffect(query) {
-        val trimmed = query.trim()
+    LaunchedEffect(input) {
+        val trimmed = input.trim()
         if (trimmed.isEmpty() || trimmed == submittedQuery) {
             suggestions = emptyList()
             return@LaunchedEffect
@@ -94,7 +125,9 @@ fun SearchScreen(
         delay(240)
         runCatching {
             HongguoApi.items<String>(BridgeRequest(action = "suggest", query = trimmed))
-        }.onSuccess { suggestions = it }
+        }.onSuccess { list ->
+            suggestions = list.distinct().take(8)
+        }
     }
 
     suspend fun runSearch(reset: Boolean) {
@@ -125,101 +158,146 @@ fun SearchScreen(
     }
 
     val statusTop = WindowInsets.statusBars.asPaddingValues().calculateTopPadding()
+    val pageBg = if (dark) MuYbabyColors.DarkCanvas else MuYbabyColors.LightSurface
 
     Column(
         modifier = Modifier
             .fillMaxSize()
-            .background(MaterialTheme.colorScheme.background)
+            .background(pageBg)
             .padding(top = statusTop),
     ) {
-        // Search top bar
+        // Sleek 44dp iOS-style capsule search header
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 10.dp, vertical = 8.dp),
+                .padding(start = 6.dp, end = 14.dp, top = 8.dp, bottom = 8.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(6.dp),
         ) {
-            Icon(
-                imageVector = Icons.AutoMirrored.Rounded.ArrowBack,
-                contentDescription = "返回",
+            Box(
                 modifier = Modifier
                     .size(40.dp)
-                    .clickable(onClick = onBack)
-                    .padding(8.dp),
-            )
-            OutlinedTextField(
-                value = query,
-                onValueChange = { query = it },
-                placeholder = { Text("搜索短剧、漫剧或演员", fontSize = 14.sp) },
-                singleLine = true,
-                shape = RoundedCornerShape(14.dp),
-                leadingIcon = { Icon(Icons.Rounded.Search, contentDescription = null) },
-                trailingIcon = {
-                    if (query.isNotEmpty()) {
-                        Icon(
-                            imageVector = Icons.Rounded.Clear,
-                            contentDescription = "清空",
-                            modifier = Modifier.clickable {
-                                query = ""
+                    .clip(CircleShape)
+                    .clickable(onClick = onBack),
+                contentAlignment = Alignment.Center,
+            ) {
+                Icon(
+                    imageVector = Icons.AutoMirrored.Rounded.KeyboardArrowLeft,
+                    contentDescription = "返回",
+                    tint = MaterialTheme.colorScheme.onSurface,
+                    modifier = Modifier.size(28.dp),
+                )
+            }
+
+            Row(
+                modifier = Modifier
+                    .weight(1f)
+                    .height(42.dp)
+                    .clip(CircleShape)
+                    .background(MaterialTheme.colorScheme.onSurface.copy(alpha = if (dark) 0.10f else 0.06f))
+                    .padding(horizontal = 14.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.Search,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.size(18.dp),
+                )
+                Box(modifier = Modifier.weight(1f), contentAlignment = Alignment.CenterStart) {
+                    if (input.isEmpty()) {
+                        Text(
+                            text = "搜索短剧、漫剧、演员",
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            fontSize = 14.sp,
+                            maxLines = 1,
+                        )
+                    }
+                    BasicTextField(
+                        value = input,
+                        onValueChange = { input = it },
+                        singleLine = true,
+                        textStyle = TextStyle(
+                            color = MaterialTheme.colorScheme.onSurface,
+                            fontSize = 14.5.sp,
+                        ),
+                        cursorBrush = SolidColor(MuYbabyColors.Coral),
+                        keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
+                        keyboardActions = KeyboardActions(onSearch = { submit(input) }),
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                }
+                if (input.isNotEmpty()) {
+                    Icon(
+                        imageVector = Icons.Rounded.Cancel,
+                        contentDescription = "清空搜索",
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.7f),
+                        modifier = Modifier
+                            .size(18.dp)
+                            .clickable {
+                                input = ""
                                 submittedQuery = ""
                                 results.clear()
                                 suggestions = emptyList()
                             },
-                        )
-                    }
-                },
-                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
-                keyboardActions = KeyboardActions(onSearch = {
-                    submittedQuery = query.trim()
-                    suggestions = emptyList()
-                }),
-                modifier = Modifier.weight(1f),
-            )
-            Text(
-                text = "搜索",
-                color = MuYbabyColors.Coral,
-                fontWeight = FontWeight.SemiBold,
-                modifier = Modifier
-                    .clickable {
-                        submittedQuery = query.trim()
-                        suggestions = emptyList()
-                    }
-                    .padding(horizontal = 8.dp, vertical = 10.dp),
-            )
+                    )
+                }
+                Text(
+                    text = "搜索",
+                    color = if (input.trim().isNotEmpty()) MuYbabyColors.Coral else MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.45f),
+                    fontSize = 14.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    modifier = Modifier.clickable(enabled = input.trim().isNotEmpty()) { submit(input) },
+                )
+            }
         }
 
-        if (submittedQuery.isNotBlank()) {
-            ChoicePillRow(
-                items = SEARCH_FILTERS.map { it to it },
-                selectedId = filter,
-                onSelect = { filter = it },
-                modifier = Modifier.padding(horizontal = 14.dp, vertical = 4.dp),
-            )
+        // Canonical filter chips when results are displayed
+        if (submittedQuery.isNotBlank() && suggestions.isEmpty()) {
+            LazyRow(
+                contentPadding = PaddingValues(horizontal = 16.dp, vertical = 4.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                items(SEARCH_FILTERS, key = { it.first }) { (id, label) ->
+                    CompactChip(
+                        label = label,
+                        selected = filter == id,
+                        onClick = { filter = id },
+                    )
+                }
+            }
         }
 
-        // Body: Suggestions, Hot search, or Results
+        // Body: Autocomplete suggestions / Hot search / 3-column results grid
         when {
-            suggestions.isNotEmpty() && query.trim() != submittedQuery -> {
+            suggestions.isNotEmpty() && input.trim() != submittedQuery -> {
                 LazyColumn(
                     modifier = Modifier.weight(1f),
-                    contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp),
+                    contentPadding = PaddingValues(horizontal = 18.dp, vertical = 6.dp),
                 ) {
-                    items(suggestions) { word ->
+                    items(suggestions, key = { it }) { word ->
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .clickable {
-                                    query = word
-                                    submittedQuery = word
-                                    suggestions = emptyList()
-                                }
+                                .clickable { submit(word) }
                                 .padding(vertical = 12.dp),
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(10.dp),
                         ) {
-                            Icon(Icons.Rounded.Search, contentDescription = null, modifier = Modifier.size(18.dp))
-                            Text(word, fontSize = 15.sp)
+                            Icon(
+                                imageVector = Icons.Rounded.Search,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.size(17.dp),
+                            )
+                            Text(
+                                text = word,
+                                fontSize = 15.sp,
+                                color = MaterialTheme.colorScheme.onSurface,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
                         }
                     }
                 }
@@ -227,46 +305,96 @@ fun SearchScreen(
             submittedQuery.isBlank() -> {
                 LazyColumn(
                     modifier = Modifier.weight(1f),
-                    contentPadding = PaddingValues(16.dp),
+                    contentPadding = PaddingValues(horizontal = 18.dp, vertical = 12.dp),
                     verticalArrangement = Arrangement.spacedBy(14.dp),
                 ) {
                     val guesses = hotSearch?.guesses.orEmpty()
                     if (guesses.isNotEmpty()) {
                         item {
-                            Text("猜你想搜", fontWeight = FontWeight.Bold, fontSize = 16.sp)
+                            Text(
+                                text = "猜你想搜",
+                                fontSize = 17.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = MaterialTheme.colorScheme.onSurface,
+                            )
                         }
                         item {
-                            ChoicePillRow(
-                                items = guesses.map { it to it },
-                                selectedId = "",
-                                onSelect = {
-                                    query = it
-                                    submittedQuery = it
-                                },
-                            )
+                            LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                items(guesses, key = { it }) { word ->
+                                    CompactChip(
+                                        label = word,
+                                        selected = false,
+                                        onClick = { submit(word) },
+                                        height = 32.dp,
+                                        horizontalPadding = 12.dp,
+                                    )
+                                }
+                            }
                         }
                     }
                     hotSearch?.boards.orEmpty().forEach { board ->
                         item {
-                            Text(board.name.ifBlank { "热门搜索" }, fontWeight = FontWeight.Bold, fontSize = 16.sp)
+                            Text(
+                                text = board.name.ifBlank { "热门搜索" },
+                                fontSize = 17.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = MaterialTheme.colorScheme.onSurface,
+                                modifier = Modifier.padding(top = 4.dp),
+                            )
                         }
-                        items(board.items.orEmpty()) { hot ->
+                        itemsIndexed(board.items.orEmpty()) { index, hot ->
                             Row(
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .clip(RoundedCornerShape(10.dp))
-                                    .background(MaterialTheme.colorScheme.onSurface.copy(alpha = 0.045f))
                                     .clickable {
-                                        query = hot.word
-                                        submittedQuery = hot.word
+                                        if (hot.seriesID.isNotEmpty()) {
+                                            onOpenDetail(Series(id = hot.seriesID, title = hot.word))
+                                        } else {
+                                            submit(hot.word)
+                                        }
                                     }
-                                    .padding(horizontal = 14.dp, vertical = 11.dp),
+                                    .padding(vertical = 8.dp),
                                 verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(12.dp),
                             ) {
-                                Text(hot.word, fontSize = 14.sp, modifier = Modifier.weight(1f))
+                                Text(
+                                    text = "${index + 1}",
+                                    fontSize = 14.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    color = if (index < 3) MuYbabyColors.Coral else MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.widthIn(min = 22.dp),
+                                )
+                                Text(
+                                    text = hot.word,
+                                    fontSize = 15.sp,
+                                    color = MaterialTheme.colorScheme.onSurface,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f),
+                                )
                                 if (hot.score.isNotBlank()) {
-                                    Text(hot.score, fontSize = 12.sp, color = MuYbabyColors.Coral)
+                                    Text(
+                                        text = hot.score,
+                                        fontSize = 12.sp,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    )
                                 }
+                            }
+                        }
+                    }
+                    if (hotSearch == null) {
+                        item {
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(top = 36.dp),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                CircularProgressIndicator(
+                                    color = MuYbabyColors.Coral,
+                                    strokeWidth = 2.5.dp,
+                                    modifier = Modifier.size(24.dp),
+                                )
                             }
                         }
                     }
@@ -274,41 +402,44 @@ fun SearchScreen(
             }
             loading && results.isEmpty() -> {
                 Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                    CircularProgressIndicator(color = MuYbabyColors.Coral)
+                    CircularProgressIndicator(color = MuYbabyColors.Coral, strokeWidth = 2.5.dp)
                 }
             }
             error != null && results.isEmpty() -> {
                 Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                    FailureBox(message = error ?: "搜索失败", onRetry = {
-                        scope.launch { runSearch(reset = true) }
-                    })
+                    FailureBox(
+                        message = error ?: "搜索失败",
+                        onRetry = { scope.launch { runSearch(reset = true) } },
+                    )
                 }
             }
-            results.isEmpty() -> EmptyBox("未找到与「$submittedQuery」相关的剧集")
+            results.isEmpty() -> EmptyBox("没有找到相关剧集")
             else -> {
-                LazyColumn(
+                LazyVerticalGrid(
+                    columns = GridCells.Fixed(3),
                     modifier = Modifier.weight(1f),
-                    contentPadding = PaddingValues(14.dp),
-                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                    contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 10.dp, bottom = 28.dp),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    verticalArrangement = Arrangement.spacedBy(16.dp),
                 ) {
                     items(results, key = { it.id }) { series ->
-                        val sub = listOfNotNull(
-                            series.category.takeIf { it.isNotBlank() },
-                            series.status.takeIf { it.isNotBlank() },
-                            series.score.takeIf { it.isNotBlank() },
-                        ).joinToString(" · ")
-                        SeriesRowCard(
+                        TheaterSeriesCard(
                             series = series,
-                            subtitle = sub,
-                            onPlay = { onPlaySeries(series) },
-                            onOpenDetail = { onOpenDetail(series) },
+                            onPlay = onPlaySeries,
+                            onOpenDetail = onOpenDetail,
                         )
                     }
-                    item {
+                    item(span = { GridItemSpan(3) }) {
+                        LaunchedEffect(hasMore, loading, results.size) {
+                            if (hasMore && !loading && error == null) {
+                                runSearch(reset = false)
+                            }
+                        }
                         LoadMoreButton(
                             loading = loading,
                             hasMore = hasMore,
                             onClick = { scope.launch { runSearch(reset = false) } },
+                            endText = "没有更多了",
                         )
                     }
                 }

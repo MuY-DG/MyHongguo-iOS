@@ -172,4 +172,25 @@ class ModelsAndContractTest {
         assertEquals("s9", decodedCache.series.id)
         assertEquals(1, decodedCache.episodes.size)
     }
+
+    @Test
+    fun watchLibraryProgressAndFinishedLogicMatchesIos() {
+        val series = Series(id = "s-fin", title = "完结剧", episodeCount = 2, releaseStatus = 4)
+        val unfinished = LocalWatchEntry(
+            series = series,
+            episodeID = "e2",
+            episodeIndex = 2,
+            positions = mapOf("e2" to 12.0),
+            duration = 90.0,
+            finished = false,
+        )
+        assertFalse(dev.margbug.myhongguo.data.WatchLibrary.isEntryFinished(unfinished))
+        assertEquals("2集/2集", dev.margbug.myhongguo.data.WatchLibrary.progressText(unfinished))
+
+        val finishedByEnd = unfinished.copy(positions = mapOf("e2" to 86.0))
+        assertTrue(dev.margbug.myhongguo.data.WatchLibrary.isEntryFinished(finishedByEnd))
+
+        val finishedByFlag = unfinished.copy(finished = true)
+        assertTrue(dev.margbug.myhongguo.data.WatchLibrary.isEntryFinished(finishedByFlag))
+    }
 }

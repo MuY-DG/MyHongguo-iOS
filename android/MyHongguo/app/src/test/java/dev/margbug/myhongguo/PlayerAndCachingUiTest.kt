@@ -7,11 +7,15 @@ import androidx.activity.ComponentActivity
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.test.assertHeightIsEqualTo
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
+import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithContentDescription
+import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.unit.dp
 import dev.margbug.myhongguo.bridge.HongguoApi
 import dev.margbug.myhongguo.data.AppSettings
 import dev.margbug.myhongguo.data.AppStores
@@ -20,6 +24,7 @@ import dev.margbug.myhongguo.model.BridgeRequest
 import dev.margbug.myhongguo.model.Episode
 import dev.margbug.myhongguo.model.PlayerSelection
 import dev.margbug.myhongguo.model.Series
+import dev.margbug.myhongguo.ui.BOTTOM_BAR_HEIGHT
 import dev.margbug.myhongguo.ui.MuYbabyApp
 import dev.margbug.myhongguo.ui.player.PlayerScreen
 import org.junit.After
@@ -202,9 +207,9 @@ class PlayerAndCachingUiTest {
         }
         assertNotNull("Expected TextureView video surface in PlayerScreen", surface)
 
-        // Open episode selector sheet and close it.
+        // Open episode selector drawer (iOS-style sheet with 简介 / 选集 / 系列剧 tabs) and close it.
         composeRule.onNodeWithText("选集 · 全2集 · 免费观看").performClick()
-        composeRule.onNodeWithText("选集 · 独立播放测试剧").assertIsDisplayed()
+        composeRule.onNodeWithText("系列剧").assertIsDisplayed()
         composeRule.onNodeWithContentDescription("关闭").performClick()
 
         // Suspend and resume active playback (verifies clean decoder release & rebuild).
@@ -225,6 +230,10 @@ class PlayerAndCachingUiTest {
         composeRule.setContent {
             MuYbabyApp(library = library, settings = settings, stores = stores)
         }
+
+        // Verify sleek iOS-style compact bottom tab bar height (50dp vs Material3's bulky 80dp).
+        assertEquals(50.dp, BOTTOM_BAR_HEIGHT)
+        composeRule.onNodeWithTag("bottom_tab_row").assertIsDisplayed().assertHeightIsEqualTo(50.dp)
 
         // Wait for Home Feed to load & mount PlayerScreen without crashing.
         composeRule.waitUntil(timeoutMillis = 5_000) {
@@ -248,6 +257,12 @@ class PlayerAndCachingUiTest {
         composeRule.onNodeWithText("《 MuYbaby 热播榜 》").assertIsDisplayed()
         composeRule.onNodeWithText("测试榜单热剧").assertIsDisplayed()
         val rankCountAfterFirstVisit = recordedCalls.count { it.action == "rank" }
+
+        // Switch to 我的 tab -> verifies iOS-style Mine screen with 历史/收藏/预约 tabs & empty state CTA.
+        composeRule.onNodeWithText("我的").performClick()
+        composeRule.waitForIdle()
+        composeRule.onNodeWithText("免费短剧 尽在 MuYbaby").assertIsDisplayed()
+        composeRule.onNodeWithText("找短剧").assertIsDisplayed()
 
         // Switch back to 剧场 -> must reuse cached items with ZERO extra discover calls!
         composeRule.onNodeWithText("剧场").performClick()

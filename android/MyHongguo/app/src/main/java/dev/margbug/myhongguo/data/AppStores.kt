@@ -223,40 +223,28 @@ class HomeFeedStore(context: Context) {
         }
     }
 
-    suspend fun swipe(scope: String, direction: Int, library: WatchLibrary): PlayerSelection? {
+    fun neighbor(scope: String, direction: Int): PlayerSelection? {
+        val state = stateFor(scope)
+        if (direction < 0) {
+            val prev = state.historyIndex - 1
+            return if (prev in state.history.indices) state.history[prev] else null
+        }
+        val next = state.historyIndex + 1
+        if (next in state.history.indices) return state.history[next]
+        return state.preparedNext
+    }
+
+    suspend fun prepare(scope: String, direction: Int, library: WatchLibrary): PlayerSelection? {
         val state = stateFor(scope)
         state.error = null
         if (direction < 0) {
-            if (state.historyIndex > 0) {
-                state.historyIndex -= 1
-                val target = state.history[state.historyIndex]
-                state.selection = target
-                return target
-            }
-            return null
+            val prev = state.historyIndex - 1
+            return if (prev in state.history.indices) state.history[prev] else null
         }
-
-        if (state.historyIndex + 1 < state.history.size) {
-            state.historyIndex += 1
-            val target = state.history[state.historyIndex]
-            state.selection = target
-            schedulePrime(state, library)
-            return target
-        }
-
-        val readyNext = state.preparedNext
-        if (readyNext != null) {
-            commit(state, readyNext, direction = 1)
-            schedulePrime(state, library)
-            return readyNext
-        }
-
+        neighbor(scope, 1)?.let { return it }
         return try {
             val next = loadNext(state, library)
-            if (next != null) {
-                commit(state, next, direction = 1)
-                schedulePrime(state, library)
-            } else {
+            if (next == null) {
                 val noun = if (state.scopeName == "全部") "短剧" else state.scopeName
                 state.error = "暂时没有更多可播放的$noun"
             }
@@ -267,6 +255,20 @@ class HomeFeedStore(context: Context) {
             state.error = e.message ?: "加载失败"
             null
         }
+    }
+
+    fun commitSelection(scope: String, next: PlayerSelection, direction: Int, library: WatchLibrary) {
+        val state = stateFor(scope)
+        commit(state, next, direction)
+        if (direction > 0) {
+            schedulePrime(state, library)
+        }
+    }
+
+    suspend fun swipe(scope: String, direction: Int, library: WatchLibrary): PlayerSelection? {
+        val next = prepare(scope, direction, library) ?: return null
+        commitSelection(scope, next, direction, library)
+        return next
     }
 
     fun schedulePrime(state: ScopeState, library: WatchLibrary) {

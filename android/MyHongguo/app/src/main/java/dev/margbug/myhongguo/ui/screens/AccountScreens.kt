@@ -20,6 +20,7 @@ import androidx.compose.foundation.layout.asPaddingValues
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBars
@@ -27,12 +28,10 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.rounded.ArrowBack
+import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowLeft
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.PhoneAndroid
 import androidx.compose.material.icons.rounded.Refresh
-import androidx.compose.material3.Button
-import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -52,6 +51,9 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.text.font.FontWeight
@@ -64,6 +66,7 @@ import dev.margbug.myhongguo.model.BridgeRequest
 import dev.margbug.myhongguo.model.HongguoAccount
 import dev.margbug.myhongguo.model.QRCodeDTO
 import dev.margbug.myhongguo.model.QRPollDTO
+import dev.margbug.myhongguo.ui.theme.LocalIsDarkTheme
 import dev.margbug.myhongguo.ui.theme.MuYbabyColors
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -84,8 +87,54 @@ private val ALLOWED_LOGIN_HOST_SUFFIXES = listOf(
     "bytegoofy.com", "bytetos.com", "douyin.com", "fqnovel.com", "zjcdn.com"
 )
 
+// Mirrors iOS WebCookieBridge.desktopViewportScript so hongguoduanju.com opens & fits its PC login dialog cleanly.
+private const val DESKTOP_VIEWPORT_JS = """
+(function() {
+  if (location.origin !== "https://hongguoduanju.com" && location.origin !== "https://www.hongguoduanju.com") return;
+  function setViewport(content) {
+    var meta = document.querySelector('meta[name="viewport"]');
+    if (!meta) {
+      meta = document.createElement('meta');
+      meta.name = 'viewport';
+      document.head && document.head.appendChild(meta);
+    }
+    if (meta) meta.setAttribute('content', content);
+  }
+  setViewport('width=1180, initial-scale=0.33, minimum-scale=0.25, maximum-scale=2.5, user-scalable=yes');
+  if (!document.getElementById('myhg-dialog-scroll')) {
+    var s = document.createElement('style');
+    s.id = 'myhg-dialog-scroll';
+    s.textContent = '[role="dialog"]{overflow-x:hidden!important;overflow-y:auto!important;overscroll-behavior:contain}';
+    document.head && document.head.appendChild(s);
+  }
+  function styleLoginDialog(dlg) {
+    if (!dlg || dlg.dataset.myhgStyled) return;
+    dlg.dataset.myhgStyled = '1';
+    setViewport('width=device-width, initial-scale=1.0, maximum-scale=2.0, user-scalable=yes');
+    if (!document.getElementById('myhg-login-fit')) {
+      var fit = document.createElement('style');
+      fit.id = 'myhg-login-fit';
+      fit.textContent = '[role="dialog"],.web-login-dialog,[class*="login-modal"],[class*="passport"]{max-width:96vw!important;box-sizing:border-box!important}[role="dialog"] *{max-width:100%!important;box-sizing:border-box!important}';
+      document.head && document.head.appendChild(fit);
+    }
+  }
+  var tries = 0;
+  var timer = setInterval(function() {
+    tries += 1;
+    var dlg = document.querySelector('[role="dialog"]');
+    if (dlg) { styleLoginDialog(dlg); clearInterval(timer); return; }
+    var buttons = Array.from(document.querySelectorAll('button, a, div[role="button"]'));
+    var btn = buttons.find(function(b){ return (b.textContent || '').trim() === '登录' && String(b.className || '').indexOf('pc-entry') >= 0; })
+      || buttons.find(function(b){ return (b.textContent || '').trim() === '登录'; });
+    if (btn && !window.__mygoHongguoLoginOpened) { window.__mygoHongguoLoginOpened = true; btn.click(); }
+    if (tries >= 20) clearInterval(timer);
+  }, 400);
+})();
+"""
+
 private const val OPEN_LOGIN_MODAL_JS = """
 (function() {
+  window.__mygoHongguoLoginOpened = false;
   var dlg = document.querySelector('[role="dialog"]');
   if (dlg) { dlg.scrollIntoView({ block: 'center', inline: 'center' }); return; }
   var btns = Array.from(document.querySelectorAll('button, a, div[role="button"]'));
@@ -109,6 +158,7 @@ fun LoginScreen(
         return
     }
 
+    val dark = LocalIsDarkTheme.current
     val scope = rememberCoroutineScope()
     var reloadToken by remember { mutableIntStateOf(0) }
     var attemptId by remember { mutableStateOf<String?>(null) }
@@ -208,137 +258,217 @@ fun LoginScreen(
     }
 
     val statusTop = WindowInsets.statusBars.asPaddingValues().calculateTopPadding()
+    val navBottom = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
+    val baseBg = if (dark) Color(0xFF121214) else Color(0xFFFCFCFA)
 
-    Column(
+    Box(
         modifier = Modifier
             .fillMaxSize()
-            .background(MaterialTheme.colorScheme.background)
-            .padding(top = statusTop + 8.dp, start = 24.dp, end = 24.dp, bottom = 24.dp),
+            .background(baseBg),
     ) {
-        Icon(
-            imageVector = Icons.AutoMirrored.Rounded.ArrowBack,
-            contentDescription = "返回",
+        // Dual radial gradient login glow matching iOS HongguoLoginSheet
+        Box(
             modifier = Modifier
-                .size(40.dp)
-                .clickable(onClick = onClose)
-                .padding(8.dp),
+                .fillMaxSize()
+                .background(
+                    Brush.radialGradient(
+                        colors = if (dark) listOf(Color(0x731A5C54), Color.Transparent)
+                        else listOf(Color(0x8C8FE6D6), Color.Transparent),
+                        center = Offset(160f, 520f),
+                        radius = 740f,
+                    )
+                )
+                .background(
+                    Brush.radialGradient(
+                        colors = if (dark) listOf(Color(0x52613D24), Color.Transparent)
+                        else listOf(Color(0x85FFDEC2), Color.Transparent),
+                        center = Offset(780f, 140f),
+                        radius = 650f,
+                    )
+                ),
         )
-        Spacer(Modifier.height(16.dp))
-        Text("登录 MuYbaby", fontSize = 28.sp, fontWeight = FontWeight.Black)
-        Text("发现更多精彩短剧", fontSize = 26.sp, fontWeight = FontWeight.Bold)
-        Spacer(Modifier.height(26.dp))
 
-        // QR Code Card
         Column(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = Arrangement.spacedBy(14.dp),
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(top = statusTop + 4.dp, bottom = navBottom + 24.dp),
         ) {
+            // Top-left back chevron
             Box(
                 modifier = Modifier
-                    .size(220.dp)
-                    .clip(RoundedCornerShape(22.dp))
-                    .background(Color.White),
+                    .padding(horizontal = 10.dp)
+                    .size(44.dp)
+                    .clip(CircleShape)
+                    .clickable(onClick = onClose),
                 contentAlignment = Alignment.Center,
             ) {
-                val bmp = qrBitmap
-                when {
-                    loading && bmp == null -> CircularProgressIndicator(color = MuYbabyColors.AccentOrange)
-                    bmp != null -> {
-                        Image(
-                            bitmap = bmp.asImageBitmap(),
-                            contentDescription = "登录二维码",
-                            modifier = Modifier.size(190.dp),
+                Icon(
+                    imageVector = Icons.AutoMirrored.Rounded.KeyboardArrowLeft,
+                    contentDescription = "返回",
+                    tint = MaterialTheme.colorScheme.onSurface,
+                    modifier = Modifier.size(28.dp),
+                )
+            }
+
+            // Bold left-aligned title (matching iOS HongguoLoginSheet)
+            Column(
+                modifier = Modifier.padding(horizontal = 32.dp, vertical = 14.dp),
+                verticalArrangement = Arrangement.spacedBy(3.dp),
+            ) {
+                Text("登录", fontSize = 30.sp, fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.onSurface)
+                Text("发现更多精彩短剧", fontSize = 30.sp, fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.onSurface)
+            }
+
+            Spacer(Modifier.height(12.dp))
+
+            // Elevated QR Code Card
+            Column(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(16.dp),
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(224.dp)
+                        .shadow(16.dp, RoundedCornerShape(22.dp), ambientColor = Color.Black.copy(alpha = 0.12f))
+                        .clip(RoundedCornerShape(22.dp))
+                        .background(Color.White),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    val bmp = qrBitmap
+                    when {
+                        loading && bmp == null -> CircularProgressIndicator(
+                            color = MuYbabyColors.AccentOrange,
+                            strokeWidth = 2.5.dp,
+                            modifier = Modifier.size(28.dp),
                         )
-                        if (expired) {
-                            Box(
-                                modifier = Modifier
-                                    .fillMaxSize()
-                                    .background(Color.Black.copy(alpha = 0.76f)),
-                                contentAlignment = Alignment.Center,
-                            ) {
-                                Column(
-                                    horizontalAlignment = Alignment.CenterHorizontally,
-                                    verticalArrangement = Arrangement.spacedBy(10.dp),
-                                    modifier = Modifier.padding(14.dp),
+                        bmp != null -> {
+                            Image(
+                                bitmap = bmp.asImageBitmap(),
+                                contentDescription = "登录二维码",
+                                modifier = Modifier.size(194.dp),
+                            )
+                            if (expired) {
+                                Box(
+                                    modifier = Modifier
+                                        .fillMaxSize()
+                                        .background(Color.Black.copy(alpha = 0.76f)),
+                                    contentAlignment = Alignment.Center,
                                 ) {
-                                    Text(
-                                        text = errorMsg ?: "二维码已过期",
-                                        color = Color.White,
-                                        fontWeight = FontWeight.SemiBold,
-                                        textAlign = TextAlign.Center,
-                                    )
-                                    Button(
-                                        onClick = { reloadToken += 1 },
-                                        colors = ButtonDefaults.buttonColors(containerColor = MuYbabyColors.AccentOrange),
+                                    Column(
+                                        horizontalAlignment = Alignment.CenterHorizontally,
+                                        verticalArrangement = Arrangement.spacedBy(10.dp),
+                                        modifier = Modifier.padding(14.dp),
                                     ) {
-                                        Text("刷新二维码")
+                                        Text(
+                                            text = errorMsg ?: "二维码已过期",
+                                            color = Color.White,
+                                            fontWeight = FontWeight.SemiBold,
+                                            textAlign = TextAlign.Center,
+                                        )
+                                        Box(
+                                            modifier = Modifier
+                                                .height(36.dp)
+                                                .clip(CircleShape)
+                                                .background(MuYbabyColors.AccentOrange)
+                                                .clickable { reloadToken += 1 }
+                                                .padding(horizontal = 18.dp),
+                                            contentAlignment = Alignment.Center,
+                                        ) {
+                                            Text("刷新二维码", color = Color.White, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
+                                        }
                                     }
                                 }
                             }
                         }
-                    }
-                    errorMsg != null -> {
-                        Column(
-                            horizontalAlignment = Alignment.CenterHorizontally,
-                            verticalArrangement = Arrangement.spacedBy(10.dp),
-                            modifier = Modifier.padding(16.dp),
-                        ) {
-                            Text(errorMsg ?: "", color = Color.Red, fontSize = 12.sp, textAlign = TextAlign.Center)
-                            OutlinedButton(onClick = { reloadToken += 1 }) { Text("重新获取") }
+                        errorMsg != null -> {
+                            Column(
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                                verticalArrangement = Arrangement.spacedBy(10.dp),
+                                modifier = Modifier.padding(16.dp),
+                            ) {
+                                Text(errorMsg ?: "", color = Color.Red, fontSize = 12.sp, textAlign = TextAlign.Center)
+                                OutlinedButton(onClick = { reloadToken += 1 }) { Text("重新获取") }
+                            }
                         }
                     }
                 }
+
+                Text(
+                    text = status,
+                    color = if (expired) MuYbabyColors.AccentOrange else MaterialTheme.colorScheme.onSurfaceVariant,
+                    fontSize = 14.sp,
+                    fontWeight = FontWeight.Medium,
+                    textAlign = TextAlign.Center,
+                    modifier = Modifier.padding(horizontal = 28.dp),
+                )
+
+                Row(
+                    modifier = Modifier
+                        .height(34.dp)
+                        .clip(CircleShape)
+                        .background(MaterialTheme.colorScheme.onSurface.copy(alpha = 0.065f))
+                        .clickable(enabled = !loading) { reloadToken += 1 }
+                        .padding(horizontal = 18.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Refresh,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.onSurface,
+                        modifier = Modifier.size(15.dp),
+                    )
+                    Text(
+                        text = "刷新二维码",
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = MaterialTheme.colorScheme.onSurface,
+                    )
+                }
             }
 
-            Text(
-                text = status,
-                color = if (expired) MuYbabyColors.AccentOrange else MaterialTheme.colorScheme.onSurfaceVariant,
-                fontSize = 14.sp,
-                fontWeight = FontWeight.Medium,
-            )
+            Spacer(Modifier.weight(1f))
 
-            OutlinedButton(
-                onClick = { reloadToken += 1 },
-                enabled = !loading,
-            ) {
-                Icon(Icons.Rounded.Refresh, contentDescription = null, modifier = Modifier.size(16.dp))
-                Spacer(Modifier.width(6.dp))
-                Text("刷新二维码")
-            }
-        }
-
-        Spacer(Modifier.weight(1f))
-
-        // Alternative Web / Phone Login
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .clickable { showingWebLogin = true }
-                .padding(vertical = 8.dp),
-            horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = Arrangement.spacedBy(8.dp),
-        ) {
-            Box(
+            // Elevated circular Phone / Web login button
+            Column(
                 modifier = Modifier
-                    .size(52.dp)
-                    .clip(CircleShape)
-                    .background(MaterialTheme.colorScheme.surfaceVariant),
-                contentAlignment = Alignment.Center,
+                    .fillMaxWidth()
+                    .padding(bottom = 20.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                Icon(Icons.Rounded.PhoneAndroid, contentDescription = null, modifier = Modifier.size(24.dp))
+                Box(
+                    modifier = Modifier
+                        .size(52.dp)
+                        .shadow(8.dp, CircleShape, ambientColor = Color.Black.copy(alpha = if (dark) 0.3f else 0.08f))
+                        .clip(CircleShape)
+                        .background(if (dark) Color(0xFF282A30) else Color.White)
+                        .clickable { showingWebLogin = true },
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.PhoneAndroid,
+                        contentDescription = "手机号 / 网页登录",
+                        tint = MaterialTheme.colorScheme.onSurface,
+                        modifier = Modifier.size(23.dp),
+                    )
+                }
+                Text("手机号 / 网页登录", fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
-            Text("手机号 / 网页登录", fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
-        }
 
-        Spacer(Modifier.height(12.dp))
-        HorizontalDivider()
-        Spacer(Modifier.height(10.dp))
-        Text("登录后将自动开启以下同步", fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
-        Spacer(Modifier.height(6.dp))
-        SyncBullet("同步云端观看历史与收藏追剧")
-        Spacer(Modifier.height(4.dp))
-        SyncBullet("多端断点续播与待上线剧集预约")
+            // Bottom sync bullets
+            Column(
+                modifier = Modifier.padding(horizontal = 30.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                HorizontalDivider(thickness = 0.5.dp, color = MaterialTheme.colorScheme.outlineVariant)
+                Spacer(Modifier.height(2.dp))
+                Text("登录后将自动开启以下同步", fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                SyncBullet("同步云端观看历史与收藏追剧")
+                SyncBullet("多端断点续播与待上线剧集预约")
+            }
+        }
     }
 }
 
@@ -349,7 +479,7 @@ private fun SyncBullet(text: String) {
             imageVector = Icons.Rounded.CheckCircle,
             contentDescription = null,
             tint = MuYbabyColors.AccentOrange,
-            modifier = Modifier.size(16.dp),
+            modifier = Modifier.size(15.dp),
         )
         Text(text, fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
     }
@@ -371,7 +501,7 @@ private fun WebLoginScreen(
         CookieManager.getInstance().removeAllCookies(null)
         CookieManager.getInstance().flush()
         while (true) {
-            delay(800)
+            delay(750)
             if (verifying) continue
             val rawCookie = CookieManager.getInstance().getCookie("https://$WEB_LOGIN_DOMAIN") ?: continue
             val cookies = parseCookies(rawCookie)
@@ -402,40 +532,63 @@ private fun WebLoginScreen(
     }
 
     val statusTop = WindowInsets.statusBars.asPaddingValues().calculateTopPadding()
+    val navBottom = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
 
     Column(
         modifier = Modifier
             .fillMaxSize()
             .background(MaterialTheme.colorScheme.background)
-            .padding(top = statusTop),
+            .padding(top = statusTop, bottom = navBottom),
     ) {
         Row(
-            modifier = Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 6.dp),
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 6.dp, vertical = 6.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            Icon(
-                imageVector = Icons.AutoMirrored.Rounded.ArrowBack,
-                contentDescription = "返回",
-                modifier = Modifier.size(40.dp).clickable(onClick = onBack).padding(8.dp),
-            )
-            Text("手机号 / 网页登录", fontWeight = FontWeight.Bold, fontSize = 16.sp, modifier = Modifier.weight(1f))
+            Box(
+                modifier = Modifier
+                    .size(40.dp)
+                    .clip(CircleShape)
+                    .clickable(onClick = onBack),
+                contentAlignment = Alignment.Center,
+            ) {
+                Icon(
+                    imageVector = Icons.AutoMirrored.Rounded.KeyboardArrowLeft,
+                    contentDescription = "返回",
+                    tint = MaterialTheme.colorScheme.onSurface,
+                    modifier = Modifier.size(28.dp),
+                )
+            }
+            Text("手机号 / 网页登录", fontWeight = FontWeight.SemiBold, fontSize = 16.sp, modifier = Modifier.weight(1f))
             TextButton(onClick = { webViewRef?.evaluateJavascript(OPEN_LOGIN_MODAL_JS, null) }, enabled = !verifying) {
-                Text("打开登录框")
+                Text("打开登录框", fontSize = 13.sp, color = MuYbabyColors.Coral)
             }
             TextButton(onClick = {
                 errorMsg = null
                 failedFingerprint = null
+                status = "正在重新加载官网登录页…"
                 webViewRef?.loadUrl(WEB_LOGIN_URL)
             }, enabled = !verifying) {
-                Text("刷新")
+                Text("刷新", fontSize = 13.sp, color = MuYbabyColors.Coral)
             }
         }
-        Text(
-            text = errorMsg ?: status,
-            color = if (errorMsg != null) Color.Red else MaterialTheme.colorScheme.onSurfaceVariant,
-            fontSize = 12.sp,
-            modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp),
-        )
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 16.dp, vertical = 4.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            if (verifying) {
+                CircularProgressIndicator(modifier = Modifier.size(14.dp), strokeWidth = 2.dp, color = MuYbabyColors.Coral)
+            }
+            Text(
+                text = errorMsg ?: status,
+                color = if (errorMsg != null) Color.Red else MaterialTheme.colorScheme.onSurfaceVariant,
+                fontSize = 12.sp,
+            )
+        }
         AndroidView(
             factory = { ctx ->
                 WebView(ctx).apply {
@@ -463,15 +616,19 @@ private fun WebLoginScreen(
                         }
 
                         override fun onPageFinished(view: WebView?, url: String?) {
-                            status = "请在页面完成手机号或验证码登录"
-                            view?.evaluateJavascript(OPEN_LOGIN_MODAL_JS, null)
+                            status = "请在官网页面完成手机号或验证码登录"
+                            view?.evaluateJavascript(DESKTOP_VIEWPORT_JS, null)
                         }
                     }
                     loadUrl(WEB_LOGIN_URL)
                     webViewRef = this
                 }
             },
-            modifier = Modifier.fillMaxWidth().weight(1f),
+            modifier = Modifier
+                .fillMaxWidth()
+                .weight(1f)
+                .padding(horizontal = 10.dp, vertical = 6.dp)
+                .clip(RoundedCornerShape(12.dp)),
         )
     }
 }

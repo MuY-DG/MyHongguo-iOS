@@ -378,6 +378,10 @@ data class CloudReservationItem(
         get() = when {
             online -> "已上线"
             publishText.isNotBlank() -> publishText
+            publishAt > 0L -> {
+                val cal = java.util.Calendar.getInstance().apply { timeInMillis = publishAt * 1000L }
+                "${cal.get(java.util.Calendar.MONTH) + 1}月${cal.get(java.util.Calendar.DAY_OF_MONTH)}日上线"
+            }
             else -> "待上线"
         }
 }

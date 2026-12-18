@@ -239,6 +239,23 @@ object PosterLoader {
         return memoryCache.get(cacheKey(rawUrl))
     }
 
+    fun isSignedUrlExpired(rawUrl: String): Boolean {
+        if (rawUrl.isBlank()) return false
+        val uri = runCatching { Uri.parse(rawUrl) }.getOrNull() ?: return false
+        val names = uri.queryParameterNames ?: return false
+        val nowSec = System.currentTimeMillis() / 1000L
+        for (name in names) {
+            val lower = name.lowercase()
+            if (lower == "x-expires" || lower == "expires") {
+                val ts = uri.getQueryParameter(name)?.toLongOrNull() ?: continue
+                if (ts > 1_000_000_000L) {
+                    return ts <= nowSec + 60L
+                }
+            }
+        }
+        return false
+    }
+
     suspend fun prewarm(rawUrl: String) {
         if (rawUrl.isBlank() || cached(rawUrl) != null) return
         runCatching { load(rawUrl) }

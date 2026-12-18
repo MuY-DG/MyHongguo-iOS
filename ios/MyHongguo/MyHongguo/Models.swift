@@ -24,6 +24,7 @@ struct Series: Identifiable, Hashable, Codable {
     }
 
     static let motionComicType = 1004
+    static let albumType = 1003
     static let pugcType = 1001
 
     var resolvedContentType: Int { contentType ?? 0 }
@@ -287,6 +288,17 @@ struct Danmaku: Identifiable, Decodable {
     enum CodingKeys: String, CodingKey { case id = "ID", at = "At", text = "Text" }
 }
 
+struct DanmakuPage: CursorPage {
+    let items: [Danmaku]?
+    let cursor: String
+    let hasMore: Bool
+    let total: Int?
+
+    enum CodingKeys: String, CodingKey {
+        case items = "Items", cursor = "Cursor", hasMore = "HasMore", total = "Total"
+    }
+}
+
 struct PlayerSelection: Identifiable {
     let id = UUID()
     let series: Series
@@ -335,8 +347,11 @@ struct HongguoAccount: Codable, Equatable, Sendable {
 struct AccountStateDTO: Decodable, Sendable {
     let signedIn: Bool
     let account: HongguoAccount
+    let reportCooldownSec: Int64?
 
-    enum CodingKeys: String, CodingKey { case signedIn = "SignedIn", account = "Account" }
+    enum CodingKeys: String, CodingKey {
+        case signedIn = "SignedIn", account = "Account", reportCooldownSec = "ReportCooldownSec"
+    }
 }
 
 struct QRCodeDTO: Decodable, Sendable {
@@ -388,6 +403,7 @@ struct CloudFavoriteItem: Identifiable, Decodable, Sendable {
 }
 
 struct CloudReservationItem: Identifiable, Decodable, Sendable {
+    let itemID: String?
     let series: Series
     let online: Bool
     let playable: Bool
@@ -395,6 +411,13 @@ struct CloudReservationItem: Identifiable, Decodable, Sendable {
     let publishText: String
 
     var id: String { series.id }
+    var deleteID: String {
+        if let itemID, !itemID.isEmpty { return itemID }
+        if series.id.hasPrefix("reservation:") {
+            return String(series.id.dropFirst("reservation:".count))
+        }
+        return series.id
+    }
     var publishDate: Date? { publishAt > 0 ? Date(timeIntervalSince1970: TimeInterval(publishAt)) : nil }
 
     var releaseSummary: String {
@@ -410,7 +433,7 @@ struct CloudReservationItem: Identifiable, Decodable, Sendable {
     }
 
     enum CodingKeys: String, CodingKey {
-        case series = "Series", online = "Online", playable = "Playable"
+        case itemID = "ItemID", series = "Series", online = "Online", playable = "Playable"
         case publishAt = "PublishAt", publishText = "PublishText"
     }
 }
@@ -427,9 +450,11 @@ final class WatchLibrary: ObservableObject {
     struct Entry: Codable, Identifiable {
         var series: Series
         var favorite = false
+        var favoritedAt: Date? = nil
         var episodeID: String?
         var episodeIndex: Int?
         var positions: [String: Double] = [:]
+        var completedEpisodes: Set<String> = []
         var duration: Double? = nil
         var finished: Bool? = nil
         var watchedAt: Date?
@@ -437,7 +462,48 @@ final class WatchLibrary: ObservableObject {
         var id: String { series.id }
 
         enum CodingKeys: String, CodingKey {
-            case series, favorite, episodeID, episodeIndex, positions, duration, finished, watchedAt
+            case series, favorite, favoritedAt, episodeID, episodeIndex, positions, completedEpisodes, duration, finished, watchedAt
+        }
+
+        init(
+            series: Series,
+            favorite: Bool = false,
+            favoritedAt: Date? = nil,
+            episodeID: String? = nil,
+            episodeIndex: Int? = nil,
+            positions: [String: Double] = [:],
+            completedEpisodes: Set<String> = [],
+            duration: Double? = nil,
+            finished: Bool? = nil,
+            watchedAt: Date? = nil,
+            inCloud: Bool = false
+        ) {
+            self.series = series
+            self.favorite = favorite
+            self.favoritedAt = favoritedAt
+            self.episodeID = episodeID
+            self.episodeIndex = episodeIndex
+            self.positions = positions
+            self.completedEpisodes = completedEpisodes
+            self.duration = duration
+            self.finished = finished
+            self.watchedAt = watchedAt
+            self.inCloud = inCloud
+        }
+
+        init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            series = try c.decode(Series.self, forKey: .series)
+            favorite = try c.decodeIfPresent(Bool.self, forKey: .favorite) ?? false
+            favoritedAt = try c.decodeIfPresent(Date.self, forKey: .favoritedAt)
+            episodeID = try c.decodeIfPresent(String.self, forKey: .episodeID)
+            episodeIndex = try c.decodeIfPresent(Int.self, forKey: .episodeIndex)
+            positions = try c.decodeIfPresent([String: Double].self, forKey: .positions) ?? [:]
+            completedEpisodes = try c.decodeIfPresent(Set<String>.self, forKey: .completedEpisodes) ?? []
+            duration = try c.decodeIfPresent(Double.self, forKey: .duration)
+            finished = try c.decodeIfPresent(Bool.self, forKey: .finished)
+            watchedAt = try c.decodeIfPresent(Date.self, forKey: .watchedAt)
+            inCloud = false
         }
     }
 
@@ -450,6 +516,7 @@ final class WatchLibrary: ObservableObject {
         let contentType: Int
         let bookType: Int
         let updatedAt: Date
+        var retries: Int = 0
     }
 
     private static let cloudUploadInterval: TimeInterval = 30
@@ -467,22 +534,27 @@ final class WatchLibrary: ObservableObject {
 
     @Published private(set) var signedIn = false
     @Published private(set) var account: HongguoAccount?
+    @Published private(set) var authRevision = 0
     @Published private(set) var cloudFavorites: [CloudFavoriteItem] = []
     @Published private(set) var cloudHistory: [CloudProgressItem] = []
     @Published private(set) var cloudUpcomingReservations: [CloudReservationItem] = []
     @Published private(set) var cloudOnlineReservations: [CloudReservationItem] = []
     @Published private(set) var cloudSyncing = false
     @Published private(set) var cloudError: String?
+    @Published private(set) var reportCooldownSec: Int64 = 0
     @Published private(set) var reservingIDs: Set<String> = []
+    @Published private(set) var deletingReservationIDs: Set<String> = []
 
     private var sessionChecked = false
     private var sessionGeneration = 0
     private var hydratedCoverIDs: Set<String> = []
+    private var seasonLinks: [String: Set<String>] = [:]
     private var cloudHistoryBySeries: [String: CloudProgressItem] = [:]
     private var cloudFavoriteIDs: Set<String> = []
     private var uploadBusy = false
     private var pendingUploads: [PendingUpload] = []
     private var uploadTask: Task<Void, Never>?
+    private var retryUploadTask: Task<Void, Never>?
     private var lastUploadAt = Date.distantPast
     private var lastUploadPos: Double = -1
     private var lastUploadEp: String = ""
@@ -505,42 +577,52 @@ final class WatchLibrary: ObservableObject {
     }
 
     private func rebuildMergedLists() {
-        // Favorites
+        // Favorites (#841): sort dated cloud shelf entries newest-first by
+        // collect_time in their own slots while keeping undated shelf items in
+        // phone order, then append local-only favorites by favoritedAt.
         var mergedFavs: [Entry] = []
-        var favIdx: [String: Int] = [:]
-        for local in entries.values where local.favorite {
-            var item = mergedProgress(for: local.series) ?? local
-            item.favorite = true
-            favIdx[local.series.id] = mergedFavs.count
-            mergedFavs.append(item)
-        }
-        if signedIn {
-            for fav in cloudFavorites {
-                if let idx = favIdx[fav.series.id] {
-                    mergedFavs[idx].inCloud = true
-                    mergedFavs[idx].series = fillSeries(mergedFavs[idx].series, from: fav.series)
-                    if fav.collectedDate > (mergedFavs[idx].watchedAt ?? .distantPast) {
-                        mergedFavs[idx].watchedAt = fav.collectedDate
+        var seenFavIDs: Set<String> = []
+        if signedIn && !cloudFavorites.isEmpty {
+            var orderedCloud = cloudFavorites
+            let datedIndices = orderedCloud.indices.filter { orderedCloud[$0].collectedAt > 0 }
+            let sortedDated = datedIndices
+                .map { (index: $0, item: orderedCloud[$0]) }
+                .sorted { lhs, rhs in
+                    if lhs.item.collectedAt != rhs.item.collectedAt {
+                        return lhs.item.collectedAt > rhs.item.collectedAt
                     }
-                } else {
-                    var item = mergedProgress(for: fav.series) ?? Entry(series: fav.series)
-                    item.series = fillSeries(item.series, from: fav.series)
-                    item.favorite = true
-                    item.inCloud = true
-                    if fav.collectedDate > (item.watchedAt ?? .distantPast) {
-                        item.watchedAt = fav.collectedDate
-                    }
-                    favIdx[fav.series.id] = mergedFavs.count
-                    mergedFavs.append(item)
+                    return lhs.index < rhs.index
                 }
+            for (slot, pair) in zip(datedIndices, sortedDated) {
+                orderedCloud[slot] = pair.item
+            }
+            for fav in orderedCloud where seenFavIDs.insert(fav.series.id).inserted {
+                var item = mergedProgress(for: fav.series) ?? Entry(series: fav.series)
+                item.series = fillSeries(item.series, from: fav.series)
+                item.favorite = true
+                item.inCloud = true
+                if fav.collectedAt > 0 {
+                    item.favoritedAt = fav.collectedDate
+                }
+                mergedFavs.append(item)
             }
         }
-        favorites = mergedFavs.sorted {
-            let lhs = $0.watchedAt ?? .distantPast
-            let rhs = $1.watchedAt ?? .distantPast
+        var localOnlyFavs: [Entry] = []
+        for local in entries.values where local.favorite && seenFavIDs.insert(local.series.id).inserted {
+            var item = mergedProgress(for: local.series) ?? local
+            item.favorite = true
+            localOnlyFavs.append(item)
+        }
+        localOnlyFavs.sort {
+            let lhs = $0.favoritedAt ?? .distantPast
+            let rhs = $1.favoritedAt ?? .distantPast
             if lhs != rhs { return lhs > rhs }
+            let lhsWatch = $0.watchedAt ?? .distantPast
+            let rhsWatch = $1.watchedAt ?? .distantPast
+            if lhsWatch != rhsWatch { return lhsWatch > rhsWatch }
             return $0.series.title < $1.series.title
         }
+        favorites = mergedFavs + localOnlyFavs
 
         // Recent history
         var mergedRecent: [Entry] = []
@@ -627,6 +709,7 @@ final class WatchLibrary: ObservableObject {
         sessionChecked = true
         do {
             let state: AccountStateDTO = try await HongguoAPI.call(Request(action: "account_state"))
+            reportCooldownSec = state.reportCooldownSec ?? 0
             if state.signedIn {
                 signedIn = true
                 account = state.account
@@ -641,10 +724,12 @@ final class WatchLibrary: ObservableObject {
 
     func completeLogin(with account: HongguoAccount) {
         sessionGeneration += 1
+        authRevision += 1
         sessionChecked = true
         self.account = account
         self.signedIn = true
         self.cloudError = nil
+        self.reportCooldownSec = 0
         Task { await refreshCloud() }
     }
 
@@ -704,14 +789,21 @@ final class WatchLibrary: ObservableObject {
             if !(err is CancellationError) { errors.append(err.localizedDescription) }
         }
         self.cloudError = errors.first
+        if let state: AccountStateDTO = try? await HongguoAPI.call(Request(action: "account_state")),
+           sessionGeneration == gen {
+            self.reportCooldownSec = state.reportCooldownSec ?? 0
+        }
         rebuildMergedLists()
         Task { await hydrateMissingCovers() }
     }
 
     func logout() async -> String? {
         sessionGeneration += 1
+        authRevision += 1
         uploadTask?.cancel()
         uploadTask = nil
+        retryUploadTask?.cancel()
+        retryUploadTask = nil
         uploadBusy = false
         pendingUploads.removeAll()
         lastUploadAt = .distantPast
@@ -728,7 +820,9 @@ final class WatchLibrary: ObservableObject {
         cloudOnlineReservations = []
         cloudSyncing = false
         cloudError = nil
+        reportCooldownSec = 0
         reservingIDs = []
+        deletingReservationIDs = []
         rebuildMergedLists()
 
         do {
@@ -742,9 +836,15 @@ final class WatchLibrary: ObservableObject {
     func toggle(_ series: Series) {
         let currentlyFavorite = entry(for: series)?.favorite == true
         let nextFavorite = !currentlyFavorite
+        let now = Date()
         var entry = entries[series.id] ?? Entry(series: series)
         entry.series = mergeSeries(existing: entry.series, incoming: series)
         entry.favorite = nextFavorite
+        if nextFavorite {
+            entry.favoritedAt = now
+        } else {
+            entry.favoritedAt = nil
+        }
         if !entry.favorite && entry.watchedAt == nil {
             entries.removeValue(forKey: series.id)
         } else {
@@ -762,6 +862,11 @@ final class WatchLibrary: ObservableObject {
             cloudFavorites.removeAll { $0.series.id == series.id }
             cloudFavoriteIDs.remove(series.id)
         } else {
+            cloudFavorites.removeAll { $0.series.id == series.id }
+            cloudFavorites.insert(
+                CloudFavoriteItem(series: series, collectedAt: Int64(now.timeIntervalSince1970)),
+                at: 0
+            )
             cloudFavoriteIDs.insert(series.id)
         }
         rebuildMergedLists()
@@ -800,13 +905,17 @@ final class WatchLibrary: ObservableObject {
             entry.duration = resolvedDuration
         }
         let nearEnd = resolvedDuration > 0 && seconds >= resolvedDuration - 5
+        let playedThrough = finished || nearEnd
+        if playedThrough && !episode.id.isEmpty {
+            entry.completedEpisodes.insert(episode.id)
+        }
         if entry.series.episodeCount > 0 && episode.index > 0 {
             if episode.index < entry.series.episodeCount {
                 entry.finished = false
-            } else if finished || nearEnd {
+            } else if playedThrough {
                 entry.finished = true
             }
-        } else if finished {
+        } else if playedThrough {
             entry.finished = true
         }
         entry.watchedAt = now
@@ -832,7 +941,7 @@ final class WatchLibrary: ObservableObject {
         if !force && (now.timeIntervalSince(lastUploadAt) < Self.cloudUploadInterval || !moved) {
             return
         }
-        if force && lastUploadEp == episode.id && abs(seconds - lastUploadPos) < 1 {
+        if force && !finished && lastUploadEp == episode.id && abs(seconds - lastUploadPos) < 1 {
             return
         }
         lastUploadAt = now
@@ -861,6 +970,103 @@ final class WatchLibrary: ObservableObject {
         defer { reservingIDs.remove(series.id) }
         let _: Bool = try await HongguoAPI.call(Request(action: "cloud_reserve", seriesID: series.id))
         await refreshCloud()
+    }
+
+    func deleteReservation(_ item: CloudReservationItem) async {
+        guard signedIn else { return }
+        let deleteID = item.deleteID
+        guard !deleteID.isEmpty, !deletingReservationIDs.contains(item.id) else { return }
+        let gen = sessionGeneration
+        deletingReservationIDs.insert(item.id)
+        defer { deletingReservationIDs.remove(item.id) }
+
+        let previousUpcoming = cloudUpcomingReservations
+        let previousOnline = cloudOnlineReservations
+        if item.online {
+            cloudOnlineReservations.removeAll { $0.id == item.id || $0.deleteID == deleteID }
+        } else {
+            cloudUpcomingReservations.removeAll { $0.id == item.id || $0.deleteID == deleteID }
+        }
+        rebuildMergedLists()
+
+        do {
+            let updated: [CloudReservationItem] = try await HongguoAPI.items(
+                Request(action: "cloud_delete_reservations", itemIDs: [deleteID], online: item.online)
+            )
+            guard sessionGeneration == gen else { return }
+            if item.online {
+                cloudOnlineReservations = updated
+            } else {
+                cloudUpcomingReservations = updated
+            }
+            cloudError = nil
+            rebuildMergedLists()
+        } catch {
+            guard sessionGeneration == gen else { return }
+            cloudUpcomingReservations = previousUpcoming
+            cloudOnlineReservations = previousOnline
+            cloudError = error.localizedDescription
+            rebuildMergedLists()
+        }
+    }
+
+    /// Caches multi-season sibling IDs so favorite playback resumes the latest
+    /// watched season (#937).
+    func rememberSeasons(_ seasons: [Season]) {
+        let ids = Set(seasons.map(\.id).filter { !$0.isEmpty })
+        guard ids.count > 1 else { return }
+        for id in ids {
+            seasonLinks[id, default: []].formUnion(ids)
+        }
+    }
+
+    /// Resolves a favorited series to the most recently watched season across
+    /// linked seasons or matching explicit season titles (#937).
+    func resumeTarget(for series: Series) -> Series {
+        guard !series.id.isEmpty else { return series }
+        var candidates: [String: Entry] = [:]
+        for item in recent where (item.episodeIndex ?? 0) > 0 && !item.series.id.isEmpty {
+            candidates[item.series.id] = item
+        }
+        var best = candidates[series.id]
+        func consider(_ id: String) {
+            guard let item = candidates[id] else { return }
+            if let current = best {
+                if (item.watchedAt ?? .distantPast) > (current.watchedAt ?? .distantPast) {
+                    best = item
+                }
+            } else {
+                best = item
+            }
+        }
+        if let linked = seasonLinks[series.id] {
+            for id in linked { consider(id) }
+        }
+        let targetBase = Self.seasonBase(title: series.title)
+        if !targetBase.base.isEmpty {
+            for (id, item) in candidates {
+                let other = Self.seasonBase(title: item.series.title)
+                if other.base == targetBase.base && (targetBase.explicit || other.explicit) {
+                    consider(id)
+                }
+            }
+        }
+        return best?.series ?? series
+    }
+
+    private static let seasonSuffixRegex: NSRegularExpression? = try? NSRegularExpression(
+        pattern: #"(?i)\s*[(（【]?\s*(第\s*[0-9一二三四五六七八九十百两]+\s*季|season\s*\d+|s\d+)\s*[)）】]?$"#
+    )
+
+    private static func seasonBase(title: String) -> (base: String, explicit: Bool) {
+        let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, let regex = seasonSuffixRegex else { return ("", false) }
+        let range = NSRange(trimmed.startIndex..<trimmed.endIndex, in: trimmed)
+        let stripped = regex.stringByReplacingMatches(in: trimmed, options: [], range: range, withTemplate: "")
+        let cleaned = stripped
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .trimmingCharacters(in: CharacterSet(charactersIn: "《》"))
+        return (cleaned, stripped != trimmed)
     }
 
     func removeHistory(_ series: Series) {
@@ -947,11 +1153,15 @@ final class WatchLibrary: ObservableObject {
               !isCloudHistoryHidden(cloud) else {
             return local
         }
-        if let local, let localDate = local.watchedAt, !(cloud.updatedDate > localDate) {
-            var out = local
-            out.inCloud = true
-            return out
+        // Prevent stale/undated cloud records from overriding newer local timestamps (#562).
+        if let local, let localDate = local.watchedAt {
+            if cloud.updatedAt <= 0 || !(cloud.updatedDate > localDate) {
+                var out = local
+                out.inCloud = true
+                return out
+            }
         }
+        // Preserve existing per-episode positions & completed set when merging cloud (#839).
         var out = local ?? Entry(series: series)
         out.series = fillSeries(out.series, from: cloud.series)
         if out.series.episodeCount == 0 && cloud.episodeCount > 0 {
@@ -963,7 +1173,14 @@ final class WatchLibrary: ObservableObject {
             out.positions[cloud.episodeID] = cloud.positionSeconds
         }
         if cloud.durationMS > 0 {
-            out.duration = Double(cloud.durationMS) / 1000.0
+            let dur = Double(cloud.durationMS) / 1000.0
+            out.duration = dur
+            if !cloud.episodeID.isEmpty && cloud.positionSeconds >= dur - 5 {
+                out.completedEpisodes.insert(cloud.episodeID)
+                if out.series.episodeCount > 0 && cloud.episodeIndex >= out.series.episodeCount {
+                    out.finished = true
+                }
+            }
         }
         out.watchedAt = cloud.updatedDate
         out.inCloud = true
@@ -1109,6 +1326,7 @@ final class WatchLibrary: ObservableObject {
             uploadBusy = false
             uploadTask = nil
             if ok {
+                reportCooldownSec = 0
                 let updated = CloudProgressItem(
                     series: item.series,
                     episodeID: item.episodeID,
@@ -1123,6 +1341,23 @@ final class WatchLibrary: ObservableObject {
                 cloudHistory.removeAll { $0.series.id == item.series.id }
                 cloudHistory.insert(updated, at: 0)
                 rebuildMergedLists()
+            } else {
+                if let state: AccountStateDTO = try? await HongguoAPI.call(Request(action: "account_state")),
+                   sessionGeneration == gen {
+                    reportCooldownSec = state.reportCooldownSec ?? 0
+                }
+                if reportCooldownSec == 0 && item.retries < 2 &&
+                    !pendingUploads.contains(where: { $0.series.id == item.series.id }) {
+                    var retryItem = item
+                    retryItem.retries += 1
+                    let delaySec = retryItem.retries * 2
+                    retryUploadTask?.cancel()
+                    retryUploadTask = Task { @MainActor [weak self] in
+                        do { try await Task.sleep(for: .seconds(delaySec)) } catch { return }
+                        guard let self, self.sessionGeneration == gen, self.signedIn else { return }
+                        self.enqueueCloudUpload(retryItem)
+                    }
+                }
             }
             if !pendingUploads.isEmpty {
                 let next = pendingUploads.removeFirst()

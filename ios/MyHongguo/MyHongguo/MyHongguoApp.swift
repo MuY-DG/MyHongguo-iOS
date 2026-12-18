@@ -86,6 +86,9 @@ struct MyHongguoApp: App {
             .task { await library.restoreSession() }
             .task { await rankings.prewarmAfterLaunch() }
             .task { await browse.prewarmAfterLaunch() }
+            .onChange(of: library.authRevision) {
+                Task { await browse.resetDiscoveryForAccountChange() }
+            }
             .overlay {
                 if loadingSeries != nil {
                     ZStack {
@@ -146,7 +149,10 @@ struct MyHongguoApp: App {
             guard loadingSeries?.id == series.id else { return }
             let savedEpisode = library.entry(for: series)?.episodeID
             guard let initial = episodes.first(where: { $0.id == savedEpisode }) ?? episodes.first else {
-                throw HongguoError(message: series.releaseStatus == 1 ? "暂未上线" : "暂无可播放的剧集")
+                let message = (series.releaseStatus == 1 && !library.hasWatched(series.id))
+                    ? "暂未上线"
+                    : "红果没有返回这部剧的剧集列表"
+                throw HongguoError(message: message)
             }
             loadingSeries = nil
             play(PlayerSelection(series: series, episodes: episodes, initial: initial))
@@ -364,6 +370,12 @@ private struct FeedChannel: View {
                 onScrubbingChange(false)
             }
         }
+        .onChange(of: library.authRevision) {
+            feed.resetForAccountChange(clearCache: true)
+            if active {
+                request = ComicFeed.Move(direction: 1, refresh: true)
+            }
+        }
         .onDisappear {
             feed.cancelPriming()
             onSpeedHoldChange(false)
@@ -532,6 +544,28 @@ private final class ComicFeed: ObservableObject {
         activeRun = nil
         moveID = nil
         loading = false
+    }
+
+    /// Resets queued discovery cursors and startup cache when switching
+    /// accounts (#686) so guest and signed-in feed sessions stay isolated.
+    func resetForAccountChange(clearCache: Bool = false) {
+        cancelPriming()
+        preparedNext = nil
+        freshQueue = []
+        watchedQueue = []
+        channels = [:]
+        channelTurn = 0
+        error = nil
+        if let current = selection {
+            shownIDs = [current.series.id]
+            catalogIDs = [current.series.id]
+        } else {
+            shownIDs = []
+            catalogIDs = []
+        }
+        if clearCache {
+            defaults.removeObject(forKey: cacheKey)
+        }
     }
 
     func prepare(_ direction: Int, scope: String, isWatched: @escaping (String) -> Bool) async -> PlayerSelection? {

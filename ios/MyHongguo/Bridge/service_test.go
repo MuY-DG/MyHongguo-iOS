@@ -319,12 +319,15 @@ func TestMergeFeedSeriesPreservesMetadataAndFollowCount(t *testing.T) {
 }
 
 type fakeAccountClient struct {
-	loggedIn     bool
-	account      hg.Account
-	uploaded     hg.CloudProgress
-	cookies      map[string]string
-	historyPages map[int]hg.CloudHistoryPage
-	favs         []hg.CloudFavorite
+	loggedIn        bool
+	account         hg.Account
+	uploaded        hg.CloudProgress
+	cookies         map[string]string
+	historyPages    map[int]hg.CloudHistoryPage
+	favs            []hg.CloudFavorite
+	deletedResvIDs  []string
+	deletedOnline   bool
+	reportCooldown  time.Duration
 }
 
 func (f *fakeAccountClient) LoggedIn() bool             { return f.loggedIn }
@@ -376,11 +379,17 @@ func (f *fakeAccountClient) SetCloudFavorite(_ context.Context, seriesID string,
 }
 func (f *fakeAccountClient) CloudReservations(_ context.Context, online bool) ([]hg.CloudReservation, error) {
 	if online {
-		return []hg.CloudReservation{{Series: hg.Series{ID: "on1"}, Online: true, Playable: true}}, nil
+		return []hg.CloudReservation{{ItemID: "on-item-1", Series: hg.Series{ID: "on1"}, Online: true, Playable: true}}, nil
 	}
-	return []hg.CloudReservation{{Series: hg.Series{ID: "up1"}, Online: false, Playable: true}}, nil
+	return []hg.CloudReservation{{ItemID: "up-item-1", Series: hg.Series{ID: "up1"}, Online: false, Playable: true}}, nil
 }
 func (f *fakeAccountClient) CloudReserve(context.Context, string) error { return nil }
+func (f *fakeAccountClient) DeleteCloudReservations(_ context.Context, itemIDs []string, online bool) ([]hg.CloudReservation, error) {
+	f.deletedResvIDs = append([]string(nil), itemIDs...)
+	f.deletedOnline = online
+	return []hg.CloudReservation{}, nil
+}
+func (f *fakeAccountClient) ReportCooldownRemaining() time.Duration { return f.reportCooldown }
 
 func TestAccountAndCloudBridgeActions(t *testing.T) {
 	acct := &fakeAccountClient{
@@ -441,7 +450,37 @@ func TestAccountAndCloudBridgeActions(t *testing.T) {
 		t.Fatal(err)
 	}
 	resv := resvRaw.(cloudReservationsDTO)
-	if len(resv.Upcoming) != 1 || len(resv.Online) != 1 {
+	if len(resv.Upcoming) != 1 || resv.Upcoming[0].ItemID != "up-item-1" || len(resv.Online) != 1 || resv.Online[0].ItemID != "on-item-1" {
 		t.Fatalf("unexpected reservations: %+v", resv)
+	}
+
+	delRaw, err := s.call(ctx, request{Action: "cloud_delete_reservations", ItemIDs: []string{"up-item-1"}, Online: false})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(delRaw.([]cloudReservationDTO)) != 0 || !slices.Equal(acct.deletedResvIDs, []string{"up-item-1"}) || acct.deletedOnline {
+		t.Fatalf("unexpected delete reservation result: %+v, deleted=%v online=%v", delRaw, acct.deletedResvIDs, acct.deletedOnline)
+	}
+
+	acct.reportCooldown = 4500 * time.Millisecond
+	stateRaw, err := s.call(ctx, request{Action: "account_state"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	state := stateRaw.(accountStateDTO)
+	if !state.SignedIn || state.ReportCooldownSec != 5 {
+		t.Fatalf("unexpected account state with cooldown: %+v", state)
+	}
+}
+
+func TestPlayRejectsByteVC2OnlyStreams(t *testing.T) {
+	s := service{client: playbackService{
+		playback: hg.Playback{Streams: []hg.Stream{
+			{URL: "https://example.test/vvc.mp4", Codec: "bytevc2"},
+		}},
+	}}
+	_, err := s.play(context.Background(), "ep1", "auto")
+	if err == nil || !strings.Contains(strings.ToLower(err.Error()), "bytevc2") {
+		t.Fatalf("expected unsupported codec error, got %v", err)
 	}
 }

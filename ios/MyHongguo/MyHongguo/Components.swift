@@ -404,7 +404,7 @@ final class Feed<P: CursorPage>: ObservableObject {
         error = nil
     }
 
-    func load(reset: Bool, endOnRepeat: Bool = false, _ request: (String) -> Request) async {
+    func load(reset: Bool, endOnRepeat: Bool = false, accept: ((P.Item) -> Bool)? = nil, _ request: (String) -> Request) async {
         if !reset && (loading || next == nil) { return }
         if reset {
             generation += 1
@@ -421,7 +421,10 @@ final class Feed<P: CursorPage>: ObservableObject {
             let result: P = try await HongguoAPI.call(request(cursor))
             guard generation == ticket else { return }
             var ids = Set(items.map(\.id))
-            let added = (result.items ?? []).filter { ids.insert($0.id).inserted }
+            let added = (result.items ?? []).filter { item in
+                if let accept, !accept(item) { return false }
+                return ids.insert(item.id).inserted
+            }
             items += added
             page = result
             let hasAdvance = result.hasMore && !result.cursor.isEmpty && result.cursor != cursor

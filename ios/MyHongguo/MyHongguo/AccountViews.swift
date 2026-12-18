@@ -693,6 +693,12 @@ struct AccountDetailSheet: View {
                     }
                     .padding(.vertical, 4)
 
+                    if library.reportCooldownSec > 0 {
+                        Text("进度上报冷却中（约 \(library.reportCooldownSec) 秒后恢复）")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+
                     if let err = logoutError ?? library.cloudError {
                         Text(err)
                             .font(.footnote)

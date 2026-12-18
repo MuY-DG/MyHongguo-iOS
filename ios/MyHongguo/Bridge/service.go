@@ -26,6 +26,8 @@ type request struct {
 	Cursor       string
 	SeriesID     string
 	SeriesIDs    []string
+	ItemIDs      []string
+	Online       bool
 	EpisodeID    string
 	CommentID    string
 	UserID       string
@@ -64,6 +66,8 @@ type accountClient interface {
 	SetCloudFavorite(ctx context.Context, seriesID string, add bool) ([]hg.CloudFavorite, error)
 	CloudReservations(ctx context.Context, online bool) ([]hg.CloudReservation, error)
 	CloudReserve(ctx context.Context, seriesID string) error
+	DeleteCloudReservations(ctx context.Context, itemIDs []string, online bool) ([]hg.CloudReservation, error)
+	ReportCooldownRemaining() time.Duration
 }
 
 type service struct {
@@ -150,9 +154,14 @@ func (s *service) call(ctx context.Context, r request) (any, error) {
 		if err != nil {
 			return nil, err
 		}
+		cooldownSec := int64(0)
+		if rem := acct.ReportCooldownRemaining(); rem > 0 {
+			cooldownSec = int64((rem + time.Second - 1) / time.Second)
+		}
 		return accountStateDTO{
-			SignedIn: acct.LoggedIn(),
-			Account:  acct.CurrentAccount(),
+			SignedIn:          acct.LoggedIn(),
+			Account:           acct.CurrentAccount(),
+			ReportCooldownSec: cooldownSec,
 		}, nil
 	case "account_profile":
 		acct, err := s.requireAccount()
@@ -295,6 +304,16 @@ func (s *service) call(ctx context.Context, r request) (any, error) {
 			return nil, err
 		}
 		return true, acct.CloudReserve(ctx, r.SeriesID)
+	case "cloud_delete_reservations":
+		acct, err := s.requireAccount()
+		if err != nil {
+			return nil, err
+		}
+		updated, err := acct.DeleteCloudReservations(ctx, r.ItemIDs, r.Online)
+		if err != nil {
+			return nil, err
+		}
+		return mapCloudReservationDTOs(updated), nil
 	default:
 		return nil, errors.New("未知的 MyHongguo 操作")
 	}
@@ -428,8 +447,9 @@ func matchesFeedScope(contentType int, scope string) bool {
 }
 
 type accountStateDTO struct {
-	SignedIn bool       `json:"SignedIn"`
-	Account  hg.Account `json:"Account"`
+	SignedIn          bool       `json:"SignedIn"`
+	Account           hg.Account `json:"Account"`
+	ReportCooldownSec int64      `json:"ReportCooldownSec,omitempty"`
 }
 
 type qrCodeDTO struct {
@@ -479,6 +499,7 @@ type cloudFavoriteDTO struct {
 }
 
 type cloudReservationDTO struct {
+	ItemID      string    `json:"ItemID"`
 	Series      hg.Series `json:"Series"`
 	Online      bool      `json:"Online"`
 	Playable    bool      `json:"Playable"`
@@ -531,6 +552,7 @@ func mapCloudReservationDTOs(items []hg.CloudReservation) []cloudReservationDTO 
 			publish = r.PublishAt.Unix()
 		}
 		out = append(out, cloudReservationDTO{
+			ItemID:      r.ItemID,
 			Series:      r.Series,
 			Online:      r.Online,
 			Playable:    r.Playable,
@@ -550,6 +572,10 @@ func (s *service) play(ctx context.Context, episodeID, quality string) (mediaLea
 	pb, err := s.client.ResolvePlayback(ctx, episodeID)
 	if err != nil {
 		return mediaLease{}, err
+	}
+	if codec := hg.UnsupportedCodec(pb); codec != "" {
+		info := hg.ClassifyError(&hg.UnsupportedCodecError{Codec: codec})
+		return mediaLease{}, errors.New(info.Message)
 	}
 	opts := media.StreamOptions{Client: s.client.MediaClient()}
 	if pb.Protected {

@@ -19,6 +19,8 @@ struct Request: Encodable {
     var cursor: String? = nil
     var seriesID: String? = nil
     var seriesIDs: [String]? = nil
+    var itemIDs: [String]? = nil
+    var online: Bool? = nil
     var episodeID: String? = nil
     var commentID: String? = nil
     var userID: String? = nil

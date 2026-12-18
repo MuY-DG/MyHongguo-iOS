@@ -17,6 +17,9 @@ struct DetailView: View {
     private var series: Series { detail ?? seed }
     private var saved: WatchLibrary.Entry? { library.entry(for: series) }
     private var resume: Episode? { episodes.first { $0.id == saved?.episodeID } }
+    private var isUpcoming: Bool {
+        series.releaseStatus == 1 && episodes.isEmpty && !library.hasWatched(series.id)
+    }
 
     var body: some View {
         ScrollView {
@@ -51,10 +54,14 @@ struct DetailView: View {
         .navigationTitle("剧集详情")
         .navigationBarTitleDisplayMode(.inline)
         .task {
-            if detail == nil || (episodes.isEmpty && series.releaseStatus != 1) { await loadMain() }
+            if detail == nil || (episodes.isEmpty && !isUpcoming) { await loadMain() }
         }
         .task {
-            if seasons.isEmpty { seasons = (try? await HongguoAPI.items(Request(action: "seasons", seriesID: seed.id))) ?? [] }
+            if seasons.isEmpty {
+                let fetched: [Season] = (try? await HongguoAPI.items(Request(action: "seasons", seriesID: seed.id))) ?? []
+                seasons = fetched
+                library.rememberSeasons(fetched)
+            }
         }
         .task {
             if recommended.isEmpty {
@@ -93,7 +100,7 @@ struct DetailView: View {
                     .fixedSize(horizontal: false, vertical: true)
             }
             HStack(spacing: 10) {
-                if series.releaseStatus == 1 && episodes.isEmpty && library.signedIn {
+                if isUpcoming && library.signedIn {
                     let reserved = library.isReserved(series.id)
                     let busy = library.reservingIDs.contains(series.id)
                     Button {
@@ -177,7 +184,7 @@ struct DetailView: View {
     }
 
     private var playTitle: String {
-        if series.releaseStatus == 1 && episodes.isEmpty { return "暂未上线" }
+        if isUpcoming { return "暂未上线" }
         if let resume { return "续播第 \(resume.index) 集" }
         return "开始播放"
     }
@@ -195,10 +202,12 @@ struct DetailView: View {
         do { detail = try await metadata } catch {
             if !Task.isCancelled { problem = error.localizedDescription }
         }
-        if series.releaseStatus == 1 { return }
+        if isUpcoming { return }
         do {
             episodes = try await collection
-            if episodes.isEmpty { problem = "暂无可播放的剧集" }
+            if episodes.isEmpty {
+                problem = library.hasWatched(series.id) ? "红果没有返回这部剧的剧集列表" : "暂无可播放的剧集"
+            }
         } catch {
             if !Task.isCancelled { problem = error.localizedDescription }
         }

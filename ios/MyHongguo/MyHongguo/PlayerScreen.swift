@@ -53,6 +53,7 @@ struct PlayerScreen: View {
     @State private var lease: PlaybackLease?
     @State private var loadedKey: LoadID?
     @State private var prefetched: Prefetched?
+    @State private var inFlightPrefetch: InFlightPrefetch?
     @State private var timeObserver: Any?
     @State private var itemObserver: NSKeyValueObservation?
     @State private var position: Double = 0
@@ -91,6 +92,7 @@ struct PlayerScreen: View {
     @State private var suspended = false
     @State private var canRecover = true
     @State private var loading = true
+    @State private var autoAdvancing = false
     @State private var showSpinner = false
     @State private var backgroundedAt: Date?
     @State private var leaseProxyGen: UInt64 = 0
@@ -123,8 +125,9 @@ struct PlayerScreen: View {
     @AppStorage("danmakuOpacity") private var danmakuOpacity = 1.0
     @State private var danmakuStart: Double = 0
     @State private var danmakuEpisode: String?
+    @State private var danmakuTotal = 0
     @State private var danmakuTask: Task<Void, Never>?
-    @StateObject private var bullets = Feed<Page<Danmaku>>()
+    @StateObject private var bullets = Feed<DanmakuPage>()
 
     private enum Panel: String, Identifiable {
         case episodes, danmaku, speed, quality, options, danmakuSettings, fontSize, sleep
@@ -197,6 +200,12 @@ struct PlayerScreen: View {
         let time = Date()
     }
 
+    private struct InFlightPrefetch {
+        let episode: String
+        let quality: String
+        let task: Task<PlaybackLease?, Never>
+    }
+
     init(selection: PlayerSelection, onFeedSwipe: ((Int) async -> PlayerSelection?)? = nil,
          onFeedCommit: ((PlayerSelection, Int) -> Void)? = nil,
          onFullscreenChange: ((Bool) -> Void)? = nil,
@@ -264,6 +273,7 @@ struct PlayerScreen: View {
             return 0
         }
         if loading {
+            if autoAdvancing { return 3 }
             return displayedItem == nil ? 1 : 2
         }
         let showsCenter = ready && !loading &&
@@ -301,7 +311,7 @@ struct PlayerScreen: View {
                 return
             }
             if showSpinner { return }
-            let delayMs = spinnerPhase == 1 ? 220 : 450
+            let delayMs = spinnerPhase == 3 ? 2_000 : (spinnerPhase == 1 ? 220 : 450)
             do { try await Task.sleep(for: .milliseconds(delayMs)) } catch { return }
             guard !Task.isCancelled, spinnerPhase != 0 else { return }
             showSpinner = true
@@ -357,7 +367,7 @@ struct PlayerScreen: View {
         }
         ready = false
         if (isFeed || autoplay), let nextEpisode {
-            switchTo(nextEpisode)
+            switchTo(nextEpisode, autoAdvance: true)
             return
         }
         if !isFeed && autoplay && autoplayNextSeason {
@@ -398,6 +408,7 @@ struct PlayerScreen: View {
         guard !Task.isCancelled, selection.series.id == seriesID else { return }
         seasons = values
         seasonsSeriesID = seriesID
+        library.rememberSeasons(values)
     }
 
     private func attemptNextSeason(from originSeriesID: String) {
@@ -415,6 +426,7 @@ struct PlayerScreen: View {
             nextSeasonTask = nil
             seasons = fetched
             seasonsSeriesID = originSeriesID
+            library.rememberSeasons(fetched)
             resolveNextSeason(in: fetched, originSeriesID: originSeriesID)
         }
     }
@@ -608,6 +620,11 @@ struct PlayerScreen: View {
             case .danmaku:
                 playerSheet("弹幕") {
                     Toggle("在画面中显示弹幕", isOn: $showDanmaku)
+                    if danmakuTotal > 0 {
+                        Text("共 \(danmakuTotal) 条 · 已获取 \(bullets.items.count) 条")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
                     ForEach(bullets.items) { item in
                         Button {
                             panel = nil
@@ -621,8 +638,38 @@ struct PlayerScreen: View {
                             .frame(minHeight: 38)
                         }.buttonStyle(.plain)
                     }
-                    FeedFooter(feed: bullets, empty: "该时段暂无弹幕") {
-                        if bullets.hasNext { loadMoreDanmaku() } else { refreshDanmaku(at: position) }
+                    if bullets.loading {
+                        ProgressView().frame(maxWidth: .infinity).padding()
+                    } else if let error = bullets.error {
+                        FailureView(message: error) {
+                            if bullets.hasNext { loadMoreDanmaku() } else { refreshDanmaku(at: position) }
+                        }
+                    } else if bullets.items.isEmpty && bullets.page != nil {
+                        VStack(spacing: 10) {
+                            Text(bullets.hasNext || danmakuTotal > 0 ? "暂未获取到可显示的弹幕" : "本集暂无弹幕")
+                                .font(.subheadline)
+                                .foregroundStyle(.secondary)
+                            if bullets.hasNext {
+                                Button("加载更多弹幕") { loadMoreDanmaku() }
+                                    .buttonStyle(.bordered)
+                            } else {
+                                Button("重新加载") { refreshDanmaku(at: position) }
+                                    .buttonStyle(.bordered)
+                            }
+                        }
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 16)
+                    } else if bullets.hasNext {
+                        Button("加载更多") { loadMoreDanmaku() }
+                            .buttonStyle(.bordered)
+                            .frame(maxWidth: .infinity)
+                            .padding(.top, 4)
+                    } else if !bullets.items.isEmpty {
+                        Text("没有更多了")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 10)
                     }
                 }
                 .task { if danmakuEpisode == nil { refreshDanmaku(at: position) } }
@@ -2543,10 +2590,14 @@ struct PlayerScreen: View {
         clearScrubThumbnail()
         danmakuTask?.cancel()
         danmakuEpisode = nil
+        danmakuTotal = 0
         bullets.clear()
         clearFeedTurn()
         cancelNextSeason()
         prefetched = nil
+        inFlightPrefetch?.task.cancel()
+        inFlightPrefetch = nil
+        autoAdvancing = false
         unlockSpeed()
         selection = next
         startFromBeginning = fromStart
@@ -2554,10 +2605,11 @@ struct PlayerScreen: View {
         attempt = 0
     }
 
-    private func switchTo(_ chosen: Episode) {
+    private func switchTo(_ chosen: Episode, autoAdvance: Bool = false) {
         guard chosen.id != episode.id else { return }
         cancelNextSeason()
         startFromBeginning = false
+        autoAdvancing = autoAdvance
         save()
         discardItem()
         enterEpisode(chosen)
@@ -2610,8 +2662,25 @@ struct PlayerScreen: View {
             } else if let warmed = firstFrames.takeLease(for: target.id, quality: key.quality) {
                 prefetched = nil
                 resource = warmed
+            } else if let inFlight = inFlightPrefetch,
+                      inFlight.episode == target.id, inFlight.quality == key.quality {
+                prefetched = nil
+                inFlightPrefetch = nil
+                let handed = await withTaskCancellationHandler {
+                    await inFlight.task.value
+                } onCancel: {
+                    inFlight.task.cancel()
+                }
+                try Task.checkCancellation()
+                if let handed {
+                    resource = handed
+                } else {
+                    resource = try await HongguoAPI.play(target, quality: key.quality)
+                }
             } else {
                 prefetched = nil
+                inFlightPrefetch?.task.cancel()
+                inFlightPrefetch = nil
                 resource = try await HongguoAPI.play(target, quality: key.quality)
             }
             guard !Task.isCancelled, !suspended, key == loadID else { return }
@@ -2637,6 +2706,7 @@ struct PlayerScreen: View {
         } catch {
             guard !Task.isCancelled, !suspended, key == loadID else { return }
             failure = error.localizedDescription
+            autoAdvancing = false
             loading = false
         }
     }
@@ -2665,6 +2735,7 @@ struct PlayerScreen: View {
         position = seconds.isFinite ? seconds : 0
         lastSaved = position
         ready = true
+        autoAdvancing = false
         loading = false
         playIfNeeded()
     }
@@ -2821,6 +2892,9 @@ struct PlayerScreen: View {
     private func reload(allowRecovery: Bool = false) {
         discardItem()
         prefetched = nil
+        inFlightPrefetch?.task.cancel()
+        inFlightPrefetch = nil
+        autoAdvancing = false
         HGResetMedia()
         canRecover = allowRecovery
         attempt += 1
@@ -2873,8 +2947,12 @@ struct PlayerScreen: View {
         lifetime.timeObserver = nil
         discardItem()
         prefetched = nil
+        inFlightPrefetch?.task.cancel()
+        inFlightPrefetch = nil
+        autoAdvancing = false
         danmakuTask?.cancel()
         danmakuEpisode = nil
+        danmakuTotal = 0
         bullets.clear()
         feedbackTask?.cancel()
         landscapePlaybackTask?.cancel()
@@ -2890,15 +2968,36 @@ struct PlayerScreen: View {
         guard let key = prefetchID, let nextEpisode else { return }
         if let warm = prefetched, warm.episode == key.episode, warm.quality == key.quality,
            Date().timeIntervalSince(warm.time) < 90 { return }
-        let resource: PlaybackLease?
         if let warmed = firstFrames.takeLease(for: nextEpisode.id, quality: key.quality) {
-            resource = warmed
+            guard !Task.isCancelled, prefetchID == key else { return }
+            prefetched = Prefetched(episode: key.episode, quality: key.quality, lease: warmed)
+            await firstFrames.warm(nextEpisode, quality: key.quality, lease: warmed)
+            return
+        }
+        // Keep the play resolution in a handoff task so switching to nextEpisode
+        // mid-prefetch awaits this request instead of issuing a duplicate call.
+        let task: Task<PlaybackLease?, Never>
+        if let existing = inFlightPrefetch,
+           existing.episode == key.episode, existing.quality == key.quality {
+            task = existing.task
         } else {
-            resource = try? await HongguoAPI.play(nextEpisode, quality: key.quality)
+            inFlightPrefetch?.task.cancel()
+            let target = nextEpisode
+            let quality = key.quality
+            task = Task { try? await HongguoAPI.play(target, quality: quality) }
+            inFlightPrefetch = InFlightPrefetch(episode: key.episode, quality: key.quality, task: task)
+        }
+        let resource = await task.value
+        if inFlightPrefetch?.episode == key.episode && inFlightPrefetch?.quality == key.quality {
+            inFlightPrefetch = nil
         }
         guard let resource, !Task.isCancelled, prefetchID == key else { return }
         prefetched = Prefetched(episode: key.episode, quality: key.quality, lease: resource)
         await firstFrames.warm(nextEpisode, quality: key.quality, lease: resource)
+    }
+
+    private static func isVisibleDanmaku(_ item: Danmaku) -> Bool {
+        !item.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
     private func refreshDanmaku(at seconds: Double) {
@@ -2907,12 +3006,29 @@ struct PlayerScreen: View {
         let start = max(0, seconds - 1)
         danmakuStart = start
         danmakuEpisode = nil
+        danmakuTotal = 0
         danmakuTask = Task {
-            await bullets.load(reset: true) {
+            await bullets.load(reset: true, accept: Self.isVisibleDanmaku) {
                 Request(action: "danmaku", cursor: $0, seriesID: selection.series.id, episodeID: active.id,
                         startMS: Int64(start * 1000))
             }
-            if !Task.isCancelled && active.id == episode.id { danmakuEpisode = active.id }
+            if let total = bullets.page?.total, total > danmakuTotal {
+                danmakuTotal = total
+            }
+            guard !Task.isCancelled && active.id == episode.id else { return }
+            danmakuEpisode = active.id
+            // Auto-continue past initial empty danmaku windows up to 3 extra pages (#829).
+            var emptyHops = 0
+            while !Task.isCancelled && active.id == episode.id &&
+                  bullets.items.isEmpty && bullets.error == nil && bullets.hasNext && emptyHops < 3 {
+                emptyHops += 1
+                await bullets.load(reset: false, accept: Self.isVisibleDanmaku) {
+                    Request(action: "danmaku", cursor: $0, seriesID: selection.series.id, episodeID: active.id)
+                }
+                if let total = bullets.page?.total, total > danmakuTotal {
+                    danmakuTotal = total
+                }
+            }
         }
     }
 
@@ -2920,8 +3036,11 @@ struct PlayerScreen: View {
         guard danmakuEpisode == episode.id, !bullets.loading else { return }
         let active = episode
         danmakuTask = Task {
-            await bullets.load(reset: false) {
+            await bullets.load(reset: false, accept: Self.isVisibleDanmaku) {
                 Request(action: "danmaku", cursor: $0, seriesID: selection.series.id, episodeID: active.id)
+            }
+            if let total = bullets.page?.total, total > danmakuTotal {
+                danmakuTotal = total
             }
         }
     }

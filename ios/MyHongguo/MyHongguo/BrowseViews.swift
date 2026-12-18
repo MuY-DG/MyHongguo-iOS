@@ -35,9 +35,16 @@ final class BrowseStore: ObservableObject {
         var loadedOnce = false
     }
 
+    private struct DiscoveryPrefetch {
+        var items: [Series] = []
+        var cursor: String? = nil
+        var hasMore = false
+    }
+
     static let sections = ["推荐", "真人剧", "漫剧", "分类", "上新"]
     private static let cacheTTL: TimeInterval = 10 * 60
     private static let hydrateBatchSize = 10
+    private static let discoveryPrefetchTarget = 12
     private static let releaseFilterMinVisible = 12
     private static let releaseFilterMaxAutoPages = 6
 
@@ -58,6 +65,8 @@ final class BrowseStore: ObservableObject {
     @Published private(set) var releaseHydrating = false
 
     private var inFlightDiscovery: Set<String> = []
+    private var prefetchingDiscovery: Set<String> = []
+    private var discoveryBuffer: [String: DiscoveryPrefetch] = [:]
     private var inFlightCategory: Set<String> = []
     private var inFlightRelease: Set<String> = []
     private var discoveryGen: [String: Int] = [:]
@@ -159,6 +168,29 @@ final class BrowseStore: ObservableObject {
         }
     }
 
+    func refreshCurrent() async {
+        switch section {
+        case "分类", "上新":
+            await ensureCurrentLoaded(force: true)
+        default:
+            await refreshDiscovery(channel: section)
+        }
+    }
+
+    /// Resets discovery feeds and cursors when account login state changes (#686)
+    /// so signed-in and guest recommendation sessions never mix cursors.
+    func resetDiscoveryForAccountChange() async {
+        for channel in ["推荐", "真人剧", "漫剧"] {
+            discoveryGen[channel, default: 0] += 1
+        }
+        discoveries.removeAll()
+        discoveryBuffer.removeAll()
+        prefetchingDiscovery.removeAll()
+        if section != "分类" && section != "上新" {
+            await ensureDiscoveryLoaded(channel: section, force: true)
+        }
+    }
+
     func loadMoreCurrent() async {
         switch section {
         case "分类":
@@ -181,10 +213,51 @@ final class BrowseStore: ObservableObject {
         await fetchDiscovery(channel: channel, reset: true)
     }
 
+    /// Swaps pre-fetched unseen cards onto screen immediately (#904), falling
+    /// back to a fresh feed only when no lookahead cards are buffered.
+    func refreshDiscovery(channel: String) async {
+        guard !inFlightDiscovery.contains(channel) else { return }
+        if let buffered = discoveryBuffer.removeValue(forKey: channel), !buffered.items.isEmpty {
+            discoveryGen[channel, default: 0] += 1
+            let gen = discoveryGen[channel, default: 0]
+            var state = FeedState()
+            var seen: Set<String> = []
+            state.items = buffered.items.filter { seen.insert($0.id).inserted }
+            state.cursor = buffered.cursor
+            state.hasMore = buffered.hasMore && !(buffered.cursor ?? "").isEmpty
+            state.loading = false
+            state.error = nil
+            state.fetchedAt = Date()
+            state.loadedOnce = true
+            discoveries[channel] = state
+            prewarmCovers(state.items)
+            scheduleDiscoveryHydration(channel: channel, gen: gen, items: state.items)
+            scheduleDiscoveryPrefetch(channel: channel, gen: gen)
+            return
+        }
+        await fetchDiscovery(channel: channel, reset: true)
+    }
+
     private func loadMoreDiscovery(channel: String) async {
         guard !inFlightDiscovery.contains(channel),
-              let existing = discoveries[channel],
-              !existing.loading, existing.hasMore, let cursor = existing.cursor, !cursor.isEmpty else { return }
+              var existing = discoveries[channel],
+              !existing.loading else { return }
+        if let buffered = discoveryBuffer.removeValue(forKey: channel), !buffered.items.isEmpty {
+            var seen = Set(existing.items.map(\.id))
+            let added = buffered.items.filter { seen.insert($0.id).inserted }
+            existing.items.append(contentsOf: added)
+            existing.cursor = buffered.cursor
+            existing.hasMore = buffered.hasMore && !(buffered.cursor ?? "").isEmpty
+            existing.error = nil
+            existing.fetchedAt = Date()
+            discoveries[channel] = existing
+            prewarmCovers(added)
+            let gen = discoveryGen[channel, default: 0]
+            scheduleDiscoveryHydration(channel: channel, gen: gen, items: added)
+            scheduleDiscoveryPrefetch(channel: channel, gen: gen)
+            return
+        }
+        guard existing.hasMore, let cursor = existing.cursor, !cursor.isEmpty else { return }
         await fetchDiscovery(channel: channel, reset: false, cursor: cursor)
     }
 
@@ -192,6 +265,7 @@ final class BrowseStore: ObservableObject {
         inFlightDiscovery.insert(channel)
         if reset {
             discoveryGen[channel, default: 0] += 1
+            discoveryBuffer.removeValue(forKey: channel)
         }
         let gen = discoveryGen[channel, default: 0]
         var state = discoveries[channel] ?? FeedState()
@@ -204,24 +278,74 @@ final class BrowseStore: ObservableObject {
             let page: Page<Series> = try await HongguoAPI.call(
                 Request(action: "discover", channel: channel, cursor: cursor)
             )
+            guard discoveryGen[channel, default: 0] == gen else { return }
             var updated = discoveries[channel] ?? state
             let incoming = page.items ?? []
             apply(incoming: incoming, cursor: page.cursor, hasMore: page.hasMore,
                   previousCursor: cursor, reset: reset, to: &updated)
             discoveries[channel] = updated
             prewarmCovers(incoming)
-            let missingScoreIDs = incoming.compactMap { item -> String? in
-                guard !item.id.isEmpty,
-                      item.score.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
-                return item.id
-            }
-            if !missingScoreIDs.isEmpty {
-                Task { [weak self] in
-                    await self?.hydrateDiscoveryMeta(channel: channel, gen: gen, ids: missingScoreIDs)
-                }
-            }
+            scheduleDiscoveryHydration(channel: channel, gen: gen, items: incoming)
+            scheduleDiscoveryPrefetch(channel: channel, gen: gen)
         } catch {
+            guard discoveryGen[channel, default: 0] == gen else { return }
             handleError(error, key: channel, map: &discoveries)
+        }
+    }
+
+    private func scheduleDiscoveryHydration(channel: String, gen: Int, items: [Series]) {
+        let missingScoreIDs = items.compactMap { item -> String? in
+            guard !item.id.isEmpty,
+                  item.score.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+            return item.id
+        }
+        guard !missingScoreIDs.isEmpty else { return }
+        Task { [weak self] in
+            await self?.hydrateDiscoveryMeta(channel: channel, gen: gen, ids: missingScoreIDs)
+        }
+    }
+
+    /// Quietly fetches one screenful ahead in the same session so refreshing or
+    /// scrolling feels instant without chaining pages indefinitely (#904).
+    private func scheduleDiscoveryPrefetch(channel: String, gen: Int) {
+        guard !prefetchingDiscovery.contains(channel),
+              let state = discoveries[channel],
+              state.hasMore, let startCursor = state.cursor, !startCursor.isEmpty else { return }
+        let existingCount = discoveryBuffer[channel]?.items.count ?? 0
+        guard existingCount < Self.discoveryPrefetchTarget else { return }
+
+        prefetchingDiscovery.insert(channel)
+        Task(priority: .utility) { [weak self] in
+            guard let self else { return }
+            defer { self.prefetchingDiscovery.remove(channel) }
+            var cursor = self.discoveryBuffer[channel]?.cursor ?? startCursor
+            var hasMore = self.discoveryBuffer[channel]?.hasMore ?? true
+            var attempts = 0
+            while hasMore, !cursor.isEmpty, attempts < 3 {
+                guard !Task.isCancelled, self.discoveryGen[channel, default: 0] == gen else { return }
+                let bufferedCount = self.discoveryBuffer[channel]?.items.count ?? 0
+                if bufferedCount >= Self.discoveryPrefetchTarget || self.inFlightDiscovery.contains(channel) {
+                    return
+                }
+                attempts += 1
+                guard let page: Page<Series> = try? await HongguoAPI.call(
+                    Request(action: "discover", channel: channel, cursor: cursor)
+                ) else { return }
+                guard !Task.isCancelled, self.discoveryGen[channel, default: 0] == gen else { return }
+
+                let shownIDs = Set((self.discoveries[channel]?.items ?? []).map(\.id))
+                var buf = self.discoveryBuffer[channel] ?? DiscoveryPrefetch(items: [], cursor: cursor, hasMore: hasMore)
+                var bufIDs = Set(buf.items.map(\.id))
+                let incoming = (page.items ?? []).filter { !shownIDs.contains($0.id) && bufIDs.insert($0.id).inserted }
+                buf.items.append(contentsOf: incoming)
+                let nextCursor = (page.hasMore && !page.cursor.isEmpty && page.cursor != cursor) ? page.cursor : nil
+                buf.cursor = nextCursor
+                buf.hasMore = nextCursor != nil
+                self.discoveryBuffer[channel] = buf
+                self.prewarmCovers(incoming)
+                cursor = nextCursor ?? ""
+                hasMore = buf.hasMore
+            }
         }
     }
 
@@ -552,6 +676,9 @@ struct BrowseView: View {
                 .padding(.bottom, 28)
             }
             .scrollIndicators(.hidden)
+            .refreshable {
+                await store.refreshCurrent()
+            }
         }
         .toolbar(.hidden, for: .navigationBar)
         .task { await store.ensureCurrentLoaded() }
@@ -590,8 +717,12 @@ struct BrowseView: View {
                 ForEach(BrowseStore.sections, id: \.self) { name in
                     let selected = store.section == name
                     Button {
-                        withAnimation(.snappy(duration: 0.22)) {
-                            store.selectSection(name)
+                        if selected && name != "分类" && name != "上新" {
+                            Task { await store.refreshCurrent() }
+                        } else {
+                            withAnimation(.snappy(duration: 0.22)) {
+                                store.selectSection(name)
+                            }
                         }
                     } label: {
                         VStack(spacing: 5) {
@@ -2260,6 +2391,7 @@ struct LibraryView: View {
                         subtitle: Self.progressText(for: entry),
                         badge: Self.contentBadge(for: entry.series),
                         playable: true,
+                        onPlay: { playSeries(library.resumeTarget(for: entry.series)) },
                         onRemove: { library.toggle(entry.series) },
                         removeLabel: "取消收藏"
                     )
@@ -2286,8 +2418,8 @@ struct LibraryView: View {
                             subtitle: item.releaseSummary,
                             badge: item.online ? "已上线" : "待上线",
                             playable: item.playable && item.online,
-                            onRemove: nil,
-                            removeLabel: nil
+                            onRemove: { Task { await library.deleteReservation(item) } },
+                            removeLabel: "移除预约"
                         )
                     }
                 }
@@ -2320,6 +2452,7 @@ struct LibraryView: View {
         subtitle: String,
         badge: String?,
         playable: Bool,
+        onPlay: (() -> Void)? = nil,
         onRemove: (() -> Void)?,
         removeLabel: String?
     ) -> some View {
@@ -2327,7 +2460,7 @@ struct LibraryView: View {
             ZStack(alignment: .topTrailing) {
                 Group {
                     if playable {
-                        Button { playSeries(series) } label: {
+                        Button { (onPlay ?? { playSeries(series) })() } label: {
                             PosterImage(url: series.coverURL, radius: 10)
                                 .contentShape(Rectangle())
                         }
@@ -2389,18 +2522,18 @@ struct LibraryView: View {
         guard let ep = entry.episodeIndex, entry.series.episodeCount > 0, ep >= entry.series.episodeCount else {
             return false
         }
-        // Multi-episode series stay 已看完 once the record reaches the last episode
-        // even if replayed from the start (#346); single-episode titles must play to end.
-        if entry.series.episodeCount > 1 {
-            return true
-        }
+        // Only count as 已看完 once the final episode has been played through (#745).
         if entry.finished == true {
             return true
         }
-        if let duration = entry.duration, duration > 0,
-           let epID = entry.episodeID, let pos = entry.positions[epID],
-           pos >= duration - 5 {
-            return true
+        if let epID = entry.episodeID {
+            if entry.completedEpisodes.contains(epID) {
+                return true
+            }
+            if let duration = entry.duration, duration > 0,
+               let pos = entry.positions[epID], pos >= duration - 5 {
+                return true
+            }
         }
         return false
     }

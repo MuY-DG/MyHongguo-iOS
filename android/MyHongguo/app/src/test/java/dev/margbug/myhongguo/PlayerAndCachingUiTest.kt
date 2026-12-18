@@ -258,10 +258,15 @@ class PlayerAndCachingUiTest {
         composeRule.onNodeWithText("测试榜单热剧").assertIsDisplayed()
         val rankCountAfterFirstVisit = recordedCalls.count { it.action == "rank" }
 
-        // Switch to 我的 tab -> verifies iOS-style Mine screen with 历史/收藏/预约 tabs & empty state CTA.
+        // Switch to 我的 tab -> verifies iOS-style Mine screen with 历史/收藏/预约 tabs & recorded home-feed history poster card.
         composeRule.onNodeWithText("我的").performClick()
         composeRule.waitForIdle()
         composeRule.onNodeWithText("免费短剧 尽在 MuYbaby").assertIsDisplayed()
+        composeRule.onNodeWithText("编辑").assertIsDisplayed()
+        composeRule.onNodeWithText("测试首页漫剧").assertIsDisplayed()
+        // Switching to 收藏 (empty) shows the iOS empty-state CTA button.
+        composeRule.onNodeWithText("收藏").performClick()
+        composeRule.waitForIdle()
         composeRule.onNodeWithText("找短剧").assertIsDisplayed()
 
         // Switch back to 剧场 -> must reuse cached items with ZERO extra discover calls!

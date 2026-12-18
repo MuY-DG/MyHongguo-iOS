@@ -3,6 +3,7 @@ package dev.margbug.myhongguo.ui
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.SizeTransform
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateFloatAsState
@@ -308,8 +309,9 @@ fun MuYbabyApp(
             // Secondary route overlay with smooth horizontal slide transition
             AnimatedContent(
                 targetState = currentRoute,
+                modifier = Modifier.fillMaxSize(),
                 transitionSpec = {
-                    if (targetState != null && initialState == null) {
+                    val transform = if (targetState != null && initialState == null) {
                         (slideInHorizontally(tween(240)) { it / 3 } + fadeIn(tween(200)))
                             .togetherWith(fadeOut(tween(150)))
                     } else if (targetState == null && initialState != null) {
@@ -318,6 +320,7 @@ fun MuYbabyApp(
                     } else {
                         fadeIn(tween(180)).togetherWith(fadeOut(tween(150)))
                     }
+                    transform.using(SizeTransform(clip = false))
                 },
                 label = "secondaryRoute",
             ) { route ->

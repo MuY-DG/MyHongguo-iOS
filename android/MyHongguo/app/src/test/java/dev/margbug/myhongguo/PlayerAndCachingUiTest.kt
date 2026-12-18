@@ -292,6 +292,7 @@ class PlayerAndCachingUiTest {
                 true
             }.getOrDefault(false)
         }
+        composeRule.waitForIdle()
         composeRule.onNodeWithText("开始播放").assertIsDisplayed().performClick()
         composeRule.waitUntil(timeoutMillis = 5_000) {
             recordedCalls.any { it.action == "play" && it.episodeID == "s-rank-1-ep1" }

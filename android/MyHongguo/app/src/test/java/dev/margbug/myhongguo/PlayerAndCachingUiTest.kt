@@ -7,6 +7,7 @@ import androidx.activity.ComponentActivity
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.test.assertHeightIsEqualTo
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
@@ -16,6 +17,7 @@ import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.onRoot
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performSemanticsAction
 import androidx.compose.ui.test.printToString
 import androidx.compose.ui.unit.dp
 import dev.margbug.myhongguo.bridge.HongguoApi
@@ -273,11 +275,15 @@ class PlayerAndCachingUiTest {
             composeRule.onNodeWithText("暂无收藏剧集").assertIsDisplayed()
             composeRule.onNodeWithText("找短剧").assertIsDisplayed()
         } catch (err: AssertionError) {
-            val tree = composeRule.onRoot().printToString()
+            val treeBefore = composeRule.onRoot().printToString()
+            composeRule.onNodeWithText("收藏").performSemanticsAction(SemanticsActions.OnClick)
+            composeRule.waitForIdle()
+            val treeAfterSemantics = composeRule.onRoot().printToString()
             throw AssertionError(
                 "${err.message}\n" +
                     "signedIn=${library.signedIn}, recent=${library.recent.size}, favorites=${library.favorites.size}\n" +
-                    "SEMANTICS TREE:\n$tree",
+                    "TREE AFTER performClick:\n$treeBefore\n" +
+                    "TREE AFTER SemanticsActions.OnClick:\n$treeAfterSemantics",
                 err,
             )
         }

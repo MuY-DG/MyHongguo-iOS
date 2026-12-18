@@ -5,7 +5,6 @@ import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -53,6 +52,9 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.selected
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -243,22 +245,26 @@ fun RankingsScreen(
                     ) {
                         // Clean typography Content tabs (全部 / 系列剧 / 漫剧 / 真人剧 / AI剧)
                         if (store.contents.isNotEmpty()) {
-                            LazyRow(horizontalArrangement = Arrangement.spacedBy(22.dp)) {
+                            LazyRow(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                                 items(store.contents, key = { it.id }) { content ->
                                     val selected = content.id == activeContent?.id
-                                    Text(
-                                        text = content.name,
-                                        fontSize = if (selected) 17.sp else 16.sp,
-                                        fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
-                                        color = if (selected) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.onSurfaceVariant,
+                                    Box(
                                         modifier = Modifier
-                                            .clickable(
-                                                interactionSource = remember { MutableInteractionSource() },
-                                                indication = null,
-                                                onClick = { store.selectContent(content.id) },
-                                            )
-                                            .padding(vertical = 4.dp),
-                                    )
+                                            .heightIn(min = 34.dp)
+                                            .widthIn(min = 40.dp)
+                                            .clip(RoundedCornerShape(8.dp))
+                                            .semantics { this.selected = selected }
+                                            .clickable(role = Role.Tab) { store.selectContent(content.id) }
+                                            .padding(horizontal = 6.dp, vertical = 5.dp),
+                                        contentAlignment = Alignment.Center,
+                                    ) {
+                                        Text(
+                                            text = content.name,
+                                            fontSize = if (selected) 17.sp else 16.sp,
+                                            fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+                                            color = if (selected) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.onSurfaceVariant,
+                                        )
+                                    }
                                 }
                             }
                         }

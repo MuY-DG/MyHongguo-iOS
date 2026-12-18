@@ -267,6 +267,7 @@ class PlayerAndCachingUiTest {
         // Switching to 收藏 (empty) shows the iOS empty-state CTA button.
         composeRule.onNodeWithText("收藏").performClick()
         composeRule.waitForIdle()
+        composeRule.onNodeWithText("暂无收藏剧集").assertIsDisplayed()
         composeRule.onNodeWithText("找短剧").assertIsDisplayed()
 
         // Switch back to 剧场 -> must reuse cached items with ZERO extra discover calls!

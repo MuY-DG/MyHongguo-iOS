@@ -138,7 +138,7 @@ fun MuYbabyApp(
     // Preserve scroll positions across tab switches (matching iOS UITabBarController).
     val browseGridStates = remember { mutableMapOf<String, LazyGridState>() }
     val rankListStates = remember { mutableMapOf<String, LazyListState>() }
-    val libraryGridStates = remember { mutableMapOf<String, LazyGridState>() }
+    val libraryListState = remember { LazyListState() }
 
     // Launch session restore + quiet background prewarming (mirrors iOS MyHongguoApp).
     LaunchedEffect(Unit) {
@@ -274,7 +274,7 @@ fun MuYbabyApp(
                     MainTab.MINE -> LibraryScreen(
                         library = library,
                         settings = settings,
-                        gridStates = libraryGridStates,
+                        listState = libraryListState,
                         onPlaySeries = ::playSeries,
                         onOpenDetail = { pushRoute(NavRoute.Detail(it)) },
                         onOpenBrowse = { activeTab = MainTab.BROWSE },

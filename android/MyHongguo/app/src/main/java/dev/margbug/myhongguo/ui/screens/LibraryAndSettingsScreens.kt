@@ -27,10 +27,9 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBars
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.grid.GridCells
-import androidx.compose.foundation.lazy.grid.GridItemSpan
-import androidx.compose.foundation.lazy.grid.LazyGridState
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.lazy.items
@@ -125,7 +124,7 @@ private enum class BatchEditTarget(val title: String) {
 fun LibraryScreen(
     library: WatchLibrary,
     settings: AppSettings,
-    gridStates: MutableMap<String, LazyGridState> = remember { mutableMapOf() },
+    listState: LazyListState = remember { LazyListState() },
     onPlaySeries: (Series) -> Unit,
     onOpenDetail: (Series) -> Unit,
     onOpenBrowse: () -> Unit,
@@ -170,7 +169,6 @@ fun LibraryScreen(
     val statusTop = WindowInsets.statusBars.asPaddingValues().calculateTopPadding()
     val headerSurface = if (dark) Color(0xFF0D0E10) else Color(0xFFF5F6F9)
     val sheetBg = if (dark) MuYbabyColors.DarkPage else Color.White
-    val gridState = gridStates.getOrPut(activeTab.name) { LazyGridState() }
 
     Box(
         modifier = Modifier
@@ -212,16 +210,14 @@ fun LibraryScreen(
             )
         }
 
-        // Scrollable single-canvas profile + elevated rounded-22dp sheet
-        LazyVerticalGrid(
-            state = gridState,
-            columns = GridCells.Fixed(3),
+        // Scrollable single-canvas profile + elevated rounded-22dp sheet (single LazyColumn matching iOS LibraryView)
+        LazyColumn(
+            state = listState,
             modifier = Modifier.fillMaxSize(),
             contentPadding = PaddingValues(bottom = 28.dp),
-            horizontalArrangement = Arrangement.spacedBy(10.dp),
         ) {
             // Profile Hero section
-            item(span = { GridItemSpan(3) }) {
+            item(key = "hero") {
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -400,7 +396,7 @@ fun LibraryScreen(
             }
 
             // Elevated Rounded Sheet Header (Cloud error + 历史/收藏/预约 tabs + sub-filter bar + 编辑)
-            item(span = { GridItemSpan(3) }) {
+            item(key = "sheet_header") {
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -452,19 +448,22 @@ fun LibraryScreen(
                     ) {
                         MineTab.entries.forEach { tab ->
                             val selected = tab == activeTab
-                            Text(
-                                text = tab.label,
-                                fontSize = 17.sp,
-                                fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
-                                color = if (selected) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.onSurfaceVariant,
+                            Box(
                                 modifier = Modifier
                                     .clickable(
                                         interactionSource = remember { MutableInteractionSource() },
                                         indication = null,
                                         onClick = { activeTab = tab },
                                     )
-                                    .padding(vertical = 4.dp),
-                            )
+                                    .padding(horizontal = 2.dp, vertical = 4.dp),
+                            ) {
+                                Text(
+                                    text = tab.label,
+                                    fontSize = 17.sp,
+                                    fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+                                    color = if (selected) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
                         }
                     }
 
@@ -528,7 +527,7 @@ fun LibraryScreen(
             when (activeTab) {
                 MineTab.HISTORY -> {
                     if (filteredHistory.isEmpty()) {
-                        item(span = { GridItemSpan(3) }) {
+                        item(key = "empty_history") {
                             Box(Modifier.fillMaxWidth().background(sheetBg)) {
                                 EmptyBox(
                                     message = "暂无浏览历史",
@@ -538,7 +537,7 @@ fun LibraryScreen(
                             }
                         }
                     } else {
-                        items(filteredHistory.chunked(3), key = { row -> "hrow:${row.first().series.id}" }, span = { GridItemSpan(3) }) { row ->
+                        items(filteredHistory.chunked(3), key = { row -> "hrow:${row.first().series.id}" }) { row ->
                             Row(
                                 modifier = Modifier
                                     .fillMaxWidth()
@@ -569,7 +568,7 @@ fun LibraryScreen(
                 }
                 MineTab.FAVORITES -> {
                     if (filteredFavorites.isEmpty()) {
-                        item(span = { GridItemSpan(3) }) {
+                        item(key = "empty_favorites") {
                             Box(Modifier.fillMaxWidth().background(sheetBg)) {
                                 EmptyBox(
                                     message = "暂无收藏剧集",
@@ -579,7 +578,7 @@ fun LibraryScreen(
                             }
                         }
                     } else {
-                        items(filteredFavorites.chunked(3), key = { row -> "frow:${row.first().series.id}" }, span = { GridItemSpan(3) }) { row ->
+                        items(filteredFavorites.chunked(3), key = { row -> "frow:${row.first().series.id}" }) { row ->
                             Row(
                                 modifier = Modifier
                                     .fillMaxWidth()
@@ -610,7 +609,7 @@ fun LibraryScreen(
                 }
                 MineTab.RESERVATIONS -> {
                     if (!library.signedIn && library.reservations.isEmpty()) {
-                        item(span = { GridItemSpan(3) }) {
+                        item(key = "empty_resv_guest") {
                             Box(Modifier.fillMaxWidth().background(sheetBg)) {
                                 EmptyBox(
                                     message = "登录后查看云端预约",
@@ -620,7 +619,7 @@ fun LibraryScreen(
                             }
                         }
                     } else if (filteredReservations.isEmpty()) {
-                        item(span = { GridItemSpan(3) }) {
+                        item(key = "empty_resv") {
                             Box(Modifier.fillMaxWidth().background(sheetBg)) {
                                 EmptyBox(
                                     message = "暂无预约剧集",
@@ -630,7 +629,7 @@ fun LibraryScreen(
                             }
                         }
                     } else {
-                        items(filteredReservations.chunked(3), key = { row -> "rrow:${row.first().series.id}" }, span = { GridItemSpan(3) }) { row ->
+                        items(filteredReservations.chunked(3), key = { row -> "rrow:${row.first().series.id}" }) { row ->
                             Row(
                                 modifier = Modifier
                                     .fillMaxWidth()

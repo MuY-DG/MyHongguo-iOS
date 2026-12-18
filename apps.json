@@ -21,6 +21,15 @@
       "category": "entertainment",
       "versions": [
         {
+          "version": "0.3.23",
+          "buildVersion": "103",
+          "date": "2026-12-18T05:36:04Z",
+          "localizedDescription": "MyHongguo iOS 0.3.23 (build 103, af97b6a): fix(ios): 移除已被上游 platform_ios.go 取代的重复文件 flv_start_ios.go",
+          "downloadURL": "https://github.com/MuY-DG/MyHongguo-iOS/releases/download/ios-v0.3.23-b103/MyHongguo-0.3.23-b103.ipa",
+          "size": 6980288,
+          "minOSVersion": "17.0"
+        },
+        {
           "version": "0.3.0",
           "buildVersion": "101",
           "date": "2026-12-18T04:19:58Z",

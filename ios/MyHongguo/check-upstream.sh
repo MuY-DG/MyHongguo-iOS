@@ -3,11 +3,11 @@ set -euo pipefail
 
 # MyHongguo 上游（margbug01/MyDouyin）版本对比与红果差异筛选脚本
 # 规则：
-#   1. 先对比本地 main、远端 origin/main、最新 Tag 与 ios/myhongguo 已同步基线；
+#   1. 先对比本地 main、上游 upstream/main、最新 Tag 与 ios/myhongguo 已同步基线；
 #   2. 若远端有新提交且未传 --check-only，则仅更新本地 main（绝不切换分支、绝不修改 ios/myhongguo）；
 #   3. 仅筛选与红果短剧（MyHongguo）相关的差异并分类输出，等待确认后再决定是否移植。
 
-REMOTE="origin"
+REMOTE="upstream"
 UPSTREAM_BRANCH="main"
 IOS_BRANCH="ios/myhongguo"
 CHECK_ONLY=0

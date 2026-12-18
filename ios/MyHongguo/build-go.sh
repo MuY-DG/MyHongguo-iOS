@@ -1,7 +1,7 @@
 #!/bin/sh
 set -eu
 
-export PATH="/opt/homebrew/bin:/usr/local/go/bin:/usr/local/bin:$PATH"
+export PATH="$PATH:/opt/homebrew/bin:/usr/local/go/bin:/usr/local/bin"
 if ! command -v go >/dev/null 2>&1; then
     echo "error: MyHongguo 需要 Go 1.27.3 或更新版本。" >&2
     exit 1

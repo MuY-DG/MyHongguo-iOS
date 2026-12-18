@@ -9,8 +9,9 @@
 | 项目 | 位置 / 名称 | 职责 |
 | :--- | :--- | :--- |
 | 本地仓库根目录 | `<仓库根目录>` | 上游与 iOS 共用同一仓库 |
-| 远端上游 | `origin`（`https://github.com/margbug01/MyDouyin.git`） | 上游官方仓库 |
-| 上游镜像分支 | `main` | **保持与 `origin/main` 完全一致，严禁直接提交 iOS 代码** |
+| 远端上游 | `upstream`（`https://github.com/margbug01/MyDouyin.git`） | 上游官方仓库（只拉不推） |
+| 个人 Fork 远端 | `origin`（`https://github.com/MuY-DG/MyHongguo-iOS.git`） | 托管 iOS 分支、GitHub Actions 云端编 IPA 与 SideStore 订阅源 |
+| 上游镜像分支 | `main` | **保持与 `upstream/main` 完全一致，严禁直接提交 iOS 代码** |
 | iOS 开发分支 | `ios/myhongguo` | 存放所有 iOS 端移植、Bridge 适配与 UI/体验优化 |
 | iOS 工程目录 | `ios/MyHongguo/` | Xcode 工程、Swift 源码、Go Bridge 与本同步工具 |
 | 差异检查脚本 | `ios/MyHongguo/check-upstream.sh` | 一键对比版本、拉取最新 `main` 并筛选红果相关差异 |
@@ -24,7 +25,7 @@
 ### 第 1 步：先对比版本
 检查以下三个基准点，先汇报版本是否一致：
 1. 本地 `main` 当前 commit 与 Tag；
-2. 远端 `origin/main` 最新 commit 与最新 Tag；
+2. 远端 `upstream/main` 最新 commit 与最新 Tag；
 3. 当前 `ios/myhongguo` 已合入的上游基线（`git merge-base main ios/myhongguo`）。
 
 ### 第 2 步：若版本不一致，拉取上游最新代码到 `main`
@@ -32,7 +33,7 @@
   ```sh
   ./ios/MyHongguo/check-upstream.sh
   ```
-- 脚本会自动 `git fetch --tags origin main` 并将**本地 `main`** 快进更新到 `origin/main`；
+- 脚本会自动 `git fetch --tags upstream main` 并将**本地 `main`** 快进更新到 `upstream/main`；
 - **强约束**：此阶段**绝不切换当前工作分支、绝不自动 merge 或改动 `ios/myhongguo`**。
 - 若只想先看版本而不拉取，可加 `--check-only`：
   ```sh

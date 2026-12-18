@@ -1,0 +1,309 @@
+name: Build iOS IPA
+
+on:
+  workflow_dispatch:
+    inputs:
+      publish_release:
+        description: "Publish GitHub Release & update SideStore source (apps.json)"
+        type: boolean
+        default: true
+      version:
+        description: "App version (e.g. 0.3.0; leave empty to read from mygo.json)"
+        type: string
+        default: ""
+      release_notes:
+        description: "Release notes shown in GitHub Release and SideStore"
+        type: string
+        default: ""
+  push:
+    tags:
+      - "ios-v*"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-ios-ipa-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build-ipa:
+    name: Build unsigned MyHongguo IPA
+    runs-on: macos-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Go from go.mod
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Show toolchain versions
+        run: |
+          which go
+          go version
+          xcodebuild -version
+          xcodebuild -showsdks
+
+      - name: Run Go bridge unit tests
+        run: go test -count=1 ./ios/MyHongguo/Bridge/...
+
+      - name: Resolve version and release metadata
+        id: meta
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+          INPUT_PUBLISH: ${{ inputs.publish_release }}
+          INPUT_NOTES: ${{ inputs.release_notes }}
+        run: |
+          set -euo pipefail
+          BUILD_NUM=$((100 + GITHUB_RUN_NUMBER))
+          if [[ "$GITHUB_REF_TYPE" == "tag" ]]; then
+            RELEASE_TAG="$GITHUB_REF_NAME"
+            RAW_VER="${RELEASE_TAG#ios-v}"
+            RAW_VER="${RAW_VER#v}"
+            APP_VER="${RAW_VER%%-*}"
+            SHOULD_RELEASE="true"
+          else
+            if [[ -n "${INPUT_VERSION:-}" ]]; then
+              RAW_VER="${INPUT_VERSION#ios-v}"
+              RAW_VER="${RAW_VER#v}"
+              APP_VER="${RAW_VER%%-*}"
+            else
+              APP_VER="$(python3 -c 'import json; print(json.load(open("mygo.json"))["version"])')"
+            fi
+            RELEASE_TAG="ios-v${APP_VER}-b${BUILD_NUM}"
+            if [[ "${INPUT_PUBLISH:-true}" == "true" ]]; then
+              SHOULD_RELEASE="true"
+            else
+              SHOULD_RELEASE="false"
+            fi
+          fi
+
+          if [[ ! "$APP_VER" =~ ^[0-9]+(\.[0-9]+){1,2}$ ]]; then
+            echo "::error::Invalid CFBundleShortVersionString derived: '$APP_VER' (expected e.g. 0.3.0)" >&2
+            exit 1
+          fi
+
+          SHORT_SHA="$(git rev-parse --short HEAD)"
+          COMMIT_MSG="$(git log -1 --pretty=%s)"
+          if [[ -n "${INPUT_NOTES:-}" ]]; then
+            NOTES="$INPUT_NOTES"
+          else
+            NOTES="MyHongguo iOS ${APP_VER} (build ${BUILD_NUM}, ${SHORT_SHA}): ${COMMIT_MSG}"
+          fi
+
+          {
+            echo "app_version=$APP_VER"
+            echo "build_number=$BUILD_NUM"
+            echo "release_tag=$RELEASE_TAG"
+            echo "should_release=$SHOULD_RELEASE"
+            echo "ipa_name=MyHongguo-${APP_VER}-b${BUILD_NUM}.ipa"
+            echo "notes<<__NOTES_EOF__"
+            echo "$NOTES"
+            echo "__NOTES_EOF__"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Build unsigned Release app (iphoneos)
+        env:
+          APP_VERSION: ${{ steps.meta.outputs.app_version }}
+          BUILD_NUMBER: ${{ steps.meta.outputs.build_number }}
+        run: |
+          set -euo pipefail
+          xcodebuild \
+            -project ios/MyHongguo/MyHongguo.xcodeproj \
+            -scheme MyHongguo \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath "$RUNNER_TEMP/MyHongguo-derived" \
+            MARKETING_VERSION="$APP_VERSION" \
+            CURRENT_PROJECT_VERSION="$BUILD_NUMBER" \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            build
+
+      - name: Package IPA and inspect metadata
+        id: pkg
+        env:
+          IPA_NAME: ${{ steps.meta.outputs.ipa_name }}
+        run: |
+          set -euo pipefail
+          APP_PATH="$RUNNER_TEMP/MyHongguo-derived/Build/Products/Release-iphoneos/MyHongguo.app"
+          test -d "$APP_PATH"
+          PLIST="$APP_PATH/Info.plist"
+
+          BUNDLE_ID="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$PLIST")"
+          SHORT_VER="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$PLIST")"
+          BUILD_VER="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$PLIST")"
+          MIN_OS="$(/usr/libexec/PlistBuddy -c 'Print :MinimumOSVersion' "$PLIST" 2>/dev/null || echo '17.0')"
+
+          rm -rf "$RUNNER_TEMP/ipa-stage" dist
+          mkdir -p "$RUNNER_TEMP/ipa-stage/Payload" dist
+          cp -R "$APP_PATH" "$RUNNER_TEMP/ipa-stage/Payload/"
+          (cd "$RUNNER_TEMP/ipa-stage" && zip -qry "$GITHUB_WORKSPACE/dist/$IPA_NAME" Payload)
+          cp "dist/$IPA_NAME" "dist/MyHongguo.ipa"
+
+          IPA_SIZE="$(stat -f%z "dist/$IPA_NAME")"
+          ls -lh dist/
+
+          {
+            echo "bundle_id=$BUNDLE_ID"
+            echo "short_version=$SHORT_VER"
+            echo "build_version=$BUILD_VER"
+            echo "min_os=$MIN_OS"
+            echo "ipa_size=$IPA_SIZE"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Upload IPA workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.meta.outputs.ipa_name }}
+          path: dist/${{ steps.meta.outputs.ipa_name }}
+          retention-days: 30
+
+      - name: Publish GitHub Release
+        if: steps.meta.outputs.should_release == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ steps.meta.outputs.release_tag }}
+          IPA_NAME: ${{ steps.meta.outputs.ipa_name }}
+          APP_VERSION: ${{ steps.meta.outputs.app_version }}
+          BUILD_NUMBER: ${{ steps.meta.outputs.build_number }}
+          RELEASE_NOTES: ${{ steps.meta.outputs.notes }}
+        run: |
+          set -euo pipefail
+          TITLE="MyHongguo iOS v${APP_VERSION} (build ${BUILD_NUMBER})"
+          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            gh release upload "$RELEASE_TAG" "dist/$IPA_NAME" "dist/MyHongguo.ipa" --clobber
+            gh release edit "$RELEASE_TAG" --title "$TITLE" --notes "$RELEASE_NOTES"
+          else
+            gh release create "$RELEASE_TAG" "dist/$IPA_NAME" "dist/MyHongguo.ipa" \
+              --title "$TITLE" \
+              --notes "$RELEASE_NOTES" \
+              --target "$GITHUB_SHA"
+          fi
+
+      - name: Update SideStore source (sidestore-source branch)
+        if: steps.meta.outputs.should_release == 'true'
+        env:
+          REPO: ${{ github.repository }}
+          OWNER: ${{ github.repository_owner }}
+          RELEASE_TAG: ${{ steps.meta.outputs.release_tag }}
+          IPA_NAME: ${{ steps.meta.outputs.ipa_name }}
+          BUNDLE_ID: ${{ steps.pkg.outputs.bundle_id }}
+          SHORT_VER: ${{ steps.pkg.outputs.short_version }}
+          BUILD_VER: ${{ steps.pkg.outputs.build_version }}
+          MIN_OS: ${{ steps.pkg.outputs.min_os }}
+          IPA_SIZE: ${{ steps.pkg.outputs.ipa_size }}
+          RELEASE_NOTES: ${{ steps.meta.outputs.notes }}
+        run: |
+          set -euo pipefail
+          SRC_DIR="$RUNNER_TEMP/sidestore-source"
+          rm -rf "$SRC_DIR"
+          mkdir -p "$SRC_DIR"
+
+          if git ls-remote --exit-code --heads origin sidestore-source >/dev/null 2>&1; then
+            git clone --depth 1 --branch sidestore-source "https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com/${REPO}.git" "$SRC_DIR"
+          else
+            git -C "$SRC_DIR" init -b sidestore-source
+            git -C "$SRC_DIR" remote add origin "https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com/${REPO}.git"
+          fi
+
+          cp ios/MyHongguo/MyHongguo/Assets.xcassets/AppIcon.appiconset/AppIcon.png "$SRC_DIR/icon.png"
+
+          python3 - "$SRC_DIR/apps.json" <<'PY'
+          import datetime
+          import json
+          import os
+          import pathlib
+          import sys
+
+          path = pathlib.Path(sys.argv[1])
+          repo = os.environ["REPO"]
+          owner = os.environ["OWNER"]
+          release_tag = os.environ["RELEASE_TAG"]
+          ipa_name = os.environ["IPA_NAME"]
+          bundle_id = os.environ["BUNDLE_ID"]
+          short_ver = os.environ["SHORT_VER"]
+          build_ver = os.environ["BUILD_VER"]
+          min_os = os.environ["MIN_OS"]
+          ipa_size = int(os.environ["IPA_SIZE"])
+          notes = os.environ["RELEASE_NOTES"].strip()
+
+          now_iso = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+          icon_url = f"https://raw.githubusercontent.com/{repo}/sidestore-source/icon.png"
+          source_url = f"https://raw.githubusercontent.com/{repo}/sidestore-source/apps.json"
+          download_url = f"https://github.com/{repo}/releases/download/{release_tag}/{ipa_name}"
+
+          existing_versions = []
+          if path.is_file():
+              try:
+                  old = json.loads(path.read_text(encoding="utf-8"))
+                  for app in old.get("apps", []):
+                      if app.get("bundleIdentifier") == bundle_id:
+                          existing_versions = list(app.get("versions", []))
+                          break
+              except Exception:
+                  existing_versions = []
+
+          new_entry = {
+              "version": short_ver,
+              "buildVersion": build_ver,
+              "date": now_iso,
+              "localizedDescription": notes,
+              "downloadURL": download_url,
+              "size": ipa_size,
+              "minOSVersion": min_os,
+          }
+
+          versions = [new_entry]
+          seen = {(short_ver, build_ver)}
+          for v in existing_versions:
+              key = (str(v.get("version", "")), str(v.get("buildVersion", "")))
+              if key not in seen:
+                  seen.add(key)
+                  versions.append(v)
+          versions = versions[:20]
+
+          source = {
+              "name": "MyHongguo",
+              "subtitle": "红果短剧 iPhone 原生客户端",
+              "description": "MyHongguo 独立 iPhone 客户端自构建源（基于 MyDouyin 红果核心）。",
+              "iconURL": icon_url,
+              "website": f"https://github.com/{repo}",
+              "sourceURL": source_url,
+              "tintColor": "#E53935",
+              "featuredApps": [bundle_id],
+              "apps": [
+                  {
+                      "name": "MyHongguo",
+                      "bundleIdentifier": bundle_id,
+                      "developerName": owner,
+                      "subtitle": "红果短剧与漫剧 iPhone 客户端",
+                      "localizedDescription": "独立的红果短剧 iPhone 应用（最低支持 iOS 17），采用 SwiftUI 与 AVPlayer，复用 MyDouyin Go 红果客户端核心与本机回环媒体代理。",
+                      "iconURL": icon_url,
+                      "tintColor": "#E53935",
+                      "category": "entertainment",
+                      "versions": versions,
+                      "appPermissions": {
+                          "entitlements": [],
+                          "privacy": {},
+                      },
+                  }
+              ],
+              "news": [],
+          }
+
+          path.write_text(json.dumps(source, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+          PY
+
+          git -C "$SRC_DIR" config user.name "github-actions[bot]"
+          git -C "$SRC_DIR" config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git -C "$SRC_DIR" add apps.json icon.png
+          if ! git -C "$SRC_DIR" diff --cached --quiet; then
+            git -C "$SRC_DIR" commit -m "chore(sidestore): release MyHongguo ${SHORT_VER} (build ${BUILD_VER})"
+            git -C "$SRC_DIR" push origin sidestore-source
+          fi

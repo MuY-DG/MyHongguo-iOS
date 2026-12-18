@@ -1,7 +1,7 @@
 {
-  "name": "MyHongguo",
-  "subtitle": "红果短剧 iPhone 原生客户端",
-  "description": "MyHongguo 独立 iPhone 客户端自构建源（基于 MyDouyin 红果核心）。",
+  "name": "MuYbaby",
+  "subtitle": "MuYbaby iPhone 原生客户端",
+  "description": "MuYbaby 独立 iPhone 客户端自构建源。",
   "iconURL": "https://raw.githubusercontent.com/MuY-DG/MyHongguo-iOS/sidestore-source/icon.png",
   "website": "https://github.com/MuY-DG/MyHongguo-iOS",
   "sourceURL": "https://raw.githubusercontent.com/MuY-DG/MyHongguo-iOS/sidestore-source/apps.json",
@@ -11,15 +11,24 @@
   ],
   "apps": [
     {
-      "name": "MyHongguo",
+      "name": "MuYbaby",
       "bundleIdentifier": "dev.margbug.myhongguo",
       "developerName": "MuY-DG",
-      "subtitle": "红果短剧与漫剧 iPhone 客户端",
-      "localizedDescription": "独立的红果短剧 iPhone 应用（最低支持 iOS 17），采用 SwiftUI 与 AVPlayer，复用 MyDouyin Go 红果客户端核心与本机回环媒体代理。",
+      "subtitle": "MuYbaby 短剧与漫剧 iPhone 客户端",
+      "localizedDescription": "独立的 MuYbaby 短剧与漫剧 iPhone 应用（最低支持 iOS 17），采用 SwiftUI 与 AVPlayer，支持刷剧、发现、榜单、搜索、弹幕与云端同步。",
       "iconURL": "https://raw.githubusercontent.com/MuY-DG/MyHongguo-iOS/sidestore-source/icon.png",
       "tintColor": "#E53935",
       "category": "entertainment",
       "versions": [
+        {
+          "version": "0.3.23",
+          "buildVersion": "106",
+          "date": "2026-12-18T06:43:31Z",
+          "localizedDescription": "MuYbaby iOS：抽取双端共享 Go 核心，取消竖屏画面中间左右拖动调进度，全部进度条改为仅支持拖动防误点跳；重做横屏播放页（无底色大号纯白播停图标、左亮度/右音量点击及侧滑竖直毛玻璃胶囊调节条并接入隐藏 MPVolumeView 系统音量控制）；应用展示品牌更名为 MuYbaby。",
+          "downloadURL": "https://github.com/MuY-DG/MyHongguo-iOS/releases/download/ios-v0.3.23-b106/MyHongguo-0.3.23-b106.ipa",
+          "size": 7020892,
+          "minOSVersion": "17.0"
+        },
         {
           "version": "0.3.23",
           "buildVersion": "103",

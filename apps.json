@@ -21,6 +21,15 @@
       "category": "entertainment",
       "versions": [
         {
+          "version": "0.3.24",
+          "buildVersion": "108",
+          "date": "2026-12-18T07:51:16Z",
+          "localizedDescription": "MuYbaby iOS v0.3.24：修复竖屏与横屏拖动进度条瞬间跳到手指触摸位置的问题，改为从当前播放进度按拖动位移相对平滑快进/快退（依然保持轻点进度条不跳转）。",
+          "downloadURL": "https://github.com/MuY-DG/MyHongguo-iOS/releases/download/ios-v0.3.24-b108/MyHongguo-0.3.24-b108.ipa",
+          "size": 7021429,
+          "minOSVersion": "17.0"
+        },
+        {
           "version": "0.3.23",
           "buildVersion": "106",
           "date": "2026-12-18T06:43:31Z",
